@@ -1,0 +1,1243 @@
+namespace membox
+
+// `membox connect`: detect local coding agents, register `membox mcp` with each of them and
+// optionally add the opening-brief instruction line. Client shapes, backup naming and the
+// strict-JSON / comment-preserving-TOML edit rules follow docs/adr/0005-connect.md.
+//
+// Every symbol here stays package-private: `src/main.blood` wires `connect_main` into the CLI
+// dispatcher, and `tests/connect_tests.blood` exercises it through injected Env/Stdio/Clock
+// layers so no test ever touches a real `$HOME`.
+
+priv const SERVER_KEY: str = "membox"
+priv const INSTRUCTION_LINE: str = "At session start, call the membox \"brief\" tool and follow what it says."
+priv const MAGPIE_MARKER: str = "<!-- magpie:begin"
+priv const BACKUP_TAG: str = ".membox-bak."
+priv const CURSOR_FRONTMATTER: str = "---\ndescription: membox opening brief\nalwaysApply: true\n---\n"
+priv const CURSOR_HINT: str = "Cursor may still ask for approval on first launch: run `cursor-agent mcp enable membox` if it does."
+priv const NAME_WIDTH: u64 = 13
+
+@derive(Copy)
+priv enum AgentKind {
+    OpenCode,
+    Pi,
+    ClaudeCode,
+    Codex,
+    Cursor,
+}
+
+@derive(Copy)
+priv enum EntryShape {
+    Local,
+    Stdio,
+}
+
+priv struct AgentPlan {
+    kind: AgentKind,
+    name: str,
+    slug: str,
+    shape: EntryShape,
+    toml: bool,
+    keys: Vec<str>,
+    config: str,
+    instruction: str,
+    markers: Vec<str>,
+}
+
+priv struct AgentStatus {
+    plan: AgentPlan,
+    installed: bool,
+}
+
+@derive(Copy)
+priv struct ConnectOptions {
+    dry_run: bool,
+    assume_yes: bool,
+}
+
+priv struct Answer {
+    yes: bool,
+    rest: std.bytes.Bytes,
+}
+
+priv struct TextEdit {
+    changed: bool,
+    text: str,
+}
+
+priv struct IoOutcome {
+    ok: bool,
+    text: str,
+    message: str,
+}
+
+priv enum ConnectError {
+    JsonParse(str),
+    JsonShape(str),
+    Toml(str),
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+// `args` holds the words after `membox connect`.
+priv fn connect_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let parsed = parse_connect_args(args)
+    if parsed.is_none() {
+        std.sys.Stdio.eprintln("usage: membox connect [--dry-run] [--yes]")
+        return 2
+    }
+    let .Some(o) = parsed else { return 2 }
+    say("membox connect")
+    say("")
+    let statuses = collect_agents()
+    let found: u64 = 0
+    for s in statuses {
+        if s.installed {
+            found += 1
+        }
+    }
+    say("Found ${found} coding agent(s):")
+    for s in statuses {
+        if s.installed {
+            say("  [x] ${pad(s.plan.name, NAME_WIDTH)} ${s.plan.config}")
+        } else {
+            say("  [ ] ${pad(s.plan.name, NAME_WIDTH)} not installed")
+        }
+    }
+    say("")
+    if found == 0 {
+        say("No supported coding agents found. Nothing to do.")
+        return 0
+    }
+    let rest = std.bytes.Bytes.new()
+    let register: bool = true
+    if !o.assume_yes && !o.dry_run {
+        let a = ask(move rest, "Register \"membox mcp\" with these ${found} agent(s)? [Y/n] ")
+        register = a.yes
+        rest = a.rest
+    }
+    if !register {
+        say("Nothing to do.")
+        return 0
+    }
+    let failed: bool = false
+    for s in statuses {
+        if s.installed {
+            if !config_step(s.plan, o) {
+                failed = true
+            }
+        }
+    }
+    say("")
+    if o.dry_run {
+        say("  would add: ${INSTRUCTION_LINE}")
+        for s in statuses {
+            if s.installed {
+                if !instruction_step(s.plan, o) {
+                    failed = true
+                }
+            }
+        }
+    } else {
+        let add_line: bool = true
+        if !o.assume_yes {
+            let a2 = ask(move rest, "Add this line to each agent's instruction file (AGENTS.md / CLAUDE.md / Cursor rule)? [Y/n] ")
+            add_line = a2.yes
+            rest = a2.rest
+        }
+        if add_line {
+            say("  ${INSTRUCTION_LINE}")
+            for s in statuses {
+                if s.installed {
+                    if !instruction_step(s.plan, o) {
+                        failed = true
+                    }
+                }
+            }
+        }
+    }
+    say("")
+    if failed {
+        say("Done with errors: at least one agent was left untouched.")
+        return 1
+    }
+    say("Done. Start any agent in a project and it will open with your brief.")
+    0
+}
+
+priv fn parse_connect_args(args: Vec<str>) -> Option<ConnectOptions> {
+    let o = ConnectOptions { dry_run: false, assume_yes: false }
+    for a in args {
+        if a == "--dry-run" {
+            o.dry_run = true
+        } else if a == "--yes" {
+            o.assume_yes = true
+        } else {
+            return .None
+        }
+    }
+    .Some(o)
+}
+
+// ---------------------------------------------------------------------------
+// Agent discovery
+// ---------------------------------------------------------------------------
+
+priv fn collect_agents() -> Vec<AgentStatus> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<AgentStatus> = []
+    let opencode = opencode_plan()
+    let opencode_seen: bool = is_installed(opencode)
+    out.push(AgentStatus { plan: opencode, installed: opencode_seen })
+    let pi = pi_plan()
+    let pi_seen: bool = is_installed(pi)
+    out.push(AgentStatus { plan: pi, installed: pi_seen })
+    let claude = claude_plan()
+    let claude_seen: bool = is_installed(claude)
+    out.push(AgentStatus { plan: claude, installed: claude_seen })
+    let codex = codex_plan()
+    let codex_seen: bool = is_installed(codex)
+    out.push(AgentStatus { plan: codex, installed: codex_seen })
+    let cursor = cursor_plan()
+    let cursor_seen: bool = is_installed(cursor)
+    out.push(AgentStatus { plan: cursor, installed: cursor_seen })
+    out
+}
+
+priv fn agent_binaries(kind: AgentKind) -> Vec<str> {
+    match kind {
+        AgentKind.OpenCode => ["opencode"],
+        AgentKind.Pi => ["pi"],
+        AgentKind.ClaudeCode => ["claude"],
+        AgentKind.Codex => ["codex"],
+        AgentKind.Cursor => ["cursor", "cursor-agent"],
+    }
+}
+
+priv fn is_installed(plan: AgentPlan) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for b in agent_binaries(plan.kind) {
+        if binary_on_path(b) {
+            return true
+        }
+    }
+    for m in plan.markers {
+        if path_exists(m) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opencode_plan() -> AgentPlan needs { std.sys.Fs, std.sys.Env } {
+    let keys: Vec<str> = ["mcp", "servers"]
+    let explicit = env_non_empty("OPENCODE_CONFIG")
+    if explicit.is_some() {
+        let cfg: str = explicit.unwrap_or("")
+        let dir: str = parent_of(cfg)
+        return AgentPlan {
+            kind: .OpenCode,
+            name: "OpenCode",
+            slug: "opencode",
+            shape: .Local,
+            toml: false,
+            keys: keys,
+            config: cfg.clone(),
+            instruction: std.path.join(dir, "AGENTS.md"),
+            markers: [cfg.clone(), dir.clone()],
+        }
+    }
+    let base = config_home()
+    if base.is_none() {
+        return unresolved_plan(.OpenCode, "OpenCode", "opencode", .Local, false)
+    }
+    let dir: str = std.path.join(base.unwrap_or(""), "opencode")
+    let json: str = std.path.join(dir, "opencode.json")
+    let jsonc: str = std.path.join(dir, "opencode.jsonc")
+    let cfg: str = json.clone()
+    if !path_exists(json) && path_exists(jsonc) {
+        cfg = jsonc
+    }
+    AgentPlan {
+        kind: .OpenCode,
+        name: "OpenCode",
+        slug: "opencode",
+        shape: .Local,
+        toml: false,
+        keys: keys,
+        config: cfg.clone(),
+        instruction: std.path.join(dir, "AGENTS.md"),
+        markers: [cfg.clone(), dir.clone()],
+    }
+}
+
+priv fn pi_plan() -> AgentPlan needs { std.sys.Env } {
+    let dir_env = env_non_empty("PI_CODING_AGENT_DIR")
+    if dir_env.is_some() {
+        return pi_plan_in(dir_env.unwrap_or(""))
+    }
+    let home = env_non_empty("HOME")
+    if home.is_none() {
+        return unresolved_plan(.Pi, "Pi", "pi", .Stdio, false)
+    }
+    let h: str = home.unwrap_or("")
+    pi_plan_in(std.path.join(std.path.join(h, ".pi"), "agent"))
+}
+
+priv fn pi_plan_in(dir: str) -> AgentPlan {
+    let keys: Vec<str> = ["mcpServers"]
+    let cfg: str = std.path.join(dir, "mcp.json")
+    AgentPlan {
+        kind: .Pi,
+        name: "Pi",
+        slug: "pi",
+        shape: .Stdio,
+        toml: false,
+        keys: keys,
+        config: cfg.clone(),
+        instruction: std.path.join(dir, "AGENTS.md"),
+        markers: [cfg.clone(), dir.clone()],
+    }
+}
+
+priv fn claude_plan() -> AgentPlan needs { std.sys.Env } {
+    let keys: Vec<str> = ["mcpServers"]
+    let dir_env = env_non_empty("CLAUDE_CONFIG_DIR")
+    if dir_env.is_some() {
+        let d: str = dir_env.unwrap_or("")
+        let cfg: str = std.path.join(d, ".claude.json")
+        return AgentPlan {
+            kind: .ClaudeCode,
+            name: "Claude Code",
+            slug: "claude-code",
+            shape: .Stdio,
+            toml: false,
+            keys: keys,
+            config: cfg.clone(),
+            instruction: std.path.join(d, "CLAUDE.md"),
+            markers: [cfg.clone(), d.clone()],
+        }
+    }
+    let home = env_non_empty("HOME")
+    if home.is_none() {
+        return unresolved_plan(.ClaudeCode, "Claude Code", "claude-code", .Stdio, false)
+    }
+    let h: str = home.unwrap_or("")
+    let dir: str = std.path.join(h, ".claude")
+    let cfg: str = std.path.join(h, ".claude.json")
+    AgentPlan {
+        kind: .ClaudeCode,
+        name: "Claude Code",
+        slug: "claude-code",
+        shape: .Stdio,
+        toml: false,
+        keys: keys,
+        config: cfg.clone(),
+        instruction: std.path.join(dir, "CLAUDE.md"),
+        markers: [cfg.clone(), dir.clone()],
+    }
+}
+
+priv fn codex_plan() -> AgentPlan needs { std.sys.Env } {
+    let dir_env = env_non_empty("CODEX_HOME")
+    if dir_env.is_some() {
+        return codex_plan_in(dir_env.unwrap_or(""))
+    }
+    let home = env_non_empty("HOME")
+    if home.is_none() {
+        return unresolved_plan(.Codex, "Codex", "codex", .Stdio, true)
+    }
+    codex_plan_in(std.path.join(home.unwrap_or(""), ".codex"))
+}
+
+priv fn codex_plan_in(dir: str) -> AgentPlan {
+    let keys: Vec<str> = []
+    let cfg: str = std.path.join(dir, "config.toml")
+    AgentPlan {
+        kind: .Codex,
+        name: "Codex",
+        slug: "codex",
+        shape: .Stdio,
+        toml: true,
+        keys: keys,
+        config: cfg.clone(),
+        instruction: std.path.join(dir, "AGENTS.md"),
+        markers: [cfg.clone(), dir.clone()],
+    }
+}
+
+priv fn cursor_plan() -> AgentPlan needs { std.sys.Env } {
+    let keys: Vec<str> = ["mcpServers"]
+    let home = env_non_empty("HOME")
+    if home.is_none() {
+        return unresolved_plan(.Cursor, "Cursor", "cursor", .Stdio, false)
+    }
+    let dir: str = std.path.join(home.unwrap_or(""), ".cursor")
+    let cfg: str = std.path.join(dir, "mcp.json")
+    AgentPlan {
+        kind: .Cursor,
+        name: "Cursor",
+        slug: "cursor",
+        shape: .Stdio,
+        toml: false,
+        keys: keys,
+        config: cfg.clone(),
+        instruction: std.path.join(std.path.join(dir, "rules"), "membox.mdc"),
+        markers: [cfg.clone(), dir.clone()],
+    }
+}
+
+// A plan whose paths cannot be resolved (no `HOME` and no override): reported as not installed
+// unless its binary is on `PATH`, in which case the config step reports the missing path.
+priv fn unresolved_plan(kind: AgentKind, name: str, slug: str, shape: EntryShape, toml: bool) -> AgentPlan {
+    let keys: Vec<str> = []
+    AgentPlan {
+        kind: kind,
+        name: name.clone(),
+        slug: slug.clone(),
+        shape: shape,
+        toml: toml,
+        keys: keys,
+        config: "",
+        instruction: "",
+        markers: [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environment and path helpers
+// ---------------------------------------------------------------------------
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name)
+    if v.is_none() {
+        return .None
+    }
+    let s: str = v.unwrap_or("")
+    if s.len() == 0 {
+        return .None
+    }
+    .Some(s)
+}
+
+priv fn config_home() -> Option<str> needs { std.sys.Env } {
+    let xdg = env_non_empty("XDG_CONFIG_HOME")
+    if xdg.is_some() {
+        return xdg
+    }
+    let home = env_non_empty("HOME")
+    if home.is_none() {
+        return .None
+    }
+    .Some(std.path.join(home.unwrap_or(""), ".config"))
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return false
+    }
+    let r: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => { false },
+    }
+    r
+}
+
+priv fn binary_on_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path_var = env_non_empty("PATH")
+    if path_var.is_none() {
+        return false
+    }
+    for dir in path_var.unwrap_or("").split(":") {
+        if dir.len() == 0 {
+            continue
+        }
+        if path_exists(std.path.join(dir, name)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parent_of(path: str) -> str {
+    if path.len() == 0 {
+        return ""
+    }
+    std.path.parent(path) ?? ""
+}
+
+// Resolves a symlinked target so writes and backups land on the real file and never replace
+// the link itself.
+priv fn resolve_target(path: str) -> IoOutcome needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return IoOutcome { ok: false, text: "", message: "no config path (HOME is not set)" }
+    }
+    let r: IoOutcome = try {
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind is .Symlink {
+            let real: str = std.sys.Fs.resolve(path)?
+            IoOutcome { ok: true, text: real, message: "" }
+        } else {
+            IoOutcome { ok: true, text: path.clone(), message: "" }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                IoOutcome { ok: true, text: path.clone(), message: "" }
+            } else {
+                IoOutcome { ok: false, text: "", message: kind.message() }
+            }
+        },
+    }
+    r
+}
+
+priv fn read_text_file(path: str) -> IoOutcome needs { std.sys.Fs } {
+    let r: IoOutcome = try {
+        let text: str = std.sys.Fs.read_text(path)?
+        IoOutcome { ok: true, text: text, message: "" }
+    } catch {
+        std.sys.IoError { kind, .. } => { IoOutcome { ok: false, text: "", message: kind.message() } },
+        std.Malformed => { IoOutcome { ok: false, text: "", message: "not valid UTF-8" } },
+    }
+    r
+}
+
+priv fn write_text_file(path: str, text: str) -> IoOutcome needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let r: IoOutcome = try {
+        std.sys.Fs.write(path, bytes)?
+        IoOutcome { ok: true, text: path.clone(), message: "" }
+    } catch {
+        std.sys.IoError { kind, .. } => { IoOutcome { ok: false, text: "", message: kind.message() } },
+    }
+    r
+}
+
+priv fn ensure_parent(path: str) -> IoOutcome needs { std.sys.Fs } {
+    let parent: str = parent_of(path)
+    if parent.len() == 0 {
+        return IoOutcome { ok: true, text: "", message: "" }
+    }
+    let r: IoOutcome = try {
+        std.sys.Fs.make_dir_all(parent)?
+        IoOutcome { ok: true, text: "", message: "" }
+    } catch {
+        std.sys.IoError { kind, .. } => { IoOutcome { ok: false, text: "", message: kind.message() } },
+    }
+    r
+}
+
+// `<file>.membox-bak.<YYYYMMDD-HHMMSS>` in local time; `FailIfExists` keeps a same-second
+// collision from overwriting an earlier backup.
+priv fn make_backup(path: str, stamp: str) -> IoOutcome needs { std.sys.Fs } {
+    let bak: str = "${path}${BACKUP_TAG}${stamp}"
+    let r: IoOutcome = try {
+        let _ = std.sys.Fs.copy_file_with(path, bak, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve })?
+        IoOutcome { ok: true, text: bak, message: "" }
+    } catch {
+        std.sys.IoError { kind, .. } => { IoOutcome { ok: false, text: "", message: kind.message() } },
+    }
+    r
+}
+
+priv fn backup_stamp() -> str needs { std.sys.Clock, std.sys.Stdio } {
+    let t = std.sys.Clock.wall()
+    let dt: std.time.DateTime = try {
+        std.time.local(t)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            warn("warning: local time is unavailable (${kind.message()}); naming backups in UTC")
+            std.time.utc(t)
+        },
+    }
+    std.time.format_civil(dt, "%Y%m%d-%H%M%S")
+}
+
+// ---------------------------------------------------------------------------
+// Config step
+// ---------------------------------------------------------------------------
+
+priv fn config_step(plan: AgentPlan, o: ConnectOptions) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let label: str = pad(plan.name, NAME_WIDTH)
+    let resolved = resolve_target(plan.config)
+    if !resolved.ok {
+        say("  ${label} skipped: ${resolved.message}")
+        return false
+    }
+    let path: str = resolved.text
+    let existing: bool = path_exists(path)
+    let src: str = ""
+    if existing {
+        let rd = read_text_file(path)
+        if !rd.ok {
+            say("  ${label} skipped: cannot read ${path} (${rd.message})")
+            return false
+        }
+        src = rd.text
+    }
+    let computed: Option<TextEdit> = try {
+        .Some(compute_edit(plan, src, existing)?)
+    } catch {
+        ConnectError.JsonParse(m) => {
+            say("  ${label} skipped: ${path} is not strict JSON (${m}); leaving it untouched")
+            .None
+        },
+        ConnectError.JsonShape(m) => {
+            say("  ${label} skipped: ${path} has an unexpected shape (${m}); leaving it untouched")
+            .None
+        },
+        ConnectError.Toml(m) => {
+            say("  ${label} skipped: cannot edit ${path} (${m}); leaving it untouched")
+            .None
+        },
+    }
+    if computed.is_none() {
+        return false
+    }
+    let .Some(edit) = computed else { return false }
+    if !edit.changed {
+        say("  ${label} already connected (${path})")
+        return true
+    }
+    let stamp: str = backup_stamp()
+    let bak: str = "${path}${BACKUP_TAG}${stamp}"
+    if o.dry_run {
+        if existing {
+            say("  ${label} would back up ${path} to ${bak} and register membox")
+        } else {
+            say("  ${label} would create ${path} (no backup)")
+        }
+        say("      ${entry_snippet(plan)}")
+        return true
+    }
+    if existing {
+        let made = make_backup(path, stamp)
+        if !made.ok {
+            say("  ${label} skipped: cannot back up ${path} to ${bak} (${made.message}); leaving it untouched")
+            return false
+        }
+    } else {
+        let parent = ensure_parent(path)
+        if !parent.ok {
+            say("  ${label} skipped: cannot create ${parent_of(path)} (${parent.message})")
+            return false
+        }
+    }
+    let wrote = write_text_file(path, edit.text)
+    if !wrote.ok {
+        say("  ${label} failed: cannot write ${path} (${wrote.message})")
+        return false
+    }
+    if existing {
+        say("  ${label} backed up to ${bak}   connected")
+    } else {
+        say("  ${label} created ${path}   connected")
+    }
+    if plan.kind is .Cursor {
+        say("      ${CURSOR_HINT}")
+    }
+    true
+}
+
+priv fn compute_edit(plan: AgentPlan, src: str, existing: bool) -> TextEdit fails { ConnectError } {
+    let entry: str = entry_json(plan.shape, plan.slug)
+    if plan.toml {
+        return toml_apply(src, plan.slug)?
+    }
+    if !existing {
+        return json_new_document(plan.keys, SERVER_KEY, entry)?
+    }
+    json_apply(src, plan.keys, SERVER_KEY, entry, plan.shape, plan.slug)?
+}
+
+priv fn entry_json(shape: EntryShape, slug: str) -> str {
+    let agent: str = json_quote(slug)
+    match shape {
+        EntryShape.Local => "{\"type\":\"local\",\"command\":[\"membox\",\"mcp\"],\"environment\":{\"MEMBOX_AGENT\":${agent}}}",
+        EntryShape.Stdio => "{\"type\":\"stdio\",\"command\":\"membox\",\"args\":[\"mcp\"],\"env\":{\"MEMBOX_AGENT\":${agent}}}",
+    }
+}
+
+priv fn entry_snippet(plan: AgentPlan) -> str {
+    if plan.toml {
+        let agent: str = toml.format_toml_string(plan.slug)
+        return "[mcp_servers.membox] command = \"membox\", args = [\"mcp\"], [mcp_servers.membox.env] MEMBOX_AGENT = ${agent}"
+    }
+    "${json_quote(SERVER_KEY)}: ${entry_json(plan.shape, plan.slug)}"
+}
+
+// ---------------------------------------------------------------------------
+// Strict JSON editing: validate, then splice only the bytes that change
+// ---------------------------------------------------------------------------
+
+priv fn json_parse_error(src: str) -> Option<str> {
+    let bytes: [u8] = std.bytes.of_str(src)
+    let r: Option<str> = try {
+        let _ = std.json.Doc.parse(src)?
+        .None
+    } catch {
+        e => { .Some(e.format_in(bytes)) },
+    }
+    r
+}
+
+priv fn json_new_document(keys: Vec<str>, name: str, entry: str) -> TextEdit fails { ConnectError } {
+    let compact: str = json_wrap(keys, 0, name, entry)
+    let pretty: str = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad => { fail ConnectError.JsonShape("cannot format the membox entry") },
+    }
+    TextEdit { changed: true, text: "${pretty}\n" }
+}
+
+// Wraps `{"<name>": <entry>}` in one object per key from `keys[from..]`, outermost first.
+priv fn json_wrap(keys: Vec<str>, from: u64, name: str, entry: str) -> str {
+    let inner: str = "{${json_quote(name)}:${entry}}"
+    let i: u64 = keys.len()
+    loop {
+        if i <= from {
+            break
+        }
+        i -= 1
+        let key: str = keys.get_cloned(i) ?? ""
+        inner = "{${json_quote(key)}:${inner}}"
+    }
+    inner
+}
+
+priv fn child_cursor(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let field: Option<std.json.Cursor> = try {
+        cur.opt_field(key)?
+    } catch {
+        std.json.Bad => { .None },
+    }
+    field
+}
+
+priv fn is_object(c: std.json.Cursor) -> bool {
+    let k: bool = try {
+        c.kind()? is .Object
+    } catch {
+        std.json.Bad => { false },
+    }
+    k
+}
+
+// Navigates `keys` (one or two levels) with unrolled steps: a loop that indexes a `Vec<str>`
+// while reassigning a cursor keeps two lenders alive at once, which the ownership checker
+// refuses.
+priv fn json_apply(src: str, keys: Vec<str>, name: str, entry: str, shape: EntryShape, slug: str) -> TextEdit fails { ConnectError } {
+    let perr = json_parse_error(src)
+    if perr.is_some() {
+        fail ConnectError.JsonParse(perr.unwrap_or("invalid JSON"))
+    }
+    let bytes: [u8] = std.bytes.of_str(src)
+    let root = std.json.Cursor.new(bytes)
+    if !is_object(root) {
+        fail ConnectError.JsonShape("the document root is not an object")
+    }
+    if keys.len() > 2 {
+        fail ConnectError.JsonShape("unsupported config path")
+    }
+    let container = root
+    let missing: u64 = keys.len()
+    if keys.len() > 0 {
+        let k0: str = keys.get_cloned(0) ?? ""
+        let f0 = child_cursor(container, k0)
+        if f0.is_none() {
+            missing = 0
+        } else {
+            let .Some(c1) = f0 else { return TextEdit { changed: false, text: src.clone() } }
+            if !is_object(c1) {
+                fail ConnectError.JsonShape("\"${k0}\" is not an object")
+            }
+            container = c1
+            if keys.len() > 1 {
+                let k1: str = keys.get_cloned(1) ?? ""
+                let f1 = child_cursor(container, k1)
+                if f1.is_none() {
+                    missing = 1
+                } else {
+                    let .Some(c2) = f1 else { return TextEdit { changed: false, text: src.clone() } }
+                    if !is_object(c2) {
+                        fail ConnectError.JsonShape("\"${k1}\" is not an object")
+                    }
+                    container = c2
+                }
+            }
+        }
+    }
+    if missing < keys.len() {
+        // The member being inserted is `keys[missing]`, so the value wraps only the deeper keys.
+        let value: str = json_wrap(keys, missing + 1, name, entry)
+        let missing_key: str = keys.get_cloned(missing) ?? ""
+        return json_insert_member(src, container, missing_key, value)?
+    }
+    let existing = child_cursor(container, name)
+    if existing.is_none() {
+        return json_insert_member(src, container, name, entry)?
+    }
+    let .Some(ec) = existing else { return TextEdit { changed: false, text: src.clone() } }
+    let matched: bool = try {
+        entry_matches(ec, shape, slug)?
+    } catch {
+        std.json.Bad => { fail ConnectError.JsonShape("cannot read the \"${name}\" entry") },
+    }
+    if matched {
+        return TextEdit { changed: false, text: src.clone() }
+    }
+    json_replace_value(src, ec, entry)?
+}
+
+// Appends one member before the container's closing brace, leaving every other byte in place.
+priv fn json_insert_member(src: str, container: std.json.Cursor, name: str, value: str) -> TextEdit fails { ConnectError } {
+    let cstart: u64 = skip_ws(src, container.offset())
+    let craw: [u8] = try {
+        container.raw()?
+    } catch {
+        std.json.Bad => { fail ConnectError.JsonShape("cannot read the target object") },
+    }
+    let cend: u64 = cstart + craw.len()
+    if cend == 0 || cend > src.len() {
+        fail ConnectError.JsonShape("cannot locate the target object")
+    }
+    let close: u64 = cend - 1
+    let p: u64 = close
+    loop {
+        if p <= cstart + 1 {
+            break
+        }
+        let b: u8 = src.byte(p - 1)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p -= 1
+        } else {
+            break
+        }
+    }
+    let first: u64 = skip_ws(src, cstart + 1)
+    let empty: bool = first >= close
+    let close_indent: str = line_indent(src, close)
+    let member_indent: str = "${close_indent}  "
+    let body: str = pretty_value(value, member_indent)?
+    let head: str = "\n"
+    if !empty {
+        head = ",\n"
+    }
+    let tail: str = ""
+    if !has_newline(src, p, close) {
+        tail = "\n${close_indent}"
+    }
+    let text: str = "${head}${member_indent}${json_quote(name)}: ${body}${tail}"
+    TextEdit { changed: true, text: splice(src, p, p, text) }
+}
+
+priv fn json_replace_value(src: str, value: std.json.Cursor, entry: str) -> TextEdit fails { ConnectError } {
+    let vstart: u64 = skip_ws(src, value.offset())
+    let vraw: [u8] = try {
+        value.raw()?
+    } catch {
+        std.json.Bad => { fail ConnectError.JsonShape("cannot read the membox entry") },
+    }
+    let vend: u64 = vstart + vraw.len()
+    if vend > src.len() {
+        fail ConnectError.JsonShape("cannot locate the membox entry")
+    }
+    let indent: str = line_indent(src, vstart)
+    let body: str = pretty_value(entry, indent)?
+    TextEdit { changed: true, text: splice(src, vstart, vend, body) }
+}
+
+priv fn entry_matches(c: std.json.Cursor, shape: EntryShape, slug: str) -> bool fails { std.json.Bad } {
+    if !(c.kind()? is .Object) {
+        return false
+    }
+    let env_key: str = "env"
+    if shape is .Local {
+        env_key = "environment"
+    }
+    let env: Option<std.json.Cursor> = c.opt_field(env_key)?
+    if env.is_none() {
+        return false
+    }
+    let .Some(envc) = env else { return false }
+    let agent = field_str(envc, "MEMBOX_AGENT")?
+    if agent.is_none() {
+        return false
+    }
+    if agent.unwrap_or("") != slug {
+        return false
+    }
+    if shape is .Local {
+        if field_str(c, "type")?.unwrap_or("") != "local" {
+            return false
+        }
+        let cmd = field_str_array(c, "command")?
+        if cmd.is_none() {
+            return false
+        }
+        let items: Vec<str> = cmd.unwrap_or([])
+        return items.len() == 2 && items[0] == "membox" && items[1] == "mcp"
+    }
+    if field_str(c, "type")?.unwrap_or("") != "stdio" {
+        return false
+    }
+    if field_str(c, "command")?.unwrap_or("") != "membox" {
+        return false
+    }
+    let args = field_str_array(c, "args")?
+    if args.is_none() {
+        return false
+    }
+    let items: Vec<str> = args.unwrap_or([])
+    items.len() == 1 && items[0] == "mcp"
+}
+
+priv fn field_str(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let f = c.opt_field(key)?
+    if f.is_none() {
+        return .None
+    }
+    let .Some(fc) = f else { return .None }
+    if !(fc.kind()? is .Str) {
+        return .None
+    }
+    .Some(fc.as_str()?)
+}
+
+priv fn field_str_array(c: std.json.Cursor, key: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let f = c.opt_field(key)?
+    if f.is_none() {
+        return .None
+    }
+    let .Some(fc) = f else { return .None }
+    if !(fc.kind()? is .Array) {
+        return .None
+    }
+    let it = fc
+    let items: Vec<str> = []
+    loop {
+        let e = it.next_elem()?
+        if e.is_none() {
+            break
+        }
+        let .Some(ec) = e else { break }
+        if !(ec.kind()? is .Str) {
+            return .None
+        }
+        items.push(ec.as_str()?)
+    }
+    .Some(items)
+}
+
+// ---------------------------------------------------------------------------
+// Comment-preserving TOML editing (Codex)
+// ---------------------------------------------------------------------------
+
+priv fn toml_apply(src: str, slug: str) -> TextEdit fails { ConnectError } {
+    let agent: str = toml.format_toml_string(slug)
+    let ops: [toml.EditOp] = [
+        .Set { path: "mcp_servers.membox.command", raw_value: "\"membox\"", as_string: false },
+        .Set { path: "mcp_servers.membox.args", raw_value: "[\"mcp\"]", as_string: false },
+        .Set { path: "mcp_servers.membox.env.MEMBOX_AGENT", raw_value: agent, as_string: false },
+    ]
+    let out: str = try {
+        toml.edit(src, ops)?
+    } catch {
+        e => { fail ConnectError.Toml("${e}") },
+    }
+    TextEdit { changed: out != src, text: out }
+}
+
+// ---------------------------------------------------------------------------
+// Instruction line
+// ---------------------------------------------------------------------------
+
+priv fn instruction_step(plan: AgentPlan, o: ConnectOptions) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let label: str = pad(plan.name, NAME_WIDTH)
+    let resolved = resolve_target(plan.instruction)
+    if !resolved.ok {
+        say("  ${label} instruction skipped: ${resolved.message}")
+        return false
+    }
+    let path: str = resolved.text
+    let existing: bool = path_exists(path)
+    let content: str = ""
+    if existing {
+        let rd = read_text_file(path)
+        if !rd.ok {
+            say("  ${label} instruction skipped: cannot read ${path} (${rd.message})")
+            return false
+        }
+        content = rd.text
+        if content.contains(INSTRUCTION_LINE) {
+            say("  ${label} instruction line already present in ${path}")
+            return true
+        }
+        if !(plan.kind is .Cursor) && content.contains(MAGPIE_MARKER) {
+            say("  ${label} instruction skipped: ${path} is magpie-managed; add the line in magpie's Library")
+            return true
+        }
+    }
+    let text: str = instruction_text(plan, content, existing)
+    let stamp: str = backup_stamp()
+    let bak: str = "${path}${BACKUP_TAG}${stamp}"
+    if o.dry_run {
+        if existing {
+            say("  ${label} would back up ${path} to ${bak} and add the instruction line")
+        } else {
+            say("  ${label} would create ${path} with the instruction line")
+        }
+        return true
+    }
+    if existing {
+        let made = make_backup(path, stamp)
+        if !made.ok {
+            say("  ${label} instruction skipped: cannot back up ${path} to ${bak} (${made.message})")
+            return false
+        }
+    } else {
+        let parent = ensure_parent(path)
+        if !parent.ok {
+            say("  ${label} instruction skipped: cannot create ${parent_of(path)} (${parent.message})")
+            return false
+        }
+    }
+    let wrote = write_text_file(path, text)
+    if !wrote.ok {
+        say("  ${label} instruction failed: cannot write ${path} (${wrote.message})")
+        return false
+    }
+    say("  ${label} instruction line added to ${path}")
+    true
+}
+
+priv fn instruction_text(plan: AgentPlan, content: str, existing: bool) -> str {
+    let out: str = content.clone()
+    if plan.kind is .Cursor {
+        if !existing || !content.starts_with("---") {
+            out = "${CURSOR_FRONTMATTER}\n${content}"
+        }
+    }
+    if out.len() > 0 && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push(INSTRUCTION_LINE)
+    out.push("\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------
+
+priv fn json_quote(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+priv fn pretty_value(entry: str, indent: str) -> str fails { ConnectError } {
+    let pretty: str = try {
+        std.json.format_pretty(entry)?
+    } catch {
+        std.json.Bad => { fail ConnectError.JsonShape("cannot format the membox entry") },
+    }
+    let lines: Vec<str> = pretty.split("\n")
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push("\n")
+            out.push(indent)
+        }
+        out.push(lines[i])
+    }
+    out
+}
+
+priv fn skip_ws(src: str, from: u64) -> u64 {
+    let i: u64 = from
+    loop {
+        if i >= src.len() {
+            break
+        }
+        let b: u8 = src.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+// The leading whitespace of the line holding `at`, or "" when something else precedes it.
+priv fn line_indent(src: str, at: u64) -> str {
+    if at > src.len() {
+        return ""
+    }
+    let i: u64 = at
+    let clean: bool = true
+    loop {
+        if i == 0 {
+            break
+        }
+        let b: u8 = src.byte(i - 1)
+        if b == 10u8 {
+            break
+        }
+        if b == 32u8 || b == 9u8 {
+            i -= 1
+        } else {
+            clean = false
+            break
+        }
+    }
+    if !clean {
+        return ""
+    }
+    src[i..at]
+}
+
+priv fn has_newline(src: str, from: u64, to: u64) -> bool {
+    let found: bool = for i in from..to {
+        if src.byte(i) == 10u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    found
+}
+
+priv fn splice(src: str, start: u64, end: u64, text: str) -> str {
+    let out: str = src[0..start].clone()
+    out.push(text)
+    out.push(src[end..src.len()].clone())
+    out
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    let n: u64 = s.len()
+    if n < width {
+        for _i in 0..(width - n) {
+            out.push(" ")
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Output and prompts
+// ---------------------------------------------------------------------------
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let bytes: Vec<u8> = std.bytes.of_str("${line}\n")
+    let ok: bool = try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("membox: cannot write output (${kind.message()})")
+            false
+        },
+    }
+    let _ = ok
+}
+
+priv fn warn(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn ask(move rest: std.bytes.Bytes, question: str) -> Answer needs { std.sys.Stdio } {
+    let q: Vec<u8> = std.bytes.of_str(question)
+    let shown: bool = try {
+        std.sys.Stdio.write_out(q)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("membox: cannot write the prompt (${kind.message()})")
+            false
+        },
+    }
+    let _ = shown
+    let buf = rest
+    let line: str = ""
+    let tail = std.bytes.Bytes.new()
+    let got: bool = false
+    loop {
+        if got {
+            break
+        }
+        let idx: u64 = newline_index(buf.view_of())
+        if idx < buf.len() {
+            let view: [u8] = buf.view_of()
+            line = decode_prefix(view, idx)
+            tail = bytes_from(view, idx + 1)
+            got = true
+        } else {
+            let n: u64 = read_stdin(mut buf)
+            if n == 0 {
+                let view2: [u8] = buf.view_of()
+                line = decode_prefix(view2, view2.len())
+                tail = std.bytes.Bytes.new()
+                got = true
+            }
+        }
+    }
+    Answer { yes: parse_yes(line), rest: tail }
+}
+
+priv fn newline_index(view: [u8]) -> u64 {
+    let idx: u64 = view.len()
+    for i in 0..view.len() {
+        if view[i] == 10u8 {
+            idx = i
+            break
+        }
+    }
+    idx
+}
+
+priv fn decode_prefix(view: [u8], end: u64) -> str needs { std.sys.Stdio } {
+    let s: str = try {
+        std.text.from_utf8_slice(view[0..end])?
+    } catch {
+        std.Malformed => {
+            warn("membox: ignoring an answer that is not valid UTF-8")
+            ""
+        },
+    }
+    s
+}
+
+priv fn bytes_from(view: [u8], from: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(view[from..view.len()])
+    b
+}
+
+priv fn read_stdin(mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Stdio } {
+    let n: u64 = try {
+        std.sys.Stdio.read_in(mut buf)?
+    } catch {
+        std.sys.IoError { .. } => { 0 },
+    }
+    n
+}
+
+priv fn parse_yes(line: str) -> bool {
+    let t: str = line.trim()
+    if t.len() == 0 {
+        return true
+    }
+    if std.text.eq_ignore_ascii_case(t, "n") {
+        return false
+    }
+    if std.text.eq_ignore_ascii_case(t, "no") {
+        return false
+    }
+    true
+}

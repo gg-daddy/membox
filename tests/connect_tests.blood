@@ -1,0 +1,1136 @@
+namespace membox
+
+// `membox connect` tests. Every case runs against a throwaway `HOME` and an empty `PATH` with
+// `std.sys.Env.Fixed`, `std.sys.Stdio.Capture` and `std.sys.Clock.Fixed`, so no real agent
+// config is read or written and every backup name is deterministic.
+
+priv struct ConnectRun {
+    code: u8,
+    out: str,
+    err: str,
+}
+
+priv fn run_connect(home: str, bin: str, args: Vec<str>, feed: str) -> ConnectRun needs { std.sys.Fs } {
+    run_connect_with([("HOME", home.clone()), ("PATH", bin.clone())], args, feed)
+}
+
+priv fn run_connect_with(pairs: [(str, str)], args: Vec<str>, feed: str) -> ConnectRun needs { std.sys.Fs } {
+    let map = std.sys.EnvMap.from(pairs) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(map), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        if feed.len() > 0 {
+            std.sys.Stdio.Capture.feed_text(feed)
+        }
+        let code: u8 = connect_main(args)
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        ConnectRun { code: code, out: out, err: err }
+    }
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = std.path.parent(path) ?? ""
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn write_file_mode(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = std.path.parent(path) ?? ""
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, mode)?
+    let failure: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        .None
+    } catch {
+        e => { .Some(e) },
+    }
+    std.sys.Fs.close(fd)?
+    let .Some(e) = failure else { return }
+    fail e
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn is_mode(path: str, want: u16) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    (st.mode & 0o777) == want
+}
+
+priv fn is_symlink(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    st.kind is .Symlink
+}
+
+priv fn home_of(base: str) -> str {
+    std.path.join(base, "home")
+}
+
+priv fn bin_of(base: str) -> str {
+    std.path.join(base, "bin")
+}
+
+priv fn opencode_config(home: str) -> str {
+    std.path.join(std.path.join(std.path.join(home, ".config"), "opencode"), "opencode.json")
+}
+
+priv fn opencode_agents(home: str) -> str {
+    std.path.join(std.path.join(std.path.join(home, ".config"), "opencode"), "AGENTS.md")
+}
+
+priv fn pi_dir(home: str) -> str {
+    std.path.join(std.path.join(home, ".pi"), "agent")
+}
+
+priv fn claude_config(home: str) -> str {
+    std.path.join(home, ".claude.json")
+}
+
+priv fn claude_instructions(home: str) -> str {
+    std.path.join(std.path.join(home, ".claude"), "CLAUDE.md")
+}
+
+priv fn codex_config(home: str) -> str {
+    std.path.join(std.path.join(home, ".codex"), "config.toml")
+}
+
+priv fn cursor_config(home: str) -> str {
+    std.path.join(std.path.join(home, ".cursor"), "mcp.json")
+}
+
+priv fn cursor_rule(home: str) -> str {
+    std.path.join(std.path.join(std.path.join(home, ".cursor"), "rules"), "membox.mdc")
+}
+
+priv fn stdio_entry(text: str) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    let v = std.json.Value.parse(text)?
+    let servers = v.get("mcpServers")?
+    servers.get("membox")?
+}
+
+priv fn local_entry(text: str) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    let v = std.json.Value.parse(text)?
+    let mcp = v.get("mcp")?
+    let servers = mcp.get("servers")?
+    servers.get("membox")?
+}
+
+priv fn stdio_entry_ok(text: str, slug: str) -> bool fails { std.json.Bad, std.NotFound } {
+    let entry = stdio_entry(text)?
+    let ty: str = entry.get("type")?.as_str() ?? ""
+    let cmd: str = entry.get("command")?.as_str() ?? ""
+    let args = entry.get("args")?
+    let a0: str = args.at(0)?.as_str() ?? ""
+    let env = entry.get("env")?
+    let agent: str = env.get("MEMBOX_AGENT")?.as_str() ?? ""
+    ty == "stdio" && cmd == "membox" && args.len() == 1 && a0 == "mcp" && agent == slug
+}
+
+priv fn local_entry_ok(text: str, slug: str) -> bool fails { std.json.Bad, std.NotFound } {
+    let entry = local_entry(text)?
+    let ty: str = entry.get("type")?.as_str() ?? ""
+    let command = entry.get("command")?
+    let c0: str = command.at(0)?.as_str() ?? ""
+    let c1: str = command.at(1)?.as_str() ?? ""
+    let environment = entry.get("environment")?
+    let agent: str = environment.get("MEMBOX_AGENT")?.as_str() ?? ""
+    ty == "local" && command.len() == 2 && c0 == "membox" && c1 == "mcp" && agent == slug
+}
+
+priv const STAMP: str = "19700101-000000"
+
+// ---------------------------------------------------------------------------
+// Cases
+// ---------------------------------------------------------------------------
+
+priv fn case_dry_run(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(pi_dir(home))?
+    let claude_before: str = "{\n  \"mcpServers\": {\n    \"magpie\": { \"type\": \"http\", \"url\": \"https://example.invalid/mcp\" }\n  }\n}\n"
+    write_file(claude_config(home), claude_before)?
+    let run = run_connect(home, bin, ["--dry-run"], "")
+    if run.code != 0 {
+        out.push("dry-run exit ${run.code}: ${run.out}")
+    }
+    if !run.out.contains("would create") {
+        out.push("dry-run did not plan a create: ${run.out}")
+    }
+    if !run.out.contains("would back up") {
+        out.push("dry-run did not plan a backup: ${run.out}")
+    }
+    if !run.out.contains("MEMBOX_AGENT") {
+        out.push("dry-run did not print the redacted snippet: ${run.out}")
+    }
+    if exists(std.path.join(pi_dir(home), "mcp.json")) {
+        out.push("dry-run created the Pi config")
+    }
+    if exists(std.path.join(pi_dir(home), "AGENTS.md")) {
+        out.push("dry-run created the Pi instruction file")
+    }
+    let claude_after: str = read_file(claude_config(home))?
+    if claude_after != claude_before {
+        out.push("dry-run rewrote the Claude config")
+    }
+    if exists("${claude_config(home)}${BACKUP_TAG}${STAMP}") {
+        out.push("dry-run wrote a backup")
+    }
+    out
+}
+
+priv fn case_creates_missing_pi_config(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(pi_dir(home))?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 0 {
+        out.push("exit ${run.code}: ${run.out}")
+    }
+    let cfg: str = std.path.join(pi_dir(home), "mcp.json")
+    if !exists(cfg) {
+        out.push("Pi config was not created")
+        return out
+    }
+    let text: str = read_file(cfg)?
+    if !stdio_entry_ok(text, "pi")? {
+        out.push("Pi entry is wrong: ${text}")
+    }
+    if exists("${cfg}${BACKUP_TAG}${STAMP}") {
+        out.push("a backup was written for a file that did not exist")
+    }
+    let agents: str = read_file(std.path.join(pi_dir(home), "AGENTS.md"))?
+    if !agents.contains(INSTRUCTION_LINE) {
+        out.push("Pi instruction line missing: ${agents}")
+    }
+    out
+}
+
+priv fn case_opencode_v2_insert(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let cfg: str = opencode_config(home)
+    let before: str = "{\n  \"$$schema\": \"https://opencode.ai/config.json\",\n  \"mcp\": {\n    \"magpie\": { \"type\": \"remote\", \"url\": \"https://example.invalid/mcp\" }\n  },\n  \"model\": \"some/model\"\n}\n"
+    write_file(cfg, before)?
+    write_file(opencode_agents(home), "# local rules")?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 0 {
+        out.push("exit ${run.code}: ${run.out}")
+    }
+    let text: str = read_file(cfg)?
+    if !local_entry_ok(text, "opencode")? {
+        out.push("OpenCode V2 entry is wrong: ${text}")
+    }
+    if !text.contains("\"magpie\"") || !text.contains("https://example.invalid/mcp") {
+        out.push("legacy mcp.magpie was not preserved: ${text}")
+    }
+    if !text.contains("\"$$schema\": \"https://opencode.ai/config.json\"") {
+        out.push("$$schema was not preserved: ${text}")
+    }
+    if !text.contains("\"model\": \"some/model\"") {
+        out.push("model was not preserved: ${text}")
+    }
+    if !exists("${cfg}${BACKUP_TAG}${STAMP}") {
+        out.push("no backup for the OpenCode config")
+    }
+    let agents: str = read_file(opencode_agents(home))?
+    if !agents.contains("# local rules") || !agents.contains(INSTRUCTION_LINE) {
+        out.push("instruction line was not appended: ${agents}")
+    }
+    out
+}
+
+priv fn case_claude_mode_preserved(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let cfg: str = claude_config(home)
+    let before: str = "{\n  \"userID\": \"redacted\",\n  \"mcpServers\": {\n    \"magpie\": { \"type\": \"http\", \"url\": \"https://example.invalid/mcp\" }\n  }\n}\n"
+    write_file_mode(cfg, before, 0o600)?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 0 {
+        out.push("exit ${run.code}: ${run.out}")
+    }
+    if !is_mode(cfg, 0o600)? {
+        out.push("the Claude config lost its 0600 mode")
+    }
+    let bak: str = "${cfg}${BACKUP_TAG}${STAMP}"
+    if !exists(bak) {
+        out.push("no backup for the Claude config")
+    } else {
+        if !is_mode(bak, 0o600)? {
+            out.push("the backup lost its 0600 mode")
+        }
+        let kept: str = read_file(bak)?
+        if kept != before {
+            out.push("the backup does not hold the original bytes")
+        }
+    }
+    let text: str = read_file(cfg)?
+    if !stdio_entry_ok(text, "claude-code")? {
+        out.push("Claude entry is wrong: ${text}")
+    }
+    if !text.contains("\"userID\": \"redacted\"") {
+        out.push("unrelated Claude fields were dropped: ${text}")
+    }
+    if !text.contains("\"magpie\"") {
+        out.push("the existing Claude server was dropped: ${text}")
+    }
+    out
+}
+
+priv fn case_codex_toml_and_idempotent(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let cfg: str = codex_config(home)
+    let before: str = "# top comment\nmodel = \"gpt-x\"\n\n[mcp_servers.magpie] # existing server\nurl = \"http://127.0.0.1:1/mcp\" # inline comment\nstartup_timeout_sec = 50\n\n[tui]\ntheme = \"dark\" # tui comment\n"
+    write_file(cfg, before)?
+    let first = run_connect(home, bin, ["--yes"], "")
+    if first.code != 0 {
+        out.push("first run exit ${first.code}: ${first.out}")
+    }
+    let text: str = read_file(cfg)?
+    for needle in ["# top comment", "# inline comment", "# tui comment", "[mcp_servers.magpie]", "startup_timeout_sec = 50", "[mcp_servers.membox]", "command = \"membox\"", "args = [\"mcp\"]", "MEMBOX_AGENT = \"codex\""] {
+        if !text.contains(needle) {
+            out.push("TOML lost or missed \"${needle}\": ${text}")
+        }
+    }
+    let second = run_connect(home, bin, ["--yes"], "")
+    if second.code != 0 {
+        out.push("second run exit ${second.code}: ${second.out}")
+    }
+    if !second.out.contains("already connected") {
+        out.push("second run did not report an unchanged Codex config: ${second.out}")
+    }
+    let again: str = read_file(cfg)?
+    if again != text {
+        out.push("the second run rewrote the Codex config")
+    }
+    let bak: str = "${cfg}${BACKUP_TAG}${STAMP}"
+    if !exists(bak) {
+        out.push("no backup for the Codex config")
+    }
+    if read_file(bak)? != before {
+        out.push("the Codex backup does not hold the original bytes")
+    }
+    out
+}
+
+priv fn case_skips_malformed_json(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let cfg: str = opencode_config(home)
+    let jsonc: str = "{\n  // a comment OpenCode itself allows\n  \"mcp\": {}\n}\n"
+    write_file(cfg, jsonc)?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 1 {
+        out.push("expected exit 1 for a JSONC config, got ${run.code}: ${run.out}")
+    }
+    if !run.out.contains("not strict JSON") {
+        out.push("no skip message for the JSONC config: ${run.out}")
+    }
+    if read_file(cfg)? != jsonc {
+        out.push("the JSONC config was modified")
+    }
+    if exists("${cfg}${BACKUP_TAG}${STAMP}") {
+        out.push("a backup was written for a config that was left untouched")
+    }
+    let pi_cfg: str = std.path.join(pi_dir(home), "mcp.json")
+    let trailing: str = "{\n  \"mcpServers\": {\n    \"magpie\": { \"type\": \"stdio\" },\n  }\n}\n"
+    write_file(pi_cfg, trailing)?
+    let second = run_connect(home, bin, ["--yes"], "")
+    if second.code != 1 {
+        out.push("expected exit 1 for a trailing-comma config, got ${second.code}: ${second.out}")
+    }
+    if read_file(pi_cfg)? != trailing {
+        out.push("the trailing-comma config was modified")
+    }
+    out
+}
+
+priv fn case_second_run_is_idempotent(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(pi_dir(home))?
+    let first = run_connect(home, bin, ["--yes"], "")
+    if first.code != 0 {
+        out.push("first run exit ${first.code}: ${first.out}")
+    }
+    let cfg: str = std.path.join(pi_dir(home), "mcp.json")
+    let text: str = read_file(cfg)?
+    let second = run_connect(home, bin, ["--yes"], "")
+    if second.code != 0 {
+        out.push("second run exit ${second.code}: ${second.out}")
+    }
+    if !second.out.contains("already connected") {
+        out.push("second run did not report an unchanged Pi config: ${second.out}")
+    }
+    if read_file(cfg)? != text {
+        out.push("the second run rewrote the Pi config")
+    }
+    if exists("${cfg}${BACKUP_TAG}${STAMP}") {
+        out.push("an unchanged rerun wrote a backup")
+    }
+    out
+}
+
+priv fn case_backup_stamp_and_collision(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let cfg: str = claude_config(home)
+    let before: str = "{\n  \"mcpServers\": {}\n}\n"
+    write_file(cfg, before)?
+    let bak: str = "${cfg}${BACKUP_TAG}${STAMP}"
+    write_file(bak, "earlier backup\n")?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 1 {
+        out.push("expected exit 1 on a backup collision, got ${run.code}: ${run.out}")
+    }
+    if !run.out.contains("cannot back up") {
+        out.push("no backup-collision message: ${run.out}")
+    }
+    if read_file(cfg)? != before {
+        out.push("the config was modified although its backup failed")
+    }
+    if read_file(bak)? != "earlier backup\n" {
+        out.push("the existing backup was overwritten")
+    }
+    out
+}
+
+priv fn case_instruction_append_and_magpie_skip(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let cfg: str = opencode_config(home)
+    write_file(cfg, "{}\n")?
+    let agents: str = opencode_agents(home)
+    write_file(agents, "# rules without a trailing newline")?
+    let claude_cfg: str = claude_config(home)
+    write_file(claude_cfg, "{}\n")?
+    let claude_md: str = claude_instructions(home)
+    let magpie: str = "<!-- magpie:begin - written by magpie -->\nbody\n<!-- magpie:end -->\n"
+    write_file(claude_md, magpie)?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 0 {
+        out.push("exit ${run.code}: ${run.out}")
+    }
+    let text: str = read_file(agents)?
+    if !text.starts_with("# rules without a trailing newline\n") {
+        out.push("the newline guard was not applied: ${text}")
+    }
+    if !text.contains(INSTRUCTION_LINE) {
+        out.push("the instruction line is missing: ${text}")
+    }
+    if !exists("${agents}${BACKUP_TAG}${STAMP}") {
+        out.push("no backup for the instruction file")
+    }
+    if read_file(claude_md)? != magpie {
+        out.push("the magpie-managed instruction file was modified")
+    }
+    if !run.out.contains("magpie") {
+        out.push("no magpie warning: ${run.out}")
+    }
+    out
+}
+
+priv fn case_cursor_rule_and_hint(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(std.path.join(home, ".cursor"))?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 0 {
+        out.push("exit ${run.code}: ${run.out}")
+    }
+    let cfg: str = cursor_config(home)
+    if !exists(cfg) {
+        out.push("the Cursor config was not created")
+    } else if !stdio_entry_ok(read_file(cfg)?, "cursor")? {
+        out.push("Cursor entry is wrong: ${read_file(cfg)?}")
+    }
+    let rule: str = read_file(cursor_rule(home))?
+    if !rule.contains("alwaysApply: true") || !rule.contains("description: membox opening brief") {
+        out.push("the Cursor rule frontmatter is missing: ${rule}")
+    }
+    if !rule.contains(INSTRUCTION_LINE) {
+        out.push("the Cursor rule has no instruction line: ${rule}")
+    }
+    if !run.out.contains("cursor-agent mcp enable membox") {
+        out.push("no Cursor approval hint: ${run.out}")
+    }
+    out
+}
+
+priv fn case_symlinked_config(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let real: str = std.path.join(base, "real-opencode.json")
+    write_file(real, "{\n  \"mcp\": {}\n}\n")?
+    let link: str = opencode_config(home)
+    let parent: str = std.path.parent(link) ?? ""
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.symlink(real, link)?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 0 {
+        out.push("exit ${run.code}: ${run.out}")
+    }
+    if !is_symlink(link)? {
+        out.push("the symlink was replaced by a regular file")
+    }
+    let text: str = read_file(real)?
+    if !local_entry_ok(text, "opencode")? {
+        out.push("the real file behind the symlink was not updated: ${text}")
+    }
+    if !exists("${real}${BACKUP_TAG}${STAMP}") {
+        out.push("no backup next to the real file")
+    }
+    if exists("${link}${BACKUP_TAG}${STAMP}") {
+        out.push("a backup was written next to the symlink")
+    }
+    out
+}
+
+priv fn case_prompts(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(pi_dir(home))?
+    let cfg: str = std.path.join(pi_dir(home), "mcp.json")
+    let declined = run_connect(home, bin, [], "n\n")
+    if declined.code != 0 {
+        out.push("declining the register prompt exited ${declined.code}: ${declined.out}")
+    }
+    if exists(cfg) {
+        out.push("a declined register prompt still wrote the config")
+    }
+    let line_only = run_connect(home, bin, [], "y\nn\n")
+    if line_only.code != 0 {
+        out.push("declining the instruction prompt exited ${line_only.code}: ${line_only.out}")
+    }
+    if !exists(cfg) {
+        out.push("accepting the register prompt did not write the config")
+    }
+    if exists(std.path.join(pi_dir(home), "AGENTS.md")) {
+        out.push("a declined instruction prompt still wrote the instruction file")
+    }
+    let defaults = run_connect(home, bin, [], "\n\n")
+    if defaults.code != 0 {
+        out.push("default answers exited ${defaults.code}: ${defaults.out}")
+    }
+    if !exists(std.path.join(pi_dir(home), "AGENTS.md")) {
+        out.push("the default answer did not add the instruction line")
+    } else if !read_file(std.path.join(pi_dir(home), "AGENTS.md"))?.contains(INSTRUCTION_LINE) {
+        out.push("the default answer wrote the wrong instruction content")
+    }
+    out
+}
+
+priv fn case_yes_skips_prompts(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(pi_dir(home))?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 0 {
+        out.push("exit ${run.code}: ${run.out}")
+    }
+    if run.out.contains("[Y/n]") {
+        out.push("--yes still printed a prompt: ${run.out}")
+    }
+    if !exists(std.path.join(pi_dir(home), "mcp.json")) {
+        out.push("--yes did not write the config")
+    }
+    if !exists(std.path.join(pi_dir(home), "AGENTS.md")) {
+        out.push("--yes did not write the instruction file")
+    } else if !read_file(std.path.join(pi_dir(home), "AGENTS.md"))?.contains(INSTRUCTION_LINE) {
+        out.push("--yes wrote the wrong instruction content")
+    }
+    out
+}
+
+priv fn case_all_slugs(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(pi_dir(home))?
+    std.sys.Fs.make_dir_all(std.path.join(home, ".cursor"))?
+    write_file(opencode_config(home), "{}\n")?
+    write_file(claude_config(home), "{}\n")?
+    write_file(codex_config(home), "model = \"gpt-x\"\n")?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 0 {
+        out.push("exit ${run.code}: ${run.out}")
+    }
+    if !local_entry_ok(read_file(opencode_config(home))?, "opencode")? {
+        out.push("opencode slug is wrong: ${read_file(opencode_config(home))?}")
+    }
+    if !stdio_entry_ok(read_file(std.path.join(pi_dir(home), "mcp.json"))?, "pi")? {
+        out.push("pi slug is wrong")
+    }
+    if !stdio_entry_ok(read_file(claude_config(home))?, "claude-code")? {
+        out.push("claude-code slug is wrong: ${read_file(claude_config(home))?}")
+    }
+    if !stdio_entry_ok(read_file(cursor_config(home))?, "cursor")? {
+        out.push("cursor slug is wrong: ${read_file(cursor_config(home))?}")
+    }
+    let toml_text: str = read_file(codex_config(home))?
+    if !toml_text.contains("MEMBOX_AGENT = \"codex\"") {
+        out.push("codex slug is wrong: ${toml_text}")
+    }
+    out
+}
+
+priv fn case_usage_error(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let run = run_connect(home, bin, ["--bogus"], "")
+    if run.code != 2 {
+        out.push("expected exit 2 for an unknown flag, got ${run.code}")
+    }
+    if !run.err.contains("usage: membox connect") {
+        out.push("no usage message: ${run.err}")
+    }
+    out
+}
+
+
+priv fn case_env_overrides(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let oc_dir: str = std.path.join(base, "oc")
+    let pi_dir_override: str = std.path.join(base, "pi-agent")
+    let claude_dir: str = std.path.join(base, "claude-home")
+    let codex_dir: str = std.path.join(base, "codex-home")
+    let oc_cfg: str = std.path.join(oc_dir, "custom.json")
+    write_file(oc_cfg, "{}\n")?
+    std.sys.Fs.make_dir_all(pi_dir_override)?
+    std.sys.Fs.make_dir_all(claude_dir)?
+    std.sys.Fs.make_dir_all(codex_dir)?
+    write_file(claude_config(home), "{}\n")?
+    let run = run_connect_with([
+        ("HOME", home.clone()),
+        ("PATH", bin.clone()),
+        ("OPENCODE_CONFIG", oc_cfg.clone()),
+        ("PI_CODING_AGENT_DIR", pi_dir_override.clone()),
+        ("CLAUDE_CONFIG_DIR", claude_dir.clone()),
+        ("CODEX_HOME", codex_dir.clone()),
+    ], ["--yes"], "")
+    if run.code != 0 {
+        out.push("exit ${run.code}: ${run.out}")
+    }
+    if !local_entry_ok(read_file(oc_cfg)?, "opencode")? {
+        out.push("OPENCODE_CONFIG was ignored: ${run.out}")
+    }
+    let pi_cfg: str = std.path.join(pi_dir_override, "mcp.json")
+    if !exists(pi_cfg) {
+        out.push("PI_CODING_AGENT_DIR was ignored: ${run.out}")
+    } else if !stdio_entry_ok(read_file(pi_cfg)?, "pi")? {
+        out.push("the Pi override entry is wrong: ${read_file(pi_cfg)?}")
+    }
+    let claude_override: str = std.path.join(claude_dir, ".claude.json")
+    if !exists(claude_override) {
+        out.push("CLAUDE_CONFIG_DIR was ignored: ${run.out}")
+    } else if !stdio_entry_ok(read_file(claude_override)?, "claude-code")? {
+        out.push("the Claude override entry is wrong: ${read_file(claude_override)?}")
+    }
+    if !exists(std.path.join(claude_dir, "CLAUDE.md")) {
+        out.push("the Claude override instruction file was not created")
+    }
+    if read_file(claude_config(home))? != "{}\n" {
+        out.push("the default Claude config was touched despite the override")
+    }
+    let codex_cfg: str = std.path.join(codex_dir, "config.toml")
+    if !exists(codex_cfg) {
+        out.push("CODEX_HOME was ignored: ${run.out}")
+    } else if !read_file(codex_cfg)?.contains("MEMBOX_AGENT = \"codex\"") {
+        out.push("the Codex override entry is wrong: ${read_file(codex_cfg)?}")
+    }
+    if !exists(std.path.join(codex_dir, "AGENTS.md")) {
+        out.push("the Codex override instruction file was not created")
+    }
+    out
+}
+
+priv fn case_path_detection(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(home)?
+    write_file(std.path.join(bin, "pi"), "#!/bin/sh\n")?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 0 {
+        out.push("exit ${run.code}: ${run.out}")
+    }
+    if !run.out.contains("[x] Pi") {
+        out.push("a binary on PATH did not count as installed: ${run.out}")
+    }
+    let cfg: str = std.path.join(pi_dir(home), "mcp.json")
+    if !exists(cfg) {
+        out.push("the Pi config was not created for a PATH-only install")
+    } else if !stdio_entry_ok(read_file(cfg)?, "pi")? {
+        out.push("the PATH-only Pi entry is wrong: ${read_file(cfg)?}")
+    }
+    out
+}
+
+priv fn case_stamp_from_clock(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let cfg: str = claude_config(home)
+    write_file(cfg, "{}\n")?
+    let map = std.sys.EnvMap.from([("HOME", home.clone()), ("PATH", bin.clone())]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(map), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let want = std.time.parse_rfc3339("2026-12-30T15:30:45Z")?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: want.ns })
+        let code: u8 = connect_main(["--yes"])
+        let text: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if code != 0 {
+            out.push("exit ${code}: ${text}")
+        }
+        if !text.contains(".membox-bak.20261230-153045") {
+            out.push("the backup name does not use the clock: ${text}")
+        }
+        if !exists("${cfg}${BACKUP_TAG}20261230-153045") {
+            out.push("no backup with the clock-derived name")
+        }
+    }
+    out
+}
+
+
+// Seeds `~/.claude.json` in a fresh home under `base/<tag>` and checks the resulting document.
+priv fn check_claude_insert(base: str, tag: str, src: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let home: str = std.path.join(base, tag)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let cfg: str = claude_config(home)
+    write_file(cfg, src)?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 0 {
+        out.push("[${tag}] exit ${run.code}: ${run.out}")
+        return out
+    }
+    let text: str = read_file(cfg)?
+    let entry = stdio_entry(text)?
+    let agent: str = entry.get("env")?.get("MEMBOX_AGENT")?.as_str() ?? ""
+    if agent != "claude-code" {
+        out.push("[${tag}] wrong entry: ${text}")
+    }
+    out
+}
+
+priv fn case_compact_json_shapes(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let empty_nested = check_claude_insert(base, "empty-nested", "{\"mcpServers\": {}}\n")?
+    for f in empty_nested {
+        out.push(f.clone())
+    }
+    let legacy = check_claude_insert(base, "legacy", "{\"mcpServers\":{\"magpie\":{\"type\":\"http\",\"url\":\"https://example.invalid\"}},\"userID\":\"redacted\"}")?
+    for f in legacy {
+        out.push(f.clone())
+    }
+    let legacy_text: str = read_file(claude_config(std.path.join(base, "legacy")))?
+    if !legacy_text.contains("\"magpie\":{\"type\":\"http\",\"url\":\"https://example.invalid\"}") {
+        out.push("compact legacy bytes were not preserved: ${legacy_text}")
+    }
+    if !legacy_text.contains("\"userID\":\"redacted\"") {
+        out.push("the unrelated top-level key was dropped: ${legacy_text}")
+    }
+    let not_object = check_claude_insert(base, "not-object", "{\"mcpServers\": []}\n")?
+    if not_object.len() == 0 {
+        out.push("a non-object mcpServers was silently edited")
+    }
+    if read_file(claude_config(std.path.join(base, "not-object")))? != "{\"mcpServers\": []}\n" {
+        out.push("a non-object mcpServers was modified")
+    }
+    out
+}
+
+priv fn case_stale_registration_replaced(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let home: str = home_of(base)
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+    let cfg: str = claude_config(home)
+    let before: str = "{\n  \"mcpServers\": {\n    \"membox\": { \"type\": \"stdio\", \"command\": \"membox-old\", \"args\": [\"old\"], \"env\": { \"MEMBOX_AGENT\": \"other\" } },\n    \"magpie\": { \"type\": \"http\", \"url\": \"https://example.invalid\" }\n  },\n  \"userID\": \"redacted\"\n}\n"
+    write_file(cfg, before)?
+    let run = run_connect(home, bin, ["--yes"], "")
+    if run.code != 0 {
+        out.push("exit ${run.code}: ${run.out}")
+    }
+    let text: str = read_file(cfg)?
+    if !stdio_entry_ok(text, "claude-code")? {
+        out.push("a stale registration was not replaced: ${text}")
+    }
+    if text.contains("membox-old") {
+        out.push("the stale command is still present: ${text}")
+    }
+    if !text.contains("\"magpie\"") || !text.contains("\"userID\": \"redacted\"") {
+        out.push("unrelated keys were dropped while replacing: ${text}")
+    }
+    if !exists("${cfg}${BACKUP_TAG}${STAMP}") {
+        out.push("no backup when replacing a stale registration")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "connect --dry-run prints a plan and changes nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_dry_run(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect creates a missing Pi config and instruction file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_creates_missing_pi_config(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+            std.json.Bad => { ["config is not strict JSON"] },
+            std.NotFound => { ["missing JSON key"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect inserts OpenCode mcp.servers and keeps the legacy server" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_opencode_v2_insert(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+            std.json.Bad => { ["config is not strict JSON"] },
+            std.NotFound => { ["missing JSON key"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect keeps the Claude config and its backup at mode 0600" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_claude_mode_preserved(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+            std.json.Bad => { ["config is not strict JSON"] },
+            std.NotFound => { ["missing JSON key"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect edits Codex TOML in place and reruns idempotently" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_codex_toml_and_idempotent(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect leaves malformed JSON and JSONC untouched" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_skips_malformed_json(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect second run writes nothing and no new backup" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_second_run_is_idempotent(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect names backups with the clock stamp and fails safely on a collision" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_backup_stamp_and_collision(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect appends the instruction line and skips a magpie-managed file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_instruction_append_and_magpie_skip(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect writes the Cursor rule file and prints the approval hint" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_cursor_rule_and_hint(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+            std.json.Bad => { ["config is not strict JSON"] },
+            std.NotFound => { ["missing JSON key"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect resolves a symlinked config before writing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_symlinked_config(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+            std.json.Bad => { ["config is not strict JSON"] },
+            std.NotFound => { ["missing JSON key"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect prompts default to yes and honour a decline" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_prompts(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect --yes skips every prompt" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_yes_skips_prompts(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect writes the right MEMBOX_AGENT slug for every agent" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_all_slugs(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+            std.json.Bad => { ["config is not strict JSON"] },
+            std.NotFound => { ["missing JSON key"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect rejects an unknown flag with a usage error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_usage_error(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect honours the agent config path overrides" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_env_overrides(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+            std.json.Bad => { ["config is not strict JSON"] },
+            std.NotFound => { ["missing JSON key"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect detects an agent whose binary is on PATH" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_path_detection(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+            std.json.Bad => { ["config is not strict JSON"] },
+            std.NotFound => { ["missing JSON key"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect names backups with the local wall clock" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_stamp_from_clock(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect inserts into compact and empty JSON objects" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_compact_json_shapes(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+            std.json.Bad => { ["config is not strict JSON"] },
+            std.NotFound => { ["missing JSON key"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect replaces a stale membox registration only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_stale_registration_replaced(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+            std.json.Bad => { ["config is not strict JSON"] },
+            std.NotFound => { ["missing JSON key"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
