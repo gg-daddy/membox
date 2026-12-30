@@ -128,3 +128,13 @@ The 10k fixture has 7000 active memories (3000 two-row topic chains + 4000 loose
 - `remember` for a new topic via `open_rw` including the similarity query: p50 104.7 ms / p95 117.3 ms.
 - Brief budget edge: when the first ordered item is a long Chinese pinned note exceeding `max_bytes: 512`, the spike emitted 0 items and only `(+N more, use recall)` (valid UTF-8, <= 512 bytes). With a short pinned item followed by long items it emitted the short item plus the footer (79 bytes). The rule for truncating or skipping an oversized item still needs to be specified.
 
+### `membox connect` survey
+
+- All five agents are installed on this host. Existing MCP configs: OpenCode `~/.config/opencode/opencode.json` (strict JSON today, JSONC supported by the client), Claude Code `~/.claude.json` (strict JSON, mode 0600, top-level `mcpServers`), Codex `~/.codex/config.toml` (TOML, `[mcp_servers.<name>]`). `~/.pi/agent/mcp.json` and `~/.cursor/mcp.json` do not exist yet and would be created; Pi's active `pi-mcp-adapter` also reads `~/.pi/agent/mcp.json`.
+- OpenCode v2.7.0 canonical MCP shape is `mcp.servers.membox` with `type: "local"`, `command: ["membox", "mcp"]`, `environment`; direct `mcp.membox` (PRD Appendix A) is the deprecated legacy shape. Pi, Claude Code and Cursor use `mcpServers` entries with `command: "membox"`, `args: ["mcp"]`, `env`.
+- The four existing global instruction files (`~/.config/opencode/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.pi/agent/AGENTS.md`) are magpie-managed (`<!-- magpie:begin -->` ... `<!-- magpie:end -->`), so an appended membox line risks being overwritten on sync. Cursor has no global `AGENTS.md`; its global rules are `~/.cursor/rules/**/*.mdc`.
+- Blood `toml` package (pure Blood, add as a dependency) preserves comments and formatting, appends `[mcp_servers.membox]` + env subtable at EOF, re-parses, and is idempotent on re-edit.
+- Blood `std.json` is strict JSON only: `ParseOptions` has no comments/trailing-comma mode, and no first-party JSONC editor exists. `Doc`/`Value`/`Cursor` offsets and `Writer.field_raw` support surgical span insertion for strict JSON; JSONC requires a custom scanner, CLI delegation, or the PRD's error-and-skip path.
+- `Fs.write` (service method) is atomic and preserves an existing file's mode (needed for 0600 `~/.claude.json`); `Fs.write_atomic` creates a 0644 temp and replaces symlinks. `Fs.copy_file` preserves mode for backups.
+- Backup timestamps need no external process: `Clock.wall()` -> `std.time.local()` -> `std.time.format_civil(..., "%Y%m%d-%H%M%S")` works and uses local time (`Asia/Tokyo` on this host); same-second collisions need `CopyOptions { overwrite: .FailIfExists, mode: .Preserve }` or skipping unchanged backups.
+
