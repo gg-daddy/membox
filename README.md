@@ -74,3 +74,57 @@ blood build
 ```
 
 Requires Blood v0.0.27.
+
+## Verified on Blood 0.0.27
+
+Phase-0 capability spike run on `omarchy-dev` (Linux x86_64) with Blood 0.0.27 (`#b574eb11`), clang 23.1.7 and system `sqlite3` 3.55.0. Dependencies resolved from `.Blood` release v0.0.27 (`bsqlite`, `mcp` + `jsonrpc`, `mcp.stdio`, test-only `verify`, commit `635fdfc3b31d`). Measurements below come from a throwaway release-build package and Python harness kept outside this repository.
+
+### Package, build and runtime API
+
+- `blood pkg add bsqlite --caps Clock,Fs,Random,Stdio`; `mcp` is pure and pulls `jsonrpc`; `mcp.stdio` is a separate dependency with `--caps Stdio`; `verify` is a test dependency.
+- The `src/` + `tests/` layout works with `src: "."` (or no `src` field). Setting `src: "src"` hides `tests/`.
+- `Database` is linear: bind it, then `defer bsqlite.Database.close(move db)` so every error path consumes it.
+- `Database.open` is read-only. Writers use `open_rw`, `open_rw_trusted` or `open_writer`. On a 10k-row DB, `open_rw` costs about 8-10 ms per open plus about 40 ms in the first write transaction; `open_rw_trusted` costs about 1 ms per open and about 10 ms in the first write transaction.
+- No C FFI route exists in the standard layer: `std.sys.FsSys` and `std.os.Libc` (for `fchmod`, `std.sys.cwd()`) require the package `.Ffi` capability. Verified pure-`Fs` replacements: `Fs.resolve(".")` for canonical cwd/paths (also works under `MemFs`), `Fs.create_dir_mode(dir, 0o700)` and `Fs.open_mode_os(path, OpenHow.ReadWriteCreate, 0o600)` to pre-create the DB file. A pre-created 0600 file and its `-wal`/`-shm` sidecars stayed 0600 while open. `TempDir.with_prefix` needs `SystemFs` + `SystemEnv`.
+- `std.sys.MemFs` supports bsqlite `open_rw`, WAL, FTS5, partial indexes, `transaction_immediate` and rollback.
+- There is no `std.sys.data_dir()`; construct `$XDG_DATA_HOME/membox/membox.db` or `$HOME/.local/share/membox/membox.db` via `std.sys.Env`. `std.os.args()[0]` is the first user argument (the program path is omitted).
+- `std.hash.Xxh64` gives deterministic 16-hex repo ids. `std.sys.Random.bytes(n)` is the OS random service call.
+- Spike gate status: `blood check` passed, all 11 tests passed, release build succeeded. `blood lint` exited 1 with non-blocking warnings/advice in the throwaway spike (`needless_clone`, `clone_in_loop`, `unmarked_copy`); the real package must satisfy lint.
+
+### SQLite, FTS5 and CJK
+
+- WAL (`PRAGMA journal_mode=WAL` returns `wal`) works. `sqlite3` 3.55.0 reads the resulting database, its FTS5 table and `bm25()` results.
+- Partial unique index `CREATE UNIQUE INDEX ... WHERE topic IS NOT NULL AND status = 'active'` works: duplicate active `(scope, topic)` raises `Error.Constraint` with kind `Unique`; non-active duplicates and null topics are allowed. Schema DDL and FTS5 creation inside `transaction_immediate` work; `INSERT OR IGNORE` works; `DELETE FROM memories_fts WHERE rowid = ?` works for the default FTS5 table. A failed transaction rolls back all writes and leaves the handle usable.
+- `set_busy_timeout(std.time.millis(n))` waits inside the engine: a 100 ms timeout raises `Error.Busy` after about 100 ms; a 5000 ms timeout waited about 900 ms for a writer to release. After `Error.Busy` on `BEGIN IMMEDIATE`, retrying `transaction_immediate` on the same handle works without reopening.
+- `open_rw` itself can fail `database is locked` during concurrent first-run before the busy timeout is configured. Retrying open+init with exponential backoff is required; 10 rounds x 8 concurrent processes passed after that fix.
+- FTS5 query syntax supported by bsqlite v0.0.27: quoted terms (with `""` escaping), implicit or explicit `AND`, and trailing `*` prefix (`"deploy"*`, `"部署"*`). `OR`, `NOT`, `NEAR`, parentheses/braces/`^`/`:`/`+`/`-` outside quotes fail with `Unsupported` or `Sql`, and column filters (`topic:deploy`) fail. System SQLite supports them, so this is a bsqlite limitation. `bm25()` works for single-term and AND queries.
+- Consequence for search design: the PRD's OR-joined query fails with `unsupported SQLite feature`. Tested workarounds are per-term quoted `MATCH` queries merged in application code (keep the best bm25 rank per rowid, then sort by rank, `created_at DESC`, `id ASC`), or `AND` queries (for CJK bigrams, all bigrams of a substring co-occur, so AND works). The OR workaround needs one FTS query per term.
+- CJK: `unicode61` treats contiguous Han as one token, so application bigrams in `cjk` are required. Two-character substrings hit through bigram tokens. Single-character queries only hit isolated single-character runs; prefix `"部"*` can also match raw long tokens starting with that character, but never a middle character. `LIKE '%char%'` works as a single-character fallback. Overlapping bigrams reconstruct a CJK run as the first bigram plus the suffix after the first character of each following bigram.
+- Hostile inputs quoted term-by-term (quotes, `AND`/`OR`/`NOT`, `*`, brackets, punctuation) never produced SQL syntax errors; punctuation-only quoted terms yield zero rows.
+
+### Scope and paths
+
+- Scope detection with real git repositories, `git worktree add` (`.git` file with `gitdir:` + `commondir`), subdirectories and symlinked paths resolved to the same `repo:<16hex>` and the same `scope_label` read from `.git/config` `origin` URL. No-git fallback uses the resolved cwd and its basename.
+- `Fs.create_dir_mode(..., 0o700)` creates missing components with 0700; concurrent first-run needs the retry/tolerate-exists handling used in the spike.
+- Duplicate basename disambiguation and additional remote URL forms still need implementation tests.
+
+### MCP stdio
+
+- `2025-06-18` and `2025-11-25` `initialize` echo the requested handshake version exactly; `tools/list` returns exactly the 4 tools; pipelined `initialize` + `notifications/initialized` + `tools/list` works. EOF and broken stdout pipe exit 0. Every stdout line is valid JSON-RPC and stderr stayed empty.
+- `initialize` requires `capabilities` and `clientInfo{name,version}`. On the `2026-07-28` modern era, `server/discover`, `tools/list` and `tools/call` work with `_meta` (`protocolVersion` + `clientCapabilities`), `tools/call` includes `resultType: "complete"`, and `initialize` with modern `_meta` returns `-32601 Method not found: initialize`.
+- `mcp.stdio.Runner.next` flushes outbound frames before reading stdin. `Tool.Result` has public `content` and `structured` fields, so custom compact text and `structuredContent` can be returned together; the `.structured<T>()` helper sets JSON fallback text instead.
+- Parameter validation with `std.json.Doc`/`DocNode` rejects wrong types (including floats for integer fields) and out-of-range values: tool-level `isError: true` with `invalid parameter: <name>`. Unknown tool and non-object `arguments` are JSON-RPC `-32602`; malformed JSON is `-32700`.
+- Latency: initialize roundtrip p50 ~2.0 ms / p95 ~2.3 ms (target < 100 ms); first `brief` tool call on a 10k-row DB p50 ~36 ms / p95 ~42 ms.
+
+### Concurrency and 10k performance
+
+The 10k fixture has 7000 active memories (3000 two-row topic chains + 4000 loose notes) in the repository and global scopes plus 3000 superseded rows; the DB is 4.3 MB. Timings are end-to-end process wall time on `omarchy-dev` with the release build, N=25.
+
+- 8 concurrent first-run `init` processes on a missing nested directory: 10 rounds x 8 processes all exited 0 after the open/init retry fix; `schema_version=1`, DB mode 0600, dirs 0700, WAL, `integrity_check=ok`.
+- 8 writer processes x 100 `remember` calls on a shared/contended topic: 800/800 succeeded, 0 failures, 0 surfaced `Busy` (the 5000 ms busy timeout absorbed contention; wall time ~0.5 s), 800 rows, 41 active, 759 superseded, 41 FTS rows, 0 duplicate active topic groups, and all version chains were linear and acyclic.
+- Throughput/recall with `recall_count` update: read-only `recall` p50 14.2 ms / p95 16.3 ms for one English term, 23.1/32.8 ms for two English terms (per-term OR emulation), 17.0/20.5 ms for a three-bigram CJK query. Adding the `recall_count` write via `open_rw` took 64.9/94.3 ms (fails the 50 ms p95 target); the same write via `open_rw_trusted` took 15.6/18.6 ms.
+- `brief` on the 10k fixture: read-only open p50 25.0 ms / p95 28.7 ms; full `open_db` p50 33.9 / p95 37.4 ms. The query itself was about 20 ms; schema DDL and full `open_rw` admission cost the rest.
+- Similarity check (`remember` topic drift): current full implementation p50 57.6 ms / p95 74.3 ms (internal similar query p50 50 ms / p95 58 ms), failing the < 10 ms target. FTS-only per-term floor without the scope join: 6 terms 18.3 ms, 2 terms 8.6 ms; scanning scoped active rows alone took 8.2 ms for 5081 rows.
+- `remember` for a new topic via `open_rw` including the similarity query: p50 104.7 ms / p95 117.3 ms.
+- Brief budget edge: when the first ordered item is a long Chinese pinned note exceeding `max_bytes: 512`, the spike emitted 0 items and only `(+N more, use recall)` (valid UTF-8, <= 512 bytes). With a short pinned item followed by long items it emitted the short item plus the footer (79 bytes). The rule for truncating or skipping an oversized item still needs to be specified.
+
