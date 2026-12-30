@@ -1,5 +1,13 @@
 namespace membox
 
+priv fn t2_scalars_str(cps: [u32]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..cps.len() {
+        let _ = b.push_scalar(cps[i])
+    }
+    b.to_str() ?? ""
+}
+
 priv fn t2_remember_input(seq: u64, scope: str, label: str, topic: Option<str>, note: str, pin: Option<bool>) -> RememberInput {
     RememberInput {
         id: make_memory_id(seq),
@@ -13,22 +21,31 @@ priv fn t2_remember_input(seq: u64, scope: str, label: str, topic: Option<str>, 
 }
 
 test "search: CJK bigrams, reconstruction and query terms" {
-    assert cjk_bigrams("部署分支") == "部署 署分 分支"
-    assert cjk_bigrams("端") == "端"
-    assert cjk_bigrams("deploy端口branch") == "端口"
-    let toks = cjk_bigram_list("部署分支")
+    let phrase = t2_scalars_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
+    let b1 = t2_scalars_str([0x90E8u32, 0x7F72u32])
+    let b2 = t2_scalars_str([0x7F72u32, 0x5206u32])
+    let b3 = t2_scalars_str([0x5206u32, 0x652Fu32])
+    let duan = t2_scalars_str([0x7AEFu32])
+    let duankou = t2_scalars_str([0x7AEFu32, 0x53E3u32])
+    let shu = t2_scalars_str([0x7F72u32])
+
+    assert cjk_bigrams(phrase) == "${b1} ${b2} ${b3}"
+    assert cjk_bigrams(duan) == duan
+    assert cjk_bigrams("deploy${duankou}branch") == duankou
+    let toks = cjk_bigram_list(phrase)
     assert toks.len() == 3
-    assert reconstruct_cjk_run(toks.view_of()) == "部署分支"
-    assert reconstruct_cjk_run(["端"]) == "端"
-    let t = query_terms("deploy 部署分支")
+    assert reconstruct_cjk_run(toks.view_of()) == phrase
+    let one_tok: Vec<str> = [duan.clone()]
+    assert reconstruct_cjk_run(one_tok.view_of()) == duan
+    let t = query_terms("deploy ${phrase}")
     assert t.len() == 4
     assert term_expr(t[0]) == "\"deploy\"*"
-    assert term_expr(t[1]) == "\"部署\""
-    assert term_expr(t[3]) == "\"分支\""
-    let single = query_terms("署")
+    assert term_expr(t[1]) == "\"${b1}\""
+    assert term_expr(t[3]) == "\"${b3}\""
+    let single = query_terms(shu)
     assert single.len() == 1
     assert is_single_char_term(single[0])
-    assert !is_single_char_term(query_terms("部署")[0])
+    assert !is_single_char_term(query_terms(b1)[0])
 }
 
 test "paths: default path precedence, topic normalization and origin labels" {
@@ -50,10 +67,195 @@ test "paths: default path precedence, topic normalization and origin labels" {
     assert repo_name_from_url("https://github.com/acme/membox.git") == "membox"
     assert repo_name_from_url("git@github.com:acme/demo/") == "demo"
     assert normalize_topic(" Deploy-Branch ") == .Some("deploy-branch")
-    assert normalize_topic("部署分支") == .Some("部署分支")
+    let cjk_topic = t2_scalars_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
+    assert normalize_topic(cjk_topic) == .Some(cjk_topic)
     assert normalize_topic("123") == .None
     assert normalize_topic("a b") == .None
     assert normalize_topic("") == .None
+}
+
+test "paths: normalize_topic rejects literal dash and leading-hyphen topics" {
+    assert normalize_topic("-") == .None
+    assert normalize_topic(" - ") == .None
+    assert normalize_topic("--json") == .None
+    assert normalize_topic("-flag") == .None
+    assert normalize_topic("deploy-branch") == .Some("deploy-branch")
+    assert normalize_topic("v1-") == .Some("v1-")
+    let bad_cli = try parse_remember_args(["note", "--topic", "-"])
+    assert bad_cli is .Err(_)
+}
+
+test "paths: origin_url_from_config parses quoted URLs, escapes and inline comments" {
+    let cfg1 = "[core]\nrepositoryformatversion = 0\n[remote \"origin\"] # primary remote\n  url = \"https://github.com/acme/my-service.git\" ; mirror\n"
+    let u1 = origin_url_from_config(cfg1)
+    assert u1 == .Some("https://github.com/acme/my-service.git")
+    assert repo_name_from_url(u1 ?? "") == "my-service"
+
+    let cfg2 = "[  REMOTE   \"origin\"  ] ; case and spacing\n\tURL = \"git@github.com:acme/spaced-svc.git\" # ssh\n"
+    assert origin_url_from_config(cfg2) == .Some("git@github.com:acme/spaced-svc.git")
+
+    let cfg3 = "[remote \"upstream\"] # not origin\nurl = https://github.com/other/wrong.git\n[remote \"origin\"]\n# full line comment\n; semicolon comment\nurl = https://github.com/acme/plain-svc.git # inline comment\n"
+    assert origin_url_from_config(cfg3) == .Some("https://github.com/acme/plain-svc.git")
+
+    let cfg4 = "[remote \"origin\"]\nurl = \"/srv/repos/dir\\\\with\\\"quote/svc#1;v2.git\" # trailing\n"
+    assert origin_url_from_config(cfg4) == .Some("/srv/repos/dir\\with\"quote/svc#1;v2.git")
+
+    let cfg5 = "[remote \"origin\"]\nfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"other#1\"]\nurl = https://github.com/other/not-origin.git\n"
+    assert origin_url_from_config(cfg5) is .None
+}
+
+test "paths: bare-repo worktrees, separate-git-dir and submodules do not collide scopes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("membox-git-layouts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // 1. Two distinct bare repositories in the same /srv folder + linked worktrees
+        let bare_a = "${root}/srv/alpha.git"
+        let bare_b = "${root}/srv/beta.git"
+        let wt_a1 = "${root}/checkouts/wt_alpha_1"
+        let wt_a2 = "${root}/checkouts/wt_alpha_2"
+        let wt_b = "${root}/checkouts/wt_beta"
+        std.sys.Fs.make_dir_all("${bare_a}/worktrees/wt1")?
+        std.sys.Fs.make_dir_all("${bare_a}/worktrees/wt2")?
+        std.sys.Fs.make_dir_all("${bare_b}/worktrees/wtb")?
+        std.sys.Fs.make_dir_all(wt_a1)?
+        std.sys.Fs.make_dir_all(wt_a2)?
+        std.sys.Fs.make_dir_all(wt_b)?
+        std.sys.Fs.write("${bare_a}/worktrees/wt1/commondir", std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write("${bare_a}/worktrees/wt2/commondir", std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write("${bare_b}/worktrees/wtb/commondir", std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write("${wt_a1}/.git", std.bytes.of_str("gitdir: ${bare_a}/worktrees/wt1\n"))?
+        std.sys.Fs.write("${wt_a2}/.git", std.bytes.of_str("gitdir: ${bare_a}/worktrees/wt2\n"))?
+        std.sys.Fs.write("${wt_b}/.git", std.bytes.of_str("gitdir: ${bare_b}/worktrees/wtb\n"))?
+
+        let info_a1 = detect_scope_at(wt_a1)?
+        let info_a2 = detect_scope_at(wt_a2)?
+        let info_b = detect_scope_at(wt_b)?
+        assert info_a1.is_worktree == true
+        assert info_a2.is_worktree == true
+        assert info_b.is_worktree == true
+        assert info_a1.scope == info_a2.scope
+        assert info_a1.scope != info_b.scope
+        assert info_a1.scope_label == "alpha"
+        assert info_a2.scope_label == "alpha"
+        assert info_b.scope_label == "beta"
+
+        // 2. Two distinct --separate-git-dir checkouts sharing a gitdirs parent folder
+        let gd1 = "${root}/gitdirs/p1.git"
+        let gd2 = "${root}/gitdirs/p2.git"
+        let proj1 = "${root}/projects/proj1"
+        let proj1_sub = "${proj1}/src/nested"
+        let proj1_wt = "${root}/projects/proj1-wt"
+        let proj2 = "${root}/projects/proj2"
+        std.sys.Fs.make_dir_all("${gd1}/worktrees/wt")?
+        std.sys.Fs.make_dir_all(gd2)?
+        std.sys.Fs.make_dir_all(proj1_sub)?
+        std.sys.Fs.make_dir_all(proj1_wt)?
+        std.sys.Fs.make_dir_all(proj2)?
+        std.sys.Fs.write("${proj1}/.git", std.bytes.of_str("gitdir: ${gd1}\n"))?
+        std.sys.Fs.write("${gd1}/worktrees/wt/commondir", std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write("${proj1_wt}/.git", std.bytes.of_str("gitdir: ${gd1}/worktrees/wt\n"))?
+        std.sys.Fs.write("${proj2}/.git", std.bytes.of_str("gitdir: ${gd2}\n"))?
+
+        let p1_info = detect_scope_at(proj1)?
+        let p1_sub_info = detect_scope_at(proj1_sub)?
+        let p1_wt_info = detect_scope_at(proj1_wt)?
+        let p2_info = detect_scope_at(proj2)?
+        assert p1_info.is_worktree == false
+        assert p1_sub_info.is_worktree == false
+        assert p1_wt_info.is_worktree == true
+        assert p2_info.is_worktree == false
+        assert p1_info.scope == p1_sub_info.scope
+        assert p1_info.scope == p1_wt_info.scope
+        assert p1_info.scope != p2_info.scope
+        assert p1_info.scope_label == "proj1"
+        assert p1_sub_info.scope_label == "proj1"
+        assert p2_info.scope_label == "proj2"
+
+        // 3. Two distinct git submodules inside the same superproject (no commondir)
+        let sup = "${root}/super"
+        let mod_a = "${sup}/.git/modules/sub_a"
+        let mod_b = "${sup}/.git/modules/sub_b"
+        let sub_a = "${sup}/sub_a"
+        let sub_a_nested = "${sub_a}/pkg"
+        let sub_b = "${sup}/sub_b"
+        std.sys.Fs.make_dir_all(mod_a)?
+        std.sys.Fs.make_dir_all(mod_b)?
+        std.sys.Fs.make_dir_all(sub_a_nested)?
+        std.sys.Fs.make_dir_all(sub_b)?
+        std.sys.Fs.write("${sub_a}/.git", std.bytes.of_str("gitdir: ../.git/modules/sub_a\n"))?
+        std.sys.Fs.write("${sub_b}/.git", std.bytes.of_str("gitdir: ../.git/modules/sub_b\n"))?
+
+        let sup_info = detect_scope_at(sup)?
+        let sa_info = detect_scope_at(sub_a_nested)?
+        let sb_info = detect_scope_at(sub_b)?
+        assert sa_info.is_worktree == false
+        assert sb_info.is_worktree == false
+        assert sa_info.scope != sb_info.scope
+        assert sa_info.scope != sup_info.scope
+        assert sb_info.scope != sup_info.scope
+        assert sa_info.scope_label == "sub_a"
+        assert sb_info.scope_label == "sub_b"
+    }
+}
+
+test "paths: repository named global is disambiguated with parent directory" {
+    assert parent_disambiguated_label("global", "/home/scott/acme/global") == "acme/global"
+    assert parent_disambiguated_label("global", "/global") == "repo/global"
+    assert parent_disambiguated_label("global", "/") == "repo/global"
+    assert parent_disambiguated_label("global", ".") == "repo/global"
+    assert parent_disambiguated_label("global", "./global") == "repo/global"
+    assert parent_disambiguated_label("global", "") == "repo/global"
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("membox-global-label")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // 1. Standard git directory named "global" + linked worktree
+        let g_repo = "${root}/acme/global"
+        let g_wt = "${root}/wt-pool/wt1"
+        std.sys.Fs.make_dir_all("${g_repo}/.git/worktrees/wt1")?
+        std.sys.Fs.make_dir_all(g_wt)?
+        std.sys.Fs.write("${g_repo}/.git/worktrees/wt1/commondir", std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write("${g_wt}/.git", std.bytes.of_str("gitdir: ${g_repo}/.git/worktrees/wt1\n"))?
+        let g_info = detect_scope_at(g_repo)?
+        let g_wt_info = detect_scope_at(g_wt)?
+        assert g_info.scope_label == "acme/global"
+        assert g_wt_info.scope_label == "acme/global"
+
+        // 2. Origin URL named "global.git" even when directory has another name
+        let o_repo = "${root}/org/checkout"
+        std.sys.Fs.make_dir_all("${o_repo}/.git")?
+        std.sys.Fs.write("${o_repo}/.git/config", std.bytes.of_str("[remote \"origin\"] # comment\nurl = \"https://github.com/org/global.git\"\n"))?
+        let o_info = detect_scope_at(o_repo)?
+        assert o_info.scope_label == "org/global"
+
+        // 3. Submodule directory named "global" disambiguates with superproject parent, not "modules"
+        let sup = "${root}/superproj"
+        std.sys.Fs.make_dir_all("${sup}/.git/modules/global")?
+        std.sys.Fs.make_dir_all("${sup}/global")?
+        std.sys.Fs.write("${sup}/global/.git", std.bytes.of_str("gitdir: ../.git/modules/global\n"))?
+        let sub_info = detect_scope_at("${sup}/global")?
+        assert sub_info.scope_label == "superproj/global"
+
+        // 4. Bare repo named "global.git" linked worktree
+        let bare_g = "${root}/barehost/global.git"
+        let bare_wt = "${root}/bare-checkouts/c1"
+        std.sys.Fs.make_dir_all("${bare_g}/worktrees/c1")?
+        std.sys.Fs.make_dir_all(bare_wt)?
+        std.sys.Fs.write("${bare_g}/worktrees/c1/commondir", std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write("${bare_wt}/.git", std.bytes.of_str("gitdir: ${bare_g}/worktrees/c1\n"))?
+        let bare_info = detect_scope_at(bare_wt)?
+        assert bare_info.scope_label == "barehost/global"
+
+        // 5. Fallback non-git directory named "global"
+        let no_git = "${root}/scratch/global"
+        std.sys.Fs.make_dir_all(no_git)?
+        let no_git_info = detect_scope_at(no_git)?
+        assert no_git_info.scope_label == "scratch/global"
+    }
 }
 
 test "paths: worktree .git file and commondir share main scope and origin label" {
@@ -190,9 +392,16 @@ test "store: brief ordering is tier-first, repo before global, signal includes c
 }
 
 test "brief: byte budget truncates UTF-8 safely, adds footer and topics" {
+    let cjk_chunk = t2_scalars_str([
+        0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32, 0x6D41u32, 0x7A0Bu32, 0x5FC5u32, 0x987Bu32,
+        0x68C0u32, 0x67E5u32, 0x6D4Bu32, 0x8BD5u32, 0x73AFu32, 0x5883u32, 0x5E76u32, 0x4E14u32,
+        0x8FD9u32, 0x662Fu32, 0x4E00u32, 0x6761u32, 0x5F88u32, 0x957Fu32, 0x7684u32, 0x4E2Du32,
+        0x6587u32, 0x8BB0u32, 0x5FC6u32, 0x5185u32, 0x5BB9u32, 0x7528u32, 0x4E8Eu32, 0x6D4Bu32,
+        0x8BD5u32, 0x9884u32, 0x7B97u32, 0x622Au32, 0x65ADu32, 0x529Fu32, 0x80FDu32,
+    ])
     let long_note = ""
     for _ in 0..8 {
-        long_note.push("部署分支流程必须检查测试环境并且这是一条很长的中文记忆内容用于测试预算截断功能")
+        long_note.push(cjk_chunk)
     }
     let rows: Vec<BriefRow> = [
         BriefRow { id: "mb_0000000000000001", scope: "repo:a", scope_label: "demo", topic: .Some("core"), note: long_note.clone(), pinned: true, recall_count: 0, source_agent: "opencode", created_at: 1000, depth: 0 },

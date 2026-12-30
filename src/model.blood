@@ -205,7 +205,7 @@ priv fn remember(m: Membox, s: State, scope: u8, topic: u8, note: u8, pinned: bo
     insert_row(retired, m.cap, scope, topic, note, pinned, sup)
 }
 
-/// The `bad_chain` defect: `supersedes_id` is filled from the wrong row — the first row with a
+/// The `bad_chain` defect: `supersedes_id` is filled from the wrong row -- the first row with a
 /// different `(scope, topic)`, or the row's own id when there is none.
 priv fn wrong_supersedes_target(s: State, scope: u8, topic: u8) -> u8 {
     for i: u8 in 0..s.n {
