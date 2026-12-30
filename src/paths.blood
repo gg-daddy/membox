@@ -1,0 +1,338 @@
+namespace membox
+
+priv struct ScopeInfo {
+    scope: str
+    scope_label: str
+    repo_root: str
+    git_dir: str
+    is_worktree: bool
+}
+
+priv fn hex16_u64(v: u64) -> str {
+    let raw: Vec<u8> = []
+    raw.push(((v >> 56) & 0xff).to_u8())
+    raw.push(((v >> 48) & 0xff).to_u8())
+    raw.push(((v >> 40) & 0xff).to_u8())
+    raw.push(((v >> 32) & 0xff).to_u8())
+    raw.push(((v >> 24) & 0xff).to_u8())
+    raw.push(((v >> 16) & 0xff).to_u8())
+    raw.push(((v >> 8) & 0xff).to_u8())
+    raw.push((v & 0xff).to_u8())
+    std.enc.hex_str(raw.view_of())
+}
+
+priv fn hash16(text: str) -> str {
+    let h = std.hash.Xxh64.new(0)
+    h.update(std.bytes.of_str(text).view_of())
+    hex16_u64(h.finish())
+}
+
+priv fn make_memory_id(seq: u64) -> str {
+    "mb_${hex16_u64(seq)}"
+}
+
+priv fn random_memory_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    "mb_${std.enc.hex_str(raw.view_of())}"
+}
+
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0 {
+        let idx = i - 1
+        let part = parts.get_cloned(idx) ?? ""
+        if part.len() > 0 { return part.clone() }
+        i -= 1
+    }
+    path.clone()
+}
+
+priv fn dirname_resolved(path: str) -> str needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) ?? path.clone()
+    match try std.path.parent(resolved) {
+        .Ok(p) => p.clone(),
+        .Err(_) => ".",
+    }
+}
+
+priv fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return match std.sys.Env.var("HOME") {
+            .Some(h) => h.clone(),
+            .None => path.clone(),
+        }
+    }
+    if path.starts_with("~/") {
+        return match std.sys.Env.var("HOME") {
+            .Some(h) => "${h}/${path[2..path.len()]}",
+            .None => path.clone(),
+        }
+    }
+    path.clone()
+}
+
+/// Database path precedence: --db (already passed as Some) > MEMBOX_DB > XDG data dir default.
+priv fn default_db_path() -> str needs { std.sys.Env } fails { std.Malformed } {
+    match std.sys.Env.var("MEMBOX_DB") {
+        .Some(p) if p.len() > 0 => return expand_home(p),
+        _ => (),
+    }
+    let base = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(v) if v.len() > 0 => v.clone(),
+        _ => match std.sys.Env.var("HOME") {
+            .Some(h) if h.len() > 0 => "${h}/.local/share",
+            _ => fail std.Malformed { at: 0 },
+        },
+    }
+    "${base}/membox/membox.db"
+}
+
+priv fn resolve_db_path(cli_db: Option<str>) -> str needs { std.sys.Env } fails { std.Malformed } {
+    match cli_db {
+        .Some(p) if p.len() > 0 => expand_home(p),
+        _ => default_db_path()?,
+    }
+}
+
+/// Ensures every missing component of `dir` is created with mode 0700 (race tolerant).
+priv fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let resolved = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let missing: Vec<str> = []
+    let cur = resolved.clone()
+    while !std.sys.Fs.exists(cur)? {
+        missing.push(cur.clone())
+        match try std.path.parent(cur) {
+            .Ok(p) => cur = p.clone(),
+            .Err(_) => break,
+        }
+    }
+    let i = missing.len()
+    while i > 0 {
+        let idx = i - 1
+        let d = missing.get_cloned(idx) ?? ""
+        if !std.sys.Fs.exists(d)? {
+            let res = try std.sys.Fs.create_dir_mode(d, 0o700)
+            match res {
+                .Ok(_) => (),
+                .Err(e) => {
+                    if !std.sys.Fs.exists(d)? { fail e }
+                }
+            }
+        }
+        i -= 1
+    }
+}
+
+/// Pre-creates the database file with mode 0600 if absent (pure Fs, no FFI, race tolerant).
+priv fn ensure_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, 0o600)?
+        std.sys.Fs.close(move fd)?
+    }
+}
+
+priv fn prepare_db_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = dirname_resolved(path)
+    ensure_private_dir(dir)?
+    let resolved = std.sys.Fs.resolve(path) ?? path.clone()
+    ensure_private_file(resolved)?
+}
+
+priv fn file_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let res = try std.sys.Fs.stat(path)
+    match res {
+        .Ok(st) => .Some(st.kind),
+        .Err(_) => .None,
+    }
+}
+
+priv fn parse_gitdir_line(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("gitdir:") { return .None }
+    let raw = trimmed["gitdir:".len()..trimmed.len()].trim()
+    if raw.len() == 0 { return .None }
+    .Some(raw.clone())
+}
+
+priv fn repo_name_from_url(url: str) -> str {
+    let u = url.trim().clone()
+    let end = u.len()
+    if end == 0 { return "" }
+    let trimmed = u[0..end].clone()
+    let cut: u64 = 0
+    // Strip trailing slashes (compute effective slice length separately).
+    let mut_len: u64 = trimmed.len()
+    while mut_len > 0 && trimmed.byte(mut_len - 1) == 0x2f { mut_len -= 1 }
+    if mut_len == 0 { return "" }
+    let clean = trimmed[0..mut_len].clone()
+    let _ = cut
+    let trimmed = clean
+    let start: u64 = 0
+    for i in 0..trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch == 0x2f || ch == 0x3a { start = i + 1 }
+    }
+    let base = trimmed[start..trimmed.len()].clone()
+    if base.ends_with(".git") {
+        let n = base.len()
+        if n >= 4 { return base[0..n - 4].clone() }
+    }
+    base
+}
+
+priv fn origin_url_from_config(cfg: str) -> Option<str> {
+    let lines = cfg.lines()
+    let in_origin: bool = false
+    for i in 0..lines.len() {
+        let raw = lines.get_cloned(i) ?? ""
+        let line = raw.trim()
+        if line.starts_with("[") {
+            in_origin = line == "[remote \"origin\"]"
+            continue
+        }
+        if in_origin && line.starts_with("url") {
+            let rest = line["url".len()..line.len()].trim()
+            if rest.starts_with("=") {
+                let val = rest["=".len()..rest.len()].trim()
+                if val.len() > 0 { return .Some(val.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+/// Finds the repository root, git dir and scope label starting from a directory.
+priv fn detect_scope_at(start_dir: str) -> ScopeInfo needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let cwd = std.sys.Fs.resolve(start_dir)?
+    let dir = cwd.clone()
+    let git_dir: str = ""
+    let repo_root: str = ""
+    let is_worktree: bool = false
+    let found: bool = false
+    while !found {
+        let candidate = std.path.join(dir, ".git")
+        match file_kind(candidate) {
+            .Some(.Dir) => {
+                git_dir = candidate.clone()
+                repo_root = dir.clone()
+                found = true
+            }
+            .Some(.File) => {
+                let text = std.sys.Fs.read_text(candidate)?
+                match parse_gitdir_line(text) {
+                    .Some(gd_raw) => {
+                        let gd_joined = if gd_raw.starts_with("/") {
+                            gd_raw.clone()
+                        } else {
+                            std.path.join(dir, gd_raw)
+                        }
+                        let gd = std.sys.Fs.resolve(gd_joined)?
+                        let common_file = std.path.join(gd, "commondir")
+                        let main_git = match file_kind(common_file) {
+                            .Some(.File) => {
+                                let rel = std.sys.Fs.read_text(common_file)?.trim().clone()
+                                let joined = if rel.starts_with("/") {
+                                    rel
+                                } else {
+                                    std.path.join(gd, rel)
+                                }
+                                std.sys.Fs.resolve(joined)?
+                            }
+                            _ => gd.clone(),
+                        }
+                        git_dir = main_git.clone()
+                        repo_root = match try std.path.parent(main_git) {
+                            .Ok(p) => p.clone(),
+                            .Err(_) => dir.clone(),
+                        }
+                        is_worktree = true
+                        found = true
+                    }
+                    .None => {
+                        repo_root = dir.clone()
+                        git_dir = candidate.clone()
+                        found = true
+                    }
+                }
+            }
+            _ => {
+                match try std.path.parent(dir) {
+                    .Ok(p) => {
+                        if p == dir { break }
+                        dir = p.clone()
+                    }
+                    .Err(_) => break,
+                }
+            }
+        }
+    }
+    if !found {
+        let real_cwd = std.sys.Fs.resolve(cwd)?
+        return ScopeInfo {
+            scope: "repo:${hash16(real_cwd)}",
+            scope_label: basename(real_cwd),
+            repo_root: real_cwd,
+            git_dir: "",
+            is_worktree: false,
+        }
+    }
+    let real_root = std.sys.Fs.resolve(repo_root)?
+    let label: str = basename(real_root)
+    let config_path = if git_dir.len() > 0 {
+        std.path.join(git_dir, "config")
+    } else {
+        ""
+    }
+    if config_path.len() > 0 && (file_kind(config_path) is .Some(.File)) {
+        let cfg = std.sys.Fs.read_text(config_path)?
+        match origin_url_from_config(cfg) {
+            .Some(url) => {
+                let name = repo_name_from_url(url)
+                if name.len() > 0 { label = name }
+            }
+            .None => (),
+        }
+    }
+    ScopeInfo {
+        scope: "repo:${hash16(real_root)}",
+        scope_label: label,
+        repo_root: real_root,
+        git_dir,
+        is_worktree,
+    }
+}
+
+priv fn detect_scope() -> ScopeInfo needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let cwd = std.sys.Fs.resolve(".")?
+    detect_scope_at(cwd)?
+}
+
+/// Normalizes a topic: trim, ASCII lowercase, 1-64 bytes, allowed chars, not pure digits.
+priv fn normalize_topic(raw: str) -> Option<str> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t.len() < 1 || t.len() > 64 { return .None }
+    let pure_digits: bool = true
+    let at: u64 = 0
+    while at < t.len() {
+        let d = std.text.decode_char(t, at)
+        let cp: u32 = d.c
+        let digit = cp >= 0x30 && cp <= 0x39
+        let alpha = cp >= 0x61 && cp <= 0x7a
+        let punct = cp == 0x2d || cp == 0x5f || cp == 0x2e || cp == 0x2f
+        if !(digit || alpha || punct || is_cjk(cp)) { return .None }
+        if !digit { pure_digits = false }
+        at += d.len
+    }
+    if pure_digits { return .None }
+    .Some(t.clone())
+}
+
+/// CLI/test-friendly wrapper: catches both scope failures into Option.
+priv fn detect_scope_opt() -> Option<ScopeInfo> needs { std.sys.Fs } {
+    let info = detect_scope() catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { at } => return .None,
+    }
+    .Some(info)
+}

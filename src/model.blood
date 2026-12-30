@@ -402,3 +402,33 @@ priv fn membox_breaches(m: Membox, s: State, mut out: Vec<Breach>) {
         }
     }
 }
+
+/// Pure remember decision shared with the storage layer (ADR-0006).
+priv enum RememberDecision {
+    Insert,
+    Unchanged,
+    PinUpdate,
+    Supersede,
+}
+
+priv fn effective_pin(old_pinned: bool, requested: Option<bool>) -> bool {
+    match requested {
+        .Some(p) => p,
+        .None => old_pinned,
+    }
+}
+
+priv fn decide_remember(
+    has_active: bool,
+    same_note: bool,
+    old_pinned: bool,
+    requested_pin: Option<bool>,
+) -> RememberDecision {
+    if !has_active { return RememberDecision.Insert }
+    let want = effective_pin(old_pinned, requested_pin)
+    if same_note {
+        if want == old_pinned { return RememberDecision.Unchanged }
+        return RememberDecision.PinUpdate
+    }
+    RememberDecision.Supersede
+}

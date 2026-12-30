@@ -1,0 +1,240 @@
+namespace membox
+
+priv fn t2_remember_input(seq: u64, scope: str, label: str, topic: Option<str>, note: str, pin: Option<bool>) -> RememberInput {
+    RememberInput {
+        id: make_memory_id(seq),
+        scope: scope.clone(),
+        scope_label: label.clone(),
+        topic: topic.clone(),
+        note: note.clone(),
+        pin,
+        source_agent: "test",
+    }
+}
+
+test "search: CJK bigrams, reconstruction and query terms" {
+    assert cjk_bigrams("部署分支") == "部署 署分 分支"
+    assert cjk_bigrams("端") == "端"
+    assert cjk_bigrams("deploy端口branch") == "端口"
+    let toks = cjk_bigram_list("部署分支")
+    assert toks.len() == 3
+    assert reconstruct_cjk_run(toks.view_of()) == "部署分支"
+    assert reconstruct_cjk_run(["端"]) == "端"
+    let t = query_terms("deploy 部署分支")
+    assert t.len() == 4
+    assert term_expr(t[0]) == "\"deploy\"*"
+    assert term_expr(t[1]) == "\"部署\""
+    assert term_expr(t[3]) == "\"分支\""
+    let single = query_terms("署")
+    assert single.len() == 1
+    assert is_single_char_term(single[0])
+    assert !is_single_char_term(query_terms("部署")[0])
+}
+
+test "paths: default path precedence, topic normalization and origin labels" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = std.sys.Env.Test.set("HOME", "/home/tester")
+        let _ = std.sys.Env.Test.unset("XDG_DATA_HOME")
+        let _ = std.sys.Env.Test.unset("MEMBOX_DB")
+        let p1 = resolve_db_path(.None)?
+        assert p1 == "/home/tester/.local/share/membox/membox.db"
+        let _ = std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        let p2 = resolve_db_path(.None)?
+        assert p2 == "/data/membox/membox.db"
+        let _ = std.sys.Env.Test.set("MEMBOX_DB", "/env/membox.db")
+        let p3 = resolve_db_path(.None)?
+        assert p3 == "/env/membox.db"
+        let p4 = resolve_db_path(.Some("/cli/membox.db"))?
+        assert p4 == "/cli/membox.db"
+    }
+    assert repo_name_from_url("https://github.com/acme/membox.git") == "membox"
+    assert repo_name_from_url("git@github.com:acme/demo/") == "demo"
+    assert normalize_topic(" Deploy-Branch ") == .Some("deploy-branch")
+    assert normalize_topic("部署分支") == .Some("部署分支")
+    assert normalize_topic("123") == .None
+    assert normalize_topic("a b") == .None
+    assert normalize_topic("") == .None
+}
+
+test "paths: worktree .git file and commondir share main scope and origin label" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("membox-scope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let main = "${root}/main"
+        let wt = "${root}/wt"
+        std.sys.Fs.make_dir_all("${main}/.git/worktrees/wt")?
+        std.sys.Fs.make_dir_all(wt)?
+        std.sys.Fs.write("${main}/.git/config", std.bytes.of_str("[remote \"origin\"]\nurl = https://github.com/acme/demo.git\n"))?
+        std.sys.Fs.write("${main}/.git/worktrees/wt/commondir", std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write("${wt}/.git", std.bytes.of_str("gitdir: ${main}/.git/worktrees/wt\n"))?
+        let main_info = detect_scope_at(main)?
+        let wt_info = detect_scope_at(wt)?
+        assert main_info.is_worktree == false
+        assert wt_info.is_worktree == true
+        assert main_info.scope == wt_info.scope
+        assert main_info.scope_label == "demo"
+        assert wt_info.scope_label == "demo"
+        assert wt_info.repo_root == main_info.repo_root
+        let fallback = detect_scope_at(root)?
+        assert fallback.scope.starts_with("repo:")
+    }
+}
+
+test "store: remember rules, idempotence, pin update, evolution and topicless notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        prepare_db_path("/db/membox.db")?
+        let db = open_for_write("/db/membox.db")?
+        defer bsqlite.Database.close(move db)
+
+        let a = store_remember(mut db, t2_remember_input(1, "repo:a", "demo", .Some("deploy",), "Deploy from main.", .None), 1000)?
+        assert !a.unchanged
+        assert a.pinned == false
+        assert a.id == make_memory_id(1)
+
+        let b = store_remember(mut db, t2_remember_input(2, "repo:a", "demo", .Some("deploy",), "Deploy from main.", .None), 2000)?
+        assert b.unchanged
+        assert b.id == a.id
+        assert b.created_at == 1000
+
+        let c = store_remember(mut db, t2_remember_input(3, "repo:a", "demo", .Some("deploy",), "Deploy from main.", .Some(true)), 3000)?
+        assert !c.unchanged
+        assert c.id == a.id
+        assert c.pinned == true
+        assert c.supersedes_id is .None
+
+        let d = store_remember(mut db, t2_remember_input(4, "repo:a", "demo", .Some("deploy",), "Deploy from release.", .None), 4000)?
+        assert d.id == make_memory_id(4)
+        assert d.supersedes_id == .Some(a.id.clone())
+        assert d.superseded_id == .Some(a.id.clone())
+        assert d.pinned == true
+
+        let t1 = store_remember(mut db, t2_remember_input(5, "repo:a", "demo", .None, "Loose note.", .None), 5000)?
+        assert t1.supersedes_id is .None
+        let t2 = store_remember(mut db, t2_remember_input(6, "repo:a", "demo", .None, "Loose note.", .None), 6000)?
+        assert t2.unchanged
+        assert t2.id == t1.id
+        let t3 = store_remember(mut db, t2_remember_input(7, "repo:a", "demo", .None, "Loose note.", .Some(true)), 7000)?
+        assert !t3.unchanged
+        assert t3.id == t1.id
+        assert t3.pinned == true
+        let t4 = store_remember(mut db, t2_remember_input(8, "repo:a", "demo", .None, "Another loose note.", .None), 8000)?
+        assert t4.id != t1.id
+        assert t4.supersedes_id is .None
+
+        let count_rs = db.query("SELECT count(*) FROM memories")?
+        assert count_rs.cell(0, 0) is .Some(.Int(4))
+        let active = db.query("SELECT count(*) FROM memories WHERE status = 'active'")?
+        assert active.cell(0, 0) is .Some(.Int(3))
+        let fts = db.query("SELECT count(*) FROM memories_fts")?
+        assert fts.cell(0, 0) is .Some(.Int(3))
+    }
+}
+
+priv fn t2_insert_order_row(mut db: bsqlite.Database, id: str, scope: str, label: str, topic: Option<str>, note: str, pinned: bool, recall_count: i64, created_at: i64, supersedes: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id.clone()),
+        bsqlite.OwnedVal.text(scope.clone()),
+        bsqlite.OwnedVal.text(label.clone()),
+        match topic { .Some(t) => bsqlite.OwnedVal.text(t), .None => bsqlite.OwnedVal.Null },
+        bsqlite.OwnedVal.text(note.clone()),
+        bsqlite.OwnedVal.Int(if pinned { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(recall_count),
+        match supersedes { .Some(s) => bsqlite.OwnedVal.text(s), .None => bsqlite.OwnedVal.Null },
+        bsqlite.OwnedVal.Int(created_at),
+    ]
+    let _ = db.exec_params("INSERT INTO memories(id, scope, scope_label, topic, note, pinned, recall_count, status, supersedes_id, source_agent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 'test', ?)", params.view_of())?
+}
+
+test "store: brief ordering is tier-first, repo before global, signal includes chain depth" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        prepare_db_path("/db/order.db")?
+        let db = open_for_write("/db/order.db")?
+        defer bsqlite.Database.close(move db)
+        let repo = "repo:r1"
+        // Pinned tier: repo newer before global older (created_at desc within tier+scope).
+        t2_insert_order_row(mut db, "mb_0000000000000010", repo, "r", .Some("p-repo"), "pinned repo", true, 0, 200, .None)?
+        t2_insert_order_row(mut db, "mb_0000000000000011", "global", "global", .Some("p-global"), "pinned global", true, 0, 100, .None)?
+        // Topic tier: repo before global even when global recall_count is higher.
+        t2_insert_order_row(mut db, "mb_0000000000000020", repo, "r", .Some("t-repo"), "topic repo", false, 1, 300, .None)?
+        t2_insert_order_row(mut db, "mb_0000000000000021", "global", "global", .Some("t-global"), "topic global", false, 9, 300, .None)?
+        // Loose tier: repo newer before global.
+        t2_insert_order_row(mut db, "mb_0000000000000030", repo, "r", .None, "loose repo", false, 0, 500, .None)?
+        t2_insert_order_row(mut db, "mb_0000000000000031", "global", "global", .None, "loose global", false, 0, 400, .None)?
+        let rows = brief_rows(mut db, repo)?
+        assert rows.len() == 6
+        assert rows[0].id == "mb_0000000000000010"
+        assert rows[1].id == "mb_0000000000000011"
+        assert rows[2].id == "mb_0000000000000020"
+        assert rows[3].id == "mb_0000000000000021"
+        assert rows[4].id == "mb_0000000000000030"
+        assert rows[5].id == "mb_0000000000000031"
+        assert rows[0].depth == 0
+
+        // Chain depth contributes to topic-tier signal within the same scope.
+        t2_insert_order_row(mut db, "mb_0000000000000040", repo, "r", .Some("depth-topic"), "v1", false, 0, 10, .None)?
+        // Mark previous as superseded and insert active v2 pointing at it.
+        let _ = db.exec("UPDATE memories SET status = 'superseded' WHERE id = 'mb_0000000000000040'")?
+        t2_insert_order_row(mut db, "mb_0000000000000041", repo, "r", .Some("depth-topic"), "v2", false, 0, 20, .Some("mb_0000000000000040"))?
+        let rows2 = brief_rows(mut db, repo)?
+        // depth-topic has depth 1 + recall 0 = signal 1, same as t-repo; newer created_at 20 vs 300 -> t-repo stays first.
+        let idx_depth: u64 = 0
+        for i in 0..rows2.len() {
+            if rows2.get_cloned(i) is .Some(r) && r.topic is .Some(t) && t == "depth-topic" {
+                idx_depth = i
+                assert r.depth == 1
+            }
+        }
+        assert rows2[idx_depth].depth == 1
+    }
+}
+
+test "brief: byte budget truncates UTF-8 safely, adds footer and topics" {
+    let long_note = ""
+    for _ in 0..8 {
+        long_note.push("部署分支流程必须检查测试环境并且这是一条很长的中文记忆内容用于测试预算截断功能")
+    }
+    let rows: Vec<BriefRow> = [
+        BriefRow { id: "mb_0000000000000001", scope: "repo:a", scope_label: "demo", topic: .Some("core"), note: long_note.clone(), pinned: true, recall_count: 0, source_agent: "opencode", created_at: 1000, depth: 0 },
+        BriefRow { id: "mb_0000000000000002", scope: "repo:a", scope_label: "demo", topic: .Some("other"), note: "A shorter second memory.", pinned: false, recall_count: 1, source_agent: "codex", created_at: 2000, depth: 0 },
+        BriefRow { id: "mb_0000000000000003", scope: "global", scope_label: "global", topic: .None, note: "Loose global note.", pinned: false, recall_count: 0, source_agent: "pi", created_at: 3000, depth: 0 },
+    ]
+    let out = render_brief(rows.clone(), "demo", 512, 30, 10_000)
+    assert out.bytes == out.text.len()
+    assert out.bytes <= 512
+    assert out.items.len() >= 1
+    assert out.omitted == 3 - out.items.len()
+    assert out.text.contains("(+")
+    assert out.text.contains("use recall")
+    assert out.text.contains("...")
+    assert out.items[0].note.len() > 100
+    if out.items.len() == 1 && out.topics_in_use.len() > 0 {
+        assert out.topics_in_use[0] == "core"
+    }
+
+    let small = render_brief(rows.clone(), "demo", 4096, 2, 10_000)
+    assert small.items.len() == 2
+    assert small.omitted == 1
+    assert small.text.contains("(+1 more, use recall)")
+    assert small.bytes <= 4096
+    assert small.topics_in_use.len() == 2
+}
+
+test "cli: argument parsing and validation" {
+    let ok = parse_remember_args(["Deploy from main.", "--topic", " Deploy-Branch ", "--pin", "--agent", "opencode", "--json"])?
+    assert ok.note == "Deploy from main."
+    assert ok.topic == .Some("deploy-branch")
+    assert ok.pin == .Some(true)
+    assert ok.agent == .Some("opencode")
+    assert ok.json == true
+    let bad1 = try parse_remember_args(["note", "--pin", "--unpin"])
+    assert bad1 is .Err(_)
+    let bad2 = try parse_remember_args(["note", "--topic", "123"])
+    assert bad2 is .Err(_)
+    let bad3 = try parse_remember_args([""])
+    assert bad3 is .Err(_)
+    let good2 = try parse_brief_args(["--db", "/tmp/x.db", "--json"])
+    assert good2 is .Ok(_)
+    let bad4 = try parse_brief_args(["extra"])
+    assert bad4 is .Err(_)
+}

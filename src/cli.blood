@@ -1,0 +1,392 @@
+namespace membox
+
+priv const MEMBOX_VERSION: str = "0.1.0"
+
+priv struct BadArg {
+    pub msg: str
+}
+
+priv fn bad_arg(msg: str) -> BadArg {
+    BadArg { msg: msg.clone() }
+}
+
+priv fn json_quote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x22)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 0x22 {
+            b.push_byte(0x5c)
+            b.push_byte(0x22)
+        } else if c == 0x5c {
+            b.push_byte(0x5c)
+            b.push_byte(0x5c)
+        } else if c == 0x0a {
+            b.push_byte(0x5c)
+            b.push_byte(0x6e)
+        } else if c == 0x0d {
+            b.push_byte(0x5c)
+            b.push_byte(0x72)
+        } else if c == 0x09 {
+            b.push_byte(0x5c)
+            b.push_byte(0x74)
+        } else if c < 0x20 {
+            b.push_byte(0x5c)
+            b.push_byte(0x75)
+            b.push_byte(0x30)
+            b.push_byte(0x30)
+            let hi: u8 = if c < 16 { 0x30 } else { 0x41 + (c / 16) - 10 }
+            let lo: u8 = if (c % 16) < 10 { 0x30 + (c % 16) } else { 0x41 + (c % 16) - 10 }
+            b.push_byte(hi)
+            b.push_byte(lo)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte(0x22)
+    b.to_str() ?? "\"\""
+}
+
+priv fn opt_str_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => json_quote(s),
+        .None => "null",
+    }
+}
+
+priv fn emit_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(s)
+}
+
+priv fn emit_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn emit_error(command: str, json_mode: bool, code: str, message: str, exit_code: u8) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        let js = "{\"ok\":false,\"command\":${json_quote(command)},\"error\":{\"code\":${json_quote(code)},\"message\":${json_quote(message)}}}\n"
+        emit_out(js)
+    } else {
+        emit_err("membox: ${message}")
+    }
+    exit_code
+}
+
+priv fn db_error_exit(command: str, json_mode: bool, e: bsqlite.Error) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .Busy => emit_error(command, json_mode, "busy", "database busy, retry", 4),
+        _ => emit_error(command, json_mode, "database", bsqlite.error_text(e), 1),
+    }
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() {
+        if (args.get_cloned(i) ?? "") == flag { return true }
+    }
+    false
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    emit_out("membox ${MEMBOX_VERSION}\n\nUsage:\n  membox [--json] [--db <path>]\n  membox remember \"<note>\" [--topic <topic>] [--global] [--pin | --unpin] [--agent <name>] [--json] [--db <path>]\n  membox --version\n  membox --help\n")
+}
+
+priv struct BriefCliArgs {
+    pub json: bool
+    pub db: Option<str>
+    pub help: bool
+}
+
+priv fn parse_brief_args(args: Vec<str>) -> BriefCliArgs fails { BadArg } {
+    let json_mode = false
+    let db: Option<str> = .None
+    let help = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args.get_cloned(i) ?? ""
+        if a == "--json" {
+            json_mode = true
+            i += 1
+        } else if a == "--db" {
+            if i + 1 >= args.len() { fail bad_arg("missing value for --db") }
+            let v = args.get_cloned(i + 1) ?? ""
+            if v.len() == 0 { fail bad_arg("empty value for --db") }
+            db = .Some(v)
+            i += 2
+        } else if a == "--help" || a == "-h" {
+            help = true
+            i += 1
+        } else {
+            fail bad_arg("unknown argument: ${a}")
+        }
+    }
+    BriefCliArgs { json: json_mode, db, help }
+}
+
+priv struct RememberArgs {
+    pub note: str
+    pub topic: Option<str>
+    pub global: bool
+    pub pin: Option<bool>
+    pub agent: Option<str>
+    pub json: bool
+    pub db: Option<str>
+}
+
+priv fn parse_remember_args(args: Vec<str>) -> RememberArgs fails { BadArg } {
+    let positionals: Vec<str> = []
+    let topic_raw: Option<str> = .None
+    let global = false
+    let pin: Option<bool> = .None
+    let agent: Option<str> = .None
+    let json_mode = false
+    let db: Option<str> = .None
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args.get_cloned(i) ?? ""
+        if !end_flags && a == "--" {
+            end_flags = true
+            i += 1
+        } else if !end_flags && a == "--json" {
+            json_mode = true
+            i += 1
+        } else if !end_flags && a == "--global" {
+            global = true
+            i += 1
+        } else if !end_flags && a == "--pin" {
+            if pin is .Some(false) { fail bad_arg("--pin and --unpin are mutually exclusive") }
+            pin = .Some(true)
+            i += 1
+        } else if !end_flags && a == "--unpin" {
+            if pin is .Some(true) { fail bad_arg("--pin and --unpin are mutually exclusive") }
+            pin = .Some(false)
+            i += 1
+        } else if !end_flags && a == "--topic" {
+            if i + 1 >= args.len() { fail bad_arg("missing value for --topic") }
+            topic_raw = .Some(args.get_cloned(i + 1) ?? "")
+            i += 2
+        } else if !end_flags && a == "--agent" {
+            if i + 1 >= args.len() { fail bad_arg("missing value for --agent") }
+            let v = args.get_cloned(i + 1) ?? ""
+            if v.len() == 0 { fail bad_arg("empty value for --agent") }
+            agent = .Some(v)
+            i += 2
+        } else if !end_flags && a == "--db" {
+            if i + 1 >= args.len() { fail bad_arg("missing value for --db") }
+            let v = args.get_cloned(i + 1) ?? ""
+            if v.len() == 0 { fail bad_arg("empty value for --db") }
+            db = .Some(v)
+            i += 2
+        } else if !end_flags && a.starts_with("-") {
+            fail bad_arg("unknown option: ${a}")
+        } else {
+            positionals.push(a)
+            i += 1
+        }
+    }
+    if positionals.len() == 0 { fail bad_arg("missing note") }
+    if positionals.len() > 1 { fail bad_arg("too many positional arguments") }
+    let note = positionals[0].clone()
+    if note.len() < 1 || note.len() > 2000 { fail bad_arg("note must be 1-2000 bytes") }
+    let topic: Option<str> = match topic_raw {
+        .Some(t) => match normalize_topic(t) {
+            .Some(norm) => .Some(norm),
+            .None => fail bad_arg("invalid topic"),
+        },
+        .None => .None,
+    }
+    RememberArgs { note, topic, global, pin, agent, json: json_mode, db }
+}
+
+priv fn similar_topics_json(items: Vec<SimilarTopic>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        let s = items[i]
+        out.push("{\"topic\":${opt_str_json(s.topic)},\"note\":${json_quote(s.note)},\"scope_label\":${json_quote(s.scope_label)},\"similarity\":${s.similarity}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn run_brief(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let cmd = "membox"
+    let json_mode = has_flag(args, "--json")
+    let parsed_res = try parse_brief_args(args)
+    let parsed = match parsed_res {
+        .Ok(v) => v,
+        .Err(e) => return emit_error(cmd, json_mode, "usage", e.msg, 2),
+    }
+    json_mode = parsed.json
+    if parsed.help {
+        print_help()
+        return 0
+    }
+    let db_path_res = try resolve_db_path(parsed.db)
+    let db_path = match db_path_res {
+        .Ok(v) => v,
+        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
+    }
+    let prep_res = try prepare_db_path(db_path)
+    match prep_res {
+        .Ok(_) => (),
+        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot prepare database directory", 1),
+    }
+    let info = match detect_scope_opt() {
+        .Some(v) => v,
+        .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
+    }
+    let db_res = try open_for_read(db_path)
+    let db = match db_res {
+        .Ok(d) => d,
+        .Err(e) => return db_error_exit(cmd, json_mode, e),
+    }
+    defer bsqlite.Database.close(move db)
+    let rows_res = try brief_rows(mut db, info.scope.clone())
+    let rows = match rows_res {
+        .Ok(v) => v,
+        .Err(e) => return db_error_exit(cmd, json_mode, e),
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let rendered = render_brief(rows, info.scope_label.clone(), DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, now_ms)
+    if !json_mode {
+        emit_out(rendered.text)
+        return 0
+    }
+    let items_json = "["
+    for i in 0..rendered.items.len() {
+        if i > 0 { items_json.push(",") }
+        let it = rendered.items[i]
+        items_json.push("{\"n\":${it.n},\"id\":${json_quote(it.id)},\"scope\":${json_quote(it.scope)},\"topic\":${opt_str_json(it.topic)},\"note\":${json_quote(it.note)},\"pinned\":${it.pinned}}")
+    }
+    items_json.push("]")
+    let topics_json = "["
+    for i in 0..rendered.topics_in_use.len() {
+        if i > 0 { topics_json.push(",") }
+        topics_json.push(json_quote(rendered.topics_in_use[i]))
+    }
+    topics_json.push("]")
+    let js = "{\"ok\":true,\"command\":\"membox\",\"data\":{\"repo\":${json_quote(info.scope_label)},\"items\":${items_json},\"topics_in_use\":${topics_json},\"omitted\":${rendered.omitted},\"bytes\":${rendered.bytes}}}\n"
+    emit_out(js)
+    0
+}
+
+priv fn run_remember(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let cmd = "remember"
+    let json_mode = has_flag(args, "--json")
+    let parsed_res = try parse_remember_args(args)
+    let parsed = match parsed_res {
+        .Ok(v) => v,
+        .Err(e) => return emit_error(cmd, json_mode, "usage", e.msg, 2),
+    }
+    json_mode = parsed.json
+    let db_path_res = try resolve_db_path(parsed.db)
+    let db_path = match db_path_res {
+        .Ok(v) => v,
+        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
+    }
+    let prep_res = try prepare_db_path(db_path)
+    match prep_res {
+        .Ok(_) => (),
+        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot prepare database directory", 1),
+    }
+    let scope: str = ""
+    let scope_label: str = ""
+    if parsed.global {
+        scope = "global"
+        scope_label = "global"
+    } else {
+        match detect_scope_opt() {
+            .Some(info) => {
+                scope = info.scope.clone()
+                scope_label = info.scope_label.clone()
+            }
+            .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
+        }
+    }
+    let agent = match parsed.agent {
+        .Some(a) => a.trim().clone(),
+        .None => match std.sys.Env.var("MEMBOX_AGENT") {
+            .Some(a) if a.trim().len() > 0 => a.trim().clone(),
+            _ => "unknown",
+        },
+    }
+    if agent.len() > 64 { return emit_error(cmd, json_mode, "usage", "agent must be at most 64 bytes", 2) }
+    let id_res = try random_memory_id()
+    let id = match id_res {
+        .Ok(v) => v,
+        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot generate memory id", 1),
+    }
+    let db_res = try open_for_write(db_path)
+    let db = match db_res {
+        .Ok(d) => d,
+        .Err(e) => return db_error_exit(cmd, json_mode, e),
+    }
+    defer bsqlite.Database.close(move db)
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let input = RememberInput {
+        id: id.clone(),
+        scope: scope.clone(),
+        scope_label: scope_label.clone(),
+        topic: parsed.topic,
+        note: parsed.note,
+        pin: parsed.pin,
+        source_agent: agent.clone(),
+    }
+    let res_try = try store_remember(mut db, input, now_ms)
+    let res = match res_try {
+        .Ok(v) => v,
+        .Err(e) => return db_error_exit(cmd, json_mode, e),
+    }
+    if json_mode {
+        let sim = similar_topics_json(res.similar_topics)
+        let js = "{\"ok\":true,\"command\":\"remember\",\"data\":{\"id\":${json_quote(res.id)},\"scope\":${json_quote(res.scope)},\"scope_label\":${json_quote(res.scope_label)},\"topic\":${opt_str_json(res.topic)},\"note\":${json_quote(res.note)},\"pinned\":${res.pinned},\"status\":${json_quote(res.status)},\"supersedes_id\":${opt_str_json(res.supersedes_id)},\"superseded_id\":${opt_str_json(res.superseded_id)},\"unchanged\":${res.unchanged},\"source_agent\":${json_quote(res.source_agent)},\"created_at\":${res.created_at},\"similar_topics\":${sim}}}\n"
+        emit_out(js)
+        return 0
+    }
+    let prefix = if res.unchanged { "unchanged" } else { "remembered" }
+    let topic_text = match res.topic {
+        .Some(t) => t.clone(),
+        .None => "-",
+    }
+    let pin_text = if res.pinned { "  *" } else { "" }
+    emit_out("${prefix}  (${res.scope_label})\n  ${topic_text}${pin_text}  ${res.note}\n")
+    if res.similar_topics.len() > 0 {
+        emit_out("Similar memories already exist:\n")
+        for i in 0..res.similar_topics.len() {
+            let s = res.similar_topics[i]
+            let t = match s.topic { .Some(t) => t.clone(), .None => "-" }
+            emit_out("  ${t}  ${s.note}  (${s.scope_label}, ${s.similarity})\n")
+        }
+        emit_out("Tip: reuse an existing topic so all agents share one name.\n")
+    }
+    0
+}
+
+priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    if args.len() == 0 {
+        return run_brief([])
+    }
+    let first = args.get_cloned(0) ?? ""
+    if first == "--version" {
+        emit_out("membox ${MEMBOX_VERSION}\n")
+        return 0
+    }
+    if first == "--help" || first == "-h" {
+        print_help()
+        return 0
+    }
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args.get_cloned(i) ?? "") }
+    if first == "remember" {
+        run_remember(rest)
+    } else if first == "recall" || first == "forget" || first == "history" || first == "mcp" || first == "connect" {
+        let json_mode = has_flag(args, "--json")
+        emit_error(first, json_mode, "usage", "command not implemented yet", 2)
+    } else if first.starts_with("-") {
+        run_brief(args)
+    } else {
+        let json_mode = has_flag(args, "--json")
+        emit_error(first, json_mode, "usage", "unknown command: ${first}", 2)
+    }
+}

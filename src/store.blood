@@ -1,0 +1,610 @@
+namespace membox
+
+priv struct SimilarTopic {
+    topic: Option<str>
+    note: str
+    scope_label: str
+    similarity: f64
+}
+
+priv struct RememberInput {
+    id: str
+    scope: str
+    scope_label: str
+    topic: Option<str>
+    note: str
+    pin: Option<bool>
+    source_agent: str
+}
+
+priv struct RememberResult {
+    id: str
+    scope: str
+    scope_label: str
+    topic: Option<str>
+    note: str
+    pinned: bool
+    status: str
+    supersedes_id: Option<str>
+    superseded_id: Option<str>
+    unchanged: bool
+    source_agent: str
+    created_at: i64
+    similar_topics: Vec<SimilarTopic>
+}
+
+priv struct BriefRow {
+    id: str
+    scope: str
+    scope_label: str
+    topic: Option<str>
+    note: str
+    pinned: bool
+    recall_count: i64
+    source_agent: str
+    created_at: i64
+    depth: i64
+}
+
+priv fn st_cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn st_cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn st_cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+priv fn st_cell_opt_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    match rs.cell(row, col) {
+        .Some(v) => {
+            if v.is_null() { .None } else { v.as_str() }
+        }
+        .None => .None,
+    }
+}
+
+priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.millis(5000))
+    let _ = db.exec("PRAGMA journal_mode=WAL;")?
+    let _ = db.exec("PRAGMA foreign_keys=ON;")?
+    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, scope TEXT NOT NULL, scope_label TEXT NOT NULL, topic TEXT, note TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)), recall_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'forgotten')), supersedes_id TEXT REFERENCES memories(id), source_agent TEXT NOT NULL DEFAULT 'unknown', created_at INTEGER NOT NULL);")?
+        let _ = tx.exec("CREATE UNIQUE INDEX IF NOT EXISTS ux_active_topic ON memories(scope, topic) WHERE topic IS NOT NULL AND status = 'active';")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS ix_scope_status ON memories(scope, status, created_at);")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS ix_supersedes ON memories(supersedes_id);")?
+        let _ = tx.exec("CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(topic, note, cjk, tokenize = 'unicode61');")?
+        let _ = tx.exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');")?
+        ()
+    })?
+}
+
+priv fn open_rw_retry(path: str, attempt: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let res = try bsqlite.Database.open_rw(path)
+    match res {
+        .Ok(db) => db,
+        .Err(.Busy) => {
+            if attempt >= 5 { fail .Busy }
+            let factor: u64 = 1 << attempt
+            std.time.sleep(std.time.millis((10 * factor).to_i64()))
+            open_rw_retry(path, attempt + 1)?
+        }
+        .Err(e) => fail e,
+    }
+}
+
+priv fn open_rw_trusted_retry(path: str, attempt: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let res = try bsqlite.Database.open_rw_trusted(path)
+    match res {
+        .Ok(db) => db,
+        .Err(.Busy) => {
+            if attempt >= 5 { fail .Busy }
+            let factor: u64 = 1 << attempt
+            std.time.sleep(std.time.millis((10 * factor).to_i64()))
+            open_rw_trusted_retry(path, attempt + 1)?
+        }
+        .Err(e) => fail e,
+    }
+}
+
+priv fn schema_ready(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let res = try db.query("SELECT value FROM meta WHERE key = 'schema_version' LIMIT 1")
+    match res {
+        .Ok(rs) => {
+            if rs.is_empty() { return false }
+            match st_cell_str(rs, 0, 0) {
+                .Some(v) => v == "1",
+                .None => false,
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn init_db_fresh(path: str, attempt: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_rw_retry(path, 0)?
+    let init_res = try init_schema(mut db)
+    match init_res {
+        .Ok(_) => db,
+        .Err(.Busy) => {
+            bsqlite.Database.close(move db)
+            if attempt >= 5 { fail .Busy }
+            let factor: u64 = 1 << attempt
+            std.time.sleep(std.time.millis((10 * factor).to_i64()))
+            init_db_fresh(path, attempt + 1)?
+        }
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+}
+
+/// Opens a read handle on an initialized DB; initializes first when missing/empty/uninitialized.
+priv fn open_for_read(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let res = try bsqlite.Database.open(path)
+    match res {
+        .Ok(db) => {
+            db.set_busy_timeout(std.time.millis(5000))
+            if schema_ready(mut db) { return db }
+            bsqlite.Database.close(move db)
+            open_for_write(path)?
+        }
+        .Err(_) => open_for_write(path)?,
+    }
+}
+
+/// Opens a write handle on the membox-owned DB: fast trusted open once schema is ready,
+/// otherwise full init with retry (ADR-0002).
+priv fn open_for_write(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let open_res = try open_rw_trusted_retry(path, 0)
+    match open_res {
+        .Ok(db) => {
+            db.set_busy_timeout(std.time.millis(5000))
+            if schema_ready(mut db) { return db }
+            bsqlite.Database.close(move db)
+            init_db_fresh(path, 0)?
+        }
+        .Err(_) => init_db_fresh(path, 0)?,
+    }
+}
+
+priv fn insert_fts(mut db: bsqlite.Database, rowid: i64, topic: Option<str>, note: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cjk_text = match topic {
+        .Some(t) => cjk_bigrams("${t} ${note}"),
+        .None => cjk_bigrams(note),
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(rowid),
+        match topic {
+            .Some(t) => bsqlite.OwnedVal.text(t),
+            .None => bsqlite.OwnedVal.Null,
+        },
+        bsqlite.OwnedVal.text(note),
+        bsqlite.OwnedVal.text(cjk_text),
+    ]
+    let _ = db.exec_params("INSERT INTO memories_fts(rowid, topic, note, cjk) VALUES (?, ?, ?, ?)", params.view_of())?
+}
+
+priv fn delete_fts(mut db: bsqlite.Database, rowid: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(rowid)]
+    let _ = db.exec_params("DELETE FROM memories_fts WHERE rowid = ?", params.view_of())?
+}
+
+priv fn insert_active_row(
+    mut tx: bsqlite.Database,
+    id: str,
+    scope: str,
+    scope_label: str,
+    topic: Option<str>,
+    note: str,
+    pinned: bool,
+    recall_count: i64,
+    supersedes_id: Option<str>,
+    source_agent: str,
+    created_at: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id.clone()),
+        bsqlite.OwnedVal.text(scope.clone()),
+        bsqlite.OwnedVal.text(scope_label.clone()),
+        match topic {
+            .Some(t) => bsqlite.OwnedVal.text(t),
+            .None => bsqlite.OwnedVal.Null,
+        },
+        bsqlite.OwnedVal.text(note.clone()),
+        bsqlite.OwnedVal.Int(if pinned { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(recall_count),
+        match supersedes_id {
+            .Some(s) => bsqlite.OwnedVal.text(s),
+            .None => bsqlite.OwnedVal.Null,
+        },
+        bsqlite.OwnedVal.text(source_agent.clone()),
+        bsqlite.OwnedVal.Int(created_at),
+    ]
+    let _ = tx.exec_params(
+        "INSERT INTO memories(id, scope, scope_label, topic, note, pinned, recall_count, status, supersedes_id, source_agent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+        params.view_of(),
+    )?
+    let rowid = tx.last_insert_rowid()
+    insert_fts(mut tx, rowid, topic, note)?
+    rowid
+}
+
+priv fn store_remember_tx(mut tx: bsqlite.Database, input: RememberInput, now_ms: i64) -> RememberResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    match input.topic {
+        .Some(t) => {
+            let active_rs = tx.query_params(
+                "SELECT rowid, id, note, pinned, recall_count, scope_label, source_agent, created_at FROM memories WHERE scope = ? AND topic = ? AND status = 'active' LIMIT 1",
+                [
+                    bsqlite.OwnedVal.text(input.scope.clone()),
+                    bsqlite.OwnedVal.text(t.clone()),
+                ],
+            )?
+            if !active_rs.is_empty() {
+                let old_rowid = st_cell_i64(active_rs, 0, 0)
+                let old_id = st_cell_str(active_rs, 0, 1) ?? ""
+                let old_note = st_cell_str(active_rs, 0, 2) ?? ""
+                let old_pinned = st_cell_i64(active_rs, 0, 3) != 0
+                let old_recall = st_cell_i64(active_rs, 0, 4)
+                let old_label = st_cell_str(active_rs, 0, 5) ?? ""
+                let old_agent = st_cell_str(active_rs, 0, 6) ?? ""
+                let old_created = st_cell_i64(active_rs, 0, 7)
+                let decision = decide_remember(true, old_note == input.note, old_pinned, input.pin)
+                match decision {
+                    .Unchanged => RememberResult {
+                        id: old_id.clone(),
+                        scope: input.scope.clone(),
+                        scope_label: old_label,
+                        topic: .Some(t.clone()),
+                        note: old_note.clone(),
+                        pinned: old_pinned,
+                        status: "active",
+                        supersedes_id: .None,
+                        superseded_id: .None,
+                        unchanged: true,
+                        source_agent: old_agent,
+                        created_at: old_created,
+                        similar_topics: [],
+                    },
+                    .PinUpdate => {
+                        let want = effective_pin(old_pinned, input.pin)
+                        let _ = tx.exec_params(
+                            "UPDATE memories SET pinned = ? WHERE rowid = ?",
+                            [
+                                bsqlite.OwnedVal.Int(if want { 1 } else { 0 }),
+                                bsqlite.OwnedVal.Int(old_rowid),
+                            ],
+                        )?
+                        RememberResult {
+                            id: old_id.clone(),
+                            scope: input.scope.clone(),
+                            scope_label: old_label,
+                            topic: .Some(t.clone()),
+                            note: old_note.clone(),
+                            pinned: want,
+                            status: "active",
+                            supersedes_id: .None,
+                            superseded_id: .None,
+                            unchanged: false,
+                            source_agent: old_agent,
+                            created_at: old_created,
+                            similar_topics: [],
+                        }
+                    }
+                    .Supersede => {
+                        let want = effective_pin(old_pinned, input.pin)
+                        let _ = tx.exec_params(
+                            "UPDATE memories SET status = 'superseded' WHERE rowid = ?",
+                            [bsqlite.OwnedVal.Int(old_rowid)],
+                        )?
+                        delete_fts(mut tx, old_rowid)?
+                        let _ = insert_active_row(
+                            mut tx,
+                            input.id.clone(),
+                            input.scope.clone(),
+                            input.scope_label.clone(),
+                            .Some(t.clone()),
+                            input.note.clone(),
+                            want,
+                            old_recall + 1,
+                            .Some(old_id.clone()),
+                            input.source_agent.clone(),
+                            now_ms,
+                        )?
+                        RememberResult {
+                            id: input.id.clone(),
+                            scope: input.scope.clone(),
+                            scope_label: input.scope_label.clone(),
+                            topic: .Some(t.clone()),
+                            note: input.note.clone(),
+                            pinned: want,
+                            status: "active",
+                            supersedes_id: .Some(old_id.clone()),
+                            superseded_id: .Some(old_id.clone()),
+                            unchanged: false,
+                            source_agent: input.source_agent.clone(),
+                            created_at: now_ms,
+                            similar_topics: [],
+                        }
+                    }
+                    .Insert => {
+                        // Unreachable when active_rs is non-empty.
+                        let _ = tx.exec("SELECT 1")?
+                        RememberResult {
+                            id: input.id.clone(),
+                            scope: input.scope.clone(),
+                            scope_label: input.scope_label.clone(),
+                            topic: .Some(t.clone()),
+                            note: input.note.clone(),
+                            pinned: effective_pin(false, input.pin),
+                            status: "active",
+                            supersedes_id: .None,
+                            superseded_id: .None,
+                            unchanged: false,
+                            source_agent: input.source_agent.clone(),
+                            created_at: now_ms,
+                            similar_topics: [],
+                        }
+                    }
+                }
+            } else {
+                let prev_rs = tx.query_params(
+                    "SELECT id FROM memories WHERE scope = ? AND topic = ? ORDER BY rowid DESC LIMIT 1",
+                    [
+                        bsqlite.OwnedVal.text(input.scope.clone()),
+                        bsqlite.OwnedVal.text(t.clone()),
+                    ],
+                )?
+                let prev_id: Option<str> = if prev_rs.is_empty() { .None } else { st_cell_str(prev_rs, 0, 0) }
+                let pinned = effective_pin(false, input.pin)
+                let _ = insert_active_row(
+                    mut tx,
+                    input.id.clone(),
+                    input.scope.clone(),
+                    input.scope_label.clone(),
+                    .Some(t.clone()),
+                    input.note.clone(),
+                    pinned,
+                    0,
+                    prev_id,
+                    input.source_agent.clone(),
+                    now_ms,
+                )?
+                RememberResult {
+                    id: input.id.clone(),
+                    scope: input.scope.clone(),
+                    scope_label: input.scope_label.clone(),
+                    topic: .Some(t.clone()),
+                    note: input.note.clone(),
+                    pinned,
+                    status: "active",
+                    supersedes_id: .None,
+                    superseded_id: .None,
+                    unchanged: false,
+                    source_agent: input.source_agent.clone(),
+                    created_at: now_ms,
+                    similar_topics: [],
+                }
+            }
+        }
+        .None => {
+            let active_rs = tx.query_params(
+                "SELECT rowid, id, note, pinned, recall_count, scope_label, source_agent, created_at FROM memories WHERE scope = ? AND topic IS NULL AND status = 'active' AND note = ? LIMIT 1",
+                [
+                    bsqlite.OwnedVal.text(input.scope.clone()),
+                    bsqlite.OwnedVal.text(input.note.clone()),
+                ],
+            )?
+            if !active_rs.is_empty() {
+                let old_rowid = st_cell_i64(active_rs, 0, 0)
+                let old_id = st_cell_str(active_rs, 0, 1) ?? ""
+                let old_note = st_cell_str(active_rs, 0, 2) ?? ""
+                let old_pinned = st_cell_i64(active_rs, 0, 3) != 0
+                let old_label = st_cell_str(active_rs, 0, 5) ?? ""
+                let old_agent = st_cell_str(active_rs, 0, 6) ?? ""
+                let old_created = st_cell_i64(active_rs, 0, 7)
+                let decision = decide_remember(true, true, old_pinned, input.pin)
+                match decision {
+                    .Unchanged => RememberResult {
+                        id: old_id.clone(),
+                        scope: input.scope.clone(),
+                        scope_label: old_label,
+                        topic: .None,
+                        note: old_note.clone(),
+                        pinned: old_pinned,
+                        status: "active",
+                        supersedes_id: .None,
+                        superseded_id: .None,
+                        unchanged: true,
+                        source_agent: old_agent,
+                        created_at: old_created,
+                        similar_topics: [],
+                    },
+                    .PinUpdate => {
+                        let want = effective_pin(old_pinned, input.pin)
+                        let _ = tx.exec_params(
+                            "UPDATE memories SET pinned = ? WHERE rowid = ?",
+                            [
+                                bsqlite.OwnedVal.Int(if want { 1 } else { 0 }),
+                                bsqlite.OwnedVal.Int(old_rowid),
+                            ],
+                        )?
+                        RememberResult {
+                            id: old_id.clone(),
+                            scope: input.scope.clone(),
+                            scope_label: old_label,
+                            topic: .None,
+                            note: old_note.clone(),
+                            pinned: want,
+                            status: "active",
+                            supersedes_id: .None,
+                            superseded_id: .None,
+                            unchanged: false,
+                            source_agent: old_agent,
+                            created_at: old_created,
+                            similar_topics: [],
+                        }
+                    }
+                    _ => RememberResult {
+                        id: old_id.clone(),
+                        scope: input.scope.clone(),
+                        scope_label: old_label,
+                        topic: .None,
+                        note: old_note.clone(),
+                        pinned: old_pinned,
+                        status: "active",
+                        supersedes_id: .None,
+                        superseded_id: .None,
+                        unchanged: true,
+                        source_agent: old_agent,
+                        created_at: old_created,
+                        similar_topics: [],
+                    },
+                }
+            } else {
+                let pinned = effective_pin(false, input.pin)
+                let _ = insert_active_row(
+                    mut tx,
+                    input.id.clone(),
+                    input.scope.clone(),
+                    input.scope_label.clone(),
+                    .None,
+                    input.note.clone(),
+                    pinned,
+                    0,
+                    .None,
+                    input.source_agent.clone(),
+                    now_ms,
+                )?
+                RememberResult {
+                    id: input.id.clone(),
+                    scope: input.scope.clone(),
+                    scope_label: input.scope_label.clone(),
+                    topic: .None,
+                    note: input.note.clone(),
+                    pinned,
+                    status: "active",
+                    supersedes_id: .None,
+                    superseded_id: .None,
+                    unchanged: false,
+                    source_agent: input.source_agent.clone(),
+                    created_at: now_ms,
+                    similar_topics: [],
+                }
+            }
+        }
+    }
+}
+
+/// Remembers or evolves a memory inside a write transaction, retrying Busy up to 5 times.
+priv fn store_remember(mut db: bsqlite.Database, input: RememberInput, now_ms: i64) -> RememberResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt: u64 = 0
+    while attempt <= 5 {
+        let res = try db.transaction_immediate(|mut tx: bsqlite.Database| -> RememberResult {
+            store_remember_tx(mut tx, input, now_ms)?
+        })
+        match move res {
+            .Ok(out) => return out.clone(),
+            .Err(.Busy) => {
+                attempt += 1
+                if attempt > 5 { fail .Busy }
+                let factor: u64 = 1 << (attempt - 1)
+                std.time.sleep(std.time.millis((50 * factor).to_i64()))
+            }
+            .Err(e) => fail e,
+        }
+    }
+    fail .Busy
+}
+
+/// Loads active repo+global memories, computes chain depth, and sorts per ADR-0004:
+/// tier (pinned, topic rules by signal, loose notes) primary; repo before global within tier.
+priv fn brief_rows(mut db: bsqlite.Database, repo_scope: str) -> Vec<BriefRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT id, scope, scope_label, topic, note, pinned, recall_count, source_agent, created_at FROM memories WHERE status = 'active' AND scope IN (?, 'global')",
+        [bsqlite.OwnedVal.text(repo_scope.clone())],
+    )?
+    let rows: Vec<BriefRow> = []
+    for r in 0..rs.len() {
+        rows.push(BriefRow {
+            id: st_cell_str(rs, r, 0) ?? "",
+            scope: st_cell_str(rs, r, 1) ?? "",
+            scope_label: st_cell_str(rs, r, 2) ?? "",
+            topic: st_cell_opt_str(rs, r, 3),
+            note: st_cell_str(rs, r, 4) ?? "",
+            pinned: st_cell_i64(rs, r, 5) != 0,
+            recall_count: st_cell_i64(rs, r, 6),
+            source_agent: st_cell_str(rs, r, 7) ?? "",
+            created_at: st_cell_i64(rs, r, 8),
+            depth: 0,
+        })
+    }
+    let chain_rs = db.query_params(
+        "SELECT id, supersedes_id FROM memories WHERE scope IN (?, 'global') AND topic IS NOT NULL",
+        [bsqlite.OwnedVal.text(repo_scope)],
+    )?
+    let prev_map: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    for r in 0..chain_rs.len() {
+        let id = st_cell_str(chain_rs, r, 0) ?? ""
+        prev_map.insert(id, st_cell_opt_str(chain_rs, r, 1))
+    }
+    for i in 0..rows.len() {
+        if rows[i].topic is .Some(_) {
+            let depth: i64 = 0
+            let cur = rows[i].id.clone()
+            let guard: u64 = 0
+            while guard <= prev_map.len() {
+                guard += 1
+                match prev_map.get_view(cur) {
+                    .Some(next_opt) => match next_opt {
+                        .Some(next_id) => {
+                            depth = depth + 1
+                            cur = next_id.clone()
+                        }
+                        .None => break,
+                    },
+                    .None => break,
+                }
+            }
+            rows[i].depth = depth
+        }
+    }
+    rows.sort_by(|a: BriefRow, b: BriefRow| -> Ordering {
+        let a_topic = match a.topic { .Some(_) => true, .None => false }
+        let b_topic = match b.topic { .Some(_) => true, .None => false }
+        let a_tier: u64 = if a.pinned { 0 } else if a_topic { 1 } else { 2 }
+        let b_tier: u64 = if b.pinned { 0 } else if b_topic { 1 } else { 2 }
+        if a_tier < b_tier { return Ordering.Less }
+        if a_tier > b_tier { return Ordering.Greater }
+        let a_repo = a.scope != "global"
+        let b_repo = b.scope != "global"
+        if a_repo && !b_repo { return Ordering.Less }
+        if !a_repo && b_repo { return Ordering.Greater }
+        if a_tier == 1 {
+            let a_sig = a.recall_count + a.depth
+            let b_sig = b.recall_count + b.depth
+            if a_sig > b_sig { return Ordering.Less }
+            if a_sig < b_sig { return Ordering.Greater }
+        }
+        if a.created_at > b.created_at { return Ordering.Less }
+        if a.created_at < b.created_at { return Ordering.Greater }
+        if a.id < b.id { return Ordering.Less }
+        if a.id > b.id { return Ordering.Greater }
+        Ordering.Equal
+    })
+    rows
+}
