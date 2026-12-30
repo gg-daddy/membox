@@ -1,0 +1,404 @@
+namespace membox
+
+// ---------------------------------------------------------------------------
+// membox bounded model (PRD section 11, revised).
+//
+// Pure core: no `verify` import, so it can live in a normal (non-test) file while
+// `verify` stays a `test_deps` entry. `membox_model_tests.blood` wraps this core in
+// `impl verify.Model<State, Action>`.
+//
+// Bounds: 2 scopes, 2 real topics (+ topic 0 = the null topic), 2 distinct notes,
+// at most 4 stored memories, no controllable time (the revised PRD has no TTL).
+// ---------------------------------------------------------------------------
+
+priv const SCOPES: u8 = 2u8
+priv const TOPICS: u8 = 2u8
+priv const NOTES: u8 = 2u8
+priv const SLOTS: u8 = 4u8
+
+priv const ACTIVE: u8 = 0u8
+priv const SUPERSEDED: u8 = 1u8
+priv const FORGOTTEN: u8 = 2u8
+priv const NO_SUP: u8 = 255u8
+
+/// One stored memory row. `topic == 0` is the null topic. `supersedes == NO_SUP` is SQL NULL.
+@derive(Copy, Eq, Hash)
+priv struct Mem {
+    pub scope: u8,
+    pub topic: u8,
+    pub note: u8,
+    pub pinned: bool,
+    pub status: u8,
+    pub supersedes: u8,
+}
+
+/// The whole machine: at most `SLOTS` rows, ids are slot indices in creation order.
+@derive(Copy, Eq, Hash)
+priv struct State {
+    pub n: u8,
+    pub m0: Mem,
+    pub m1: Mem,
+    pub m2: Mem,
+    pub m3: Mem,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Action {
+    Remember { scope: u8, topic: u8, note: u8, pinned: bool },
+    /// A client retrying a remember whose response it lost: same request, same transition.
+    RememberRetry { scope: u8, topic: u8, note: u8, pinned: bool },
+    Pin { id: u8, pinned: bool },
+    Forget { id: u8 },
+    Read { scope: u8, topic: u8 },
+}
+
+/// The model under test: a bounded store plus four independent, deliberately injectable
+/// defects, so a proof can be shown non-vacuous and each audit shown load-bearing.
+@derive(Copy)
+priv struct Membox {
+    pub cap: u8,
+    /// Emit only the actions that actually move the machine. The reachable state set is
+    /// identical either way (a pruned action is illegal or a self-loop); pruning only cuts
+    /// the recorded edge count, which is what makes the 4-memory walk affordable.
+    pub prune: bool,
+    /// Remember with a new note inserts a row but forgets to retire the old one.
+    pub dup_active: bool,
+    /// The read path stops filtering terminal rows.
+    pub leak_invalid: bool,
+    /// The unique-active invariant is dropped from the audit.
+    pub no_unique_check: bool,
+    /// `supersedes_id` is filled from the wrong row.
+    pub bad_chain: bool,
+}
+
+/// The sound model at a given memory cap.
+priv fn sound(cap: u8) -> Membox {
+    Membox { cap, prune: false, dup_active: false, leak_invalid: false, no_unique_check: false, bad_chain: false }
+}
+
+/// The sound model with the no-op half of the alphabet pruned away.
+priv fn sound_pruned(cap: u8) -> Membox {
+    Membox { cap, prune: true, dup_active: false, leak_invalid: false, no_unique_check: false, bad_chain: false }
+}
+
+/// Which invariant a state breaks.
+@derive(Copy, Eq)
+priv enum Breach {
+    UniqueActive,
+    ChainRevisit,
+    ChainTooLong,
+    ChainBadTarget,
+    InvalidVisible,
+}
+
+priv fn breach_op(b: Breach) -> str {
+    match b {
+        Breach.UniqueActive => "unique-active",
+        Breach.ChainRevisit => "version-chain",
+        Breach.ChainTooLong => "version-chain",
+        Breach.ChainBadTarget => "version-chain",
+        Breach.InvalidVisible => "invalid-invisible",
+    }
+}
+
+priv fn breach_kind(b: Breach) -> str {
+    match b {
+        Breach.UniqueActive => "two-active-same-topic",
+        Breach.ChainRevisit => "revisit",
+        Breach.ChainTooLong => "longer-than-table",
+        Breach.ChainBadTarget => "bad-supersedes-target",
+        Breach.InvalidVisible => "terminal-row-visible",
+    }
+}
+
+priv fn blank_mem() -> Mem {
+    Mem { scope: 0u8, topic: 0u8, note: 0u8, pinned: false, status: ACTIVE, supersedes: NO_SUP }
+}
+
+priv fn empty_state() -> State {
+    State { n: 0u8, m0: blank_mem(), m1: blank_mem(), m2: blank_mem(), m3: blank_mem() }
+}
+
+priv fn mem_at(s: State, i: u8) -> Mem {
+    if i == 0u8 { s.m0 } else if i == 1u8 { s.m1 } else if i == 2u8 { s.m2 } else { s.m3 }
+}
+
+priv fn mem_set(s: State, i: u8, m: Mem) -> State {
+    if i == 0u8 {
+        State { n: s.n, m0: m, m1: s.m1, m2: s.m2, m3: s.m3 }
+    } else if i == 1u8 {
+        State { n: s.n, m0: s.m0, m1: m, m2: s.m2, m3: s.m3 }
+    } else if i == 2u8 {
+        State { n: s.n, m0: s.m0, m1: s.m1, m2: m, m3: s.m3 }
+    } else {
+        State { n: s.n, m0: s.m0, m1: s.m1, m2: s.m2, m3: m }
+    }
+}
+
+priv fn with_pinned(m: Mem, pinned: bool) -> Mem {
+    Mem { scope: m.scope, topic: m.topic, note: m.note, pinned, status: m.status, supersedes: m.supersedes }
+}
+
+priv fn with_status(m: Mem, status: u8) -> Mem {
+    Mem { scope: m.scope, topic: m.topic, note: m.note, pinned: m.pinned, status, supersedes: m.supersedes }
+}
+
+/// Lowest id of an active row for a non-null `(scope, topic)`, or `.None`.
+priv fn find_active_key(s: State, scope: u8, topic: u8) -> Option<u8> {
+    for i: u8 in 0..s.n {
+        let m: Mem = mem_at(s, i)
+        if m.status == ACTIVE && m.scope == scope && m.topic == topic { return .Some(i) }
+    }
+    .None
+}
+
+/// Lowest id of an active topicless row with this note in this scope, or `.None`.
+priv fn find_active_note(s: State, scope: u8, note: u8) -> Option<u8> {
+    for i: u8 in 0..s.n {
+        let m: Mem = mem_at(s, i)
+        if m.status == ACTIVE && m.scope == scope && m.topic == 0u8 && m.note == note { return .Some(i) }
+    }
+    .None
+}
+
+priv fn count_active(s: State, scope: u8, topic: u8) -> u64 {
+    let c: u64 = 0u64
+    for i: u8 in 0..s.n {
+        let m: Mem = mem_at(s, i)
+        if m.status == ACTIVE && m.scope == scope && m.topic == topic { c = c + 1u64 }
+    }
+    c
+}
+
+/// Appends a new active row when the table has room; `.None` when it is full.
+priv fn insert_row(s: State, cap: u8, scope: u8, topic: u8, note: u8, pinned: bool, sup: u8) -> Option<State> {
+    if s.n >= cap || s.n >= SLOTS { return .None }
+    let row: Mem = Mem { scope, topic, note, pinned, status: ACTIVE, supersedes: sup }
+    let t: State = mem_set(s, s.n, row)
+    .Some(State { n: s.n + 1u8, m0: t.m0, m1: t.m1, m2: t.m2, m3: t.m3 })
+}
+
+/// Revised remember semantics. Returns the next state, or `.None` when the request is
+/// not accepted (table full and a new row would be needed).
+priv fn remember(m: Membox, s: State, scope: u8, topic: u8, note: u8, pinned: bool) -> Option<State> {
+    if topic == 0u8 {
+        // Topicless: no unique-active law and no version chain; a duplicate note is idempotent.
+        let .Some(dup) = find_active_note(s, scope, note) else {
+            return insert_row(s, m.cap, scope, topic, note, pinned, NO_SUP)
+        }
+        let cur: Mem = mem_at(s, dup)
+        if cur.pinned == pinned { return .Some(s) }
+        return .Some(mem_set(s, dup, with_pinned(cur, pinned)))
+    }
+    let .Some(act) = find_active_key(s, scope, topic) else {
+        return insert_row(s, m.cap, scope, topic, note, pinned, NO_SUP)
+    }
+    let cur: Mem = mem_at(s, act)
+    if cur.note == note {
+        // Same note: idempotent when the pin agrees, in-place pin update otherwise. No new version.
+        if cur.pinned == pinned { return .Some(s) }
+        return .Some(mem_set(s, act, with_pinned(cur, pinned)))
+    }
+    // Different note: the old row is retired and the new row points back at it.
+    let retired: State = if m.dup_active { s } else { mem_set(s, act, with_status(cur, SUPERSEDED)) }
+    let sup: u8 = if m.bad_chain { wrong_supersedes_target(s, scope, topic) } else { act }
+    insert_row(retired, m.cap, scope, topic, note, pinned, sup)
+}
+
+/// The `bad_chain` defect: `supersedes_id` is filled from the wrong row — the first row with a
+/// different `(scope, topic)`, or the row's own id when there is none.
+priv fn wrong_supersedes_target(s: State, scope: u8, topic: u8) -> u8 {
+    for i: u8 in 0..s.n {
+        let row: Mem = mem_at(s, i)
+        if row.scope != scope || row.topic != topic { return i }
+    }
+    s.n
+}
+
+priv fn pin_step(s: State, id: u8, pinned: bool) -> Option<State> {
+    if id >= s.n { return .None }
+    let cur: Mem = mem_at(s, id)
+    if cur.status != ACTIVE { return .None }
+    if cur.pinned == pinned { return .Some(s) }
+    .Some(mem_set(s, id, with_pinned(cur, pinned)))
+}
+
+priv fn forget_step(s: State, id: u8) -> Option<State> {
+    if id >= s.n { return .None }
+    let cur: Mem = mem_at(s, id)
+    if cur.status == SUPERSEDED { return .None }
+    if cur.status == FORGOTTEN { return .Some(s) }
+    .Some(mem_set(s, id, with_status(cur, FORGOTTEN)))
+}
+
+priv fn read_step(s: State, scope: u8, topic: u8) -> Option<State> {
+    if scope >= SCOPES || topic > TOPICS { return .None }
+    .Some(s)
+}
+
+priv fn membox_step(m: Membox, s: State, a: Action) -> Option<State> {
+    match a {
+        Action.Remember { scope, topic, note, pinned } => remember(m, s, scope, topic, note, pinned),
+        Action.RememberRetry { scope, topic, note, pinned } => remember(m, s, scope, topic, note, pinned),
+        Action.Pin { id, pinned } => pin_step(s, id, pinned),
+        Action.Forget { id } => forget_step(s, id),
+        Action.Read { scope, topic } => read_step(s, scope, topic),
+    }
+}
+
+/// The one name an action goes by in a witness and a printed trace.
+priv fn act_name(a: Action) -> str {
+    match a {
+        Action.Remember { scope, topic, note, pinned } => "remember s${scope} t${topic} n${note} p${pinned}",
+        Action.RememberRetry { scope, topic, note, pinned } => "retry s${scope} t${topic} n${note} p${pinned}",
+        Action.Pin { id, pinned } => "pin ${id} p${pinned}",
+        Action.Forget { id } => "forget ${id}",
+        Action.Read { scope, topic } => "read s${scope} t${topic}",
+    }
+}
+
+/// The full alphabet at `s`: every request a client could make, legal or not. With
+/// `m.prune` the actions that are illegal or self-loops are dropped, which leaves the
+/// reachable state set untouched and only shrinks the recorded edge count.
+priv fn membox_actions(m: Membox, s: State, mut out: Vec<Action>) {
+    for scope: u8 in 0..SCOPES {
+        for topic: u8 in 0..(TOPICS + 1u8) {
+            for note: u8 in 0..NOTES {
+                emit(m, s, Action.Remember { scope, topic, note, pinned: false }, mut out)
+                emit(m, s, Action.Remember { scope, topic, note, pinned: true }, mut out)
+                emit(m, s, Action.RememberRetry { scope, topic, note, pinned: false }, mut out)
+                emit(m, s, Action.RememberRetry { scope, topic, note, pinned: true }, mut out)
+            }
+            // `Read` is always kept, self-loop or not: it is the action that keeps every state
+            // from being a deadlock, so `deadlock: true` stays a real check.
+            out.push(Action.Read { scope, topic })
+        }
+    }
+    for id: u8 in 0..s.n {
+        emit(m, s, Action.Pin { id, pinned: false }, mut out)
+        emit(m, s, Action.Pin { id, pinned: true }, mut out)
+        emit(m, s, Action.Forget { id }, mut out)
+    }
+}
+
+/// Pushes `a` unless `m.prune` and `a` is illegal or a self-loop at `s`.
+priv fn emit(m: Membox, s: State, a: Action, mut out: Vec<Action>) {
+    if !m.prune { out.push(a); return }
+    let r: Option<State> = membox_step(m, s, a)
+    if r is .Some(t) && t != s { out.push(a) }
+}
+
+/// The recall projection: rows for one `(scope, topic)`.
+priv fn recall(m: Membox, s: State, scope: u8, topic: u8, mut out: Vec<u8>) {
+    let leak: bool = m.leak_invalid
+    for i: u8 in 0..s.n {
+        let row: Mem = mem_at(s, i)
+        if row.scope != scope || row.topic != topic { continue }
+        if !leak && row.status != ACTIVE { continue }
+        out.push(i)
+    }
+}
+
+/// The brief projection: every row a scope would surface.
+priv fn brief(m: Membox, s: State, scope: u8, mut out: Vec<u8>) {
+    let leak: bool = m.leak_invalid
+    for i: u8 in 0..s.n {
+        let row: Mem = mem_at(s, i)
+        if row.scope != scope { continue }
+        if !leak && row.status != ACTIVE { continue }
+        out.push(i)
+    }
+}
+
+/// Following `supersedes` from `start`: never revisits a node, never runs longer than the
+/// table, and only ever points at an earlier row with the same `(scope, topic)`. Returns the
+/// first defect, or `.None` when the chain is sound.
+priv fn chain_defect(s: State, start: u8) -> Option<Breach> {
+    let seen: u32 = 0u32
+    let hops: u64 = 0u64
+    let cur: u8 = start
+    let defect: Option<Breach> = .None
+    for _round in 0..8u64 {
+        let bit: u32 = 1u32 << cur.to_u32()
+        if (seen & bit) != 0u32 { defect = .Some(Breach.ChainRevisit); break }
+        seen = seen | bit
+        hops = hops + 1u64
+        if hops > s.n.to_u64() { defect = .Some(Breach.ChainTooLong); break }
+        let row: Mem = mem_at(s, cur)
+        if row.supersedes == NO_SUP { break }
+        let nxt: u8 = row.supersedes
+        if nxt >= cur || nxt >= s.n { defect = .Some(Breach.ChainBadTarget); break }
+        let target: Mem = mem_at(s, nxt)
+        if target.scope != row.scope || target.topic != row.topic { defect = .Some(Breach.ChainBadTarget); break }
+        cur = nxt
+    }
+    defect
+}
+
+/// The canonical representative of `s` under the label symmetries of the model. Scope 0/1,
+/// note 0/1 and topic 1/2 are interchangeable labels (topic 0, the null topic, is not), so
+/// each family is relabelled by first appearance in id order. That is a true orbit
+/// representative: idempotent, and it never collapses states with different transitions.
+priv fn canonical_state(s: State) -> State {
+    let t: State = s
+    let scope_map: Vec<u8> = Vec.filled(2u64, 255u8)
+    let note_map: Vec<u8> = Vec.filled(2u64, 255u8)
+    let topic_map: Vec<u8> = Vec.filled(2u64, 255u8)
+    let next_scope: u8 = 0u8
+    let next_note: u8 = 0u8
+    let next_topic: u8 = 1u8
+    for i: u8 in 0..s.n {
+        let row: Mem = mem_at(t, i)
+        let si: u64 = row.scope.to_u64()
+        let ni: u64 = row.note.to_u64()
+        if scope_map[si] == 255u8 {
+            scope_map[si] = next_scope
+            next_scope = next_scope + 1u8
+        }
+        if note_map[ni] == 255u8 {
+            note_map[ni] = next_note
+            next_note = next_note + 1u8
+        }
+        let new_topic: u8 = row.topic
+        if row.topic != 0u8 {
+            let ti: u64 = (row.topic - 1u8).to_u64()
+            if topic_map[ti] == 255u8 {
+                topic_map[ti] = next_topic
+                next_topic = next_topic + 1u8
+            }
+            new_topic = topic_map[ti]
+        }
+        t = mem_set(t, i, Mem { scope: scope_map[si], topic: new_topic, note: note_map[ni], pinned: row.pinned, status: row.status, supersedes: row.supersedes })
+    }
+    t
+}
+
+/// Every invariant `s` breaks, appended to `out`.
+priv fn membox_breaches(m: Membox, s: State, mut out: Vec<Breach>) {
+    if !m.no_unique_check {
+        for scope: u8 in 0..SCOPES {
+            for topic: u8 in 1..=(TOPICS) {
+                if count_active(s, scope, topic) > 1u64 { out.push(Breach.UniqueActive) }
+            }
+        }
+    }
+    for i: u8 in 0..s.n {
+        let defect: Option<Breach> = chain_defect(s, i)
+        if defect is .Some(b) { out.push(b) }
+    }
+    let hits: Vec<u8> = []
+    for scope: u8 in 0..SCOPES {
+        hits.clear()
+        brief(m, s, scope, mut hits)
+        for k in 0..hits.len() {
+            if mem_at(s, hits[k]).status != ACTIVE { out.push(Breach.InvalidVisible) }
+        }
+        for topic: u8 in 0..(TOPICS + 1u8) {
+            hits.clear()
+            recall(m, s, scope, topic, mut hits)
+            for k in 0..hits.len() {
+                if mem_at(s, hits[k]).status != ACTIVE { out.push(Breach.InvalidVisible) }
+            }
+        }
+    }
+}

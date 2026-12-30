@@ -1,0 +1,260 @@
+namespace membox
+
+// ---------------------------------------------------------------------------
+// verify.Model binding + the Phase-0 measurements for the revised membox PRD.
+//
+// `verify` is a `test_deps` entry, so everything that names it lives here.
+// ---------------------------------------------------------------------------
+
+impl verify.Model<State, Action> for Membox {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(empty_state()) }
+
+    fn actions(m: Self, s: State, mut out: Vec<Action>) { membox_actions(m, s, mut out) }
+
+    fn step(m: Self, s: State, a: Action) -> Option<State> { membox_step(m, s, a) }
+
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let found: Vec<Breach> = []
+        membox_breaches(m, s, mut found)
+        for i in 0..found.len() {
+            let b: Breach = found[i]
+            broken.push(verify.FailureId.invariant(breach_op(b), verify.FailureKind.Custom(breach_kind(b))))
+        }
+    }
+}
+
+impl verify.Named<Action> for Membox {
+    fn action_name(_m: Self, a: Action) -> str { act_name(a) }
+}
+
+impl verify.Symmetric<State> for Membox {
+    fn canonical(_m: Self, s: State) -> State { canonical_state(s) }
+}
+
+fn stats_text(st: verify.ProofStats) -> str {
+    match st {
+        verify.ProofStats.Graph { states, edges, depth, folded, sccs, fair } => "Graph states=${states} edges=${edges} depth=${depth} folded=${folded} sccs=${sccs} fair=${fair}",
+        verify.ProofStats.Linear { calls, configs, keys } => "Linear calls=${calls} configs=${configs} keys=${keys}",
+    }
+}
+
+fn trace_text(w: verify.Witness<Action>) -> str {
+    match w {
+        verify.Witness.Trace { steps, .. } => {
+            let out: str = ""
+            for i in 0..steps.len() {
+                if i > 0u64 { out.push(" -> ") }
+                out.push(act_name(steps[i]))
+            }
+            out
+        },
+        verify.Witness.Lasso { stem, cycle, .. } => "lasso stem=${stem.len()} cycle=${cycle.len()}",
+        verify.Witness.Edge { steps, .. } => "edge steps=${steps.len()}",
+        verify.Witness.Tape { .. } => "tape",
+    }
+}
+
+fn verdict_text(p: verify.Proof<Action>) -> str {
+    match p {
+        verify.Proof.Proved { stats } => "Proved { ${stats_text(stats)} }",
+        verify.Proof.Bounded { states, edges, depth, reason } => {
+            let why: str = match reason {
+                verify.StopReason.MaxStates => "max-states",
+                verify.StopReason.MaxDepth => "max-depth",
+            }
+            "Bounded states=${states} edges=${edges} depth=${depth} reason=${why}"
+        },
+        verify.Proof.Sampled { accepted, rejected, masked } => "Sampled accepted=${accepted} rejected=${rejected} masked=${masked}",
+        verify.Proof.Violated { id, detail, witness, secondary } => "Violated { ${id.text()} } detail=${detail} secondary=${secondary.len()} witness=[${trace_text(witness)}]",
+        verify.Proof.Unknown { detail, .. } => "Unknown detail=${detail}",
+    }
+}
+
+/// Proof options per ADR-0006: 4-memory model reaches 4.26M states, so 20M ceiling.
+fn prd_options() -> verify.ExploreOptions {
+    verify.ExploreOptions {
+        name: "membox-model",
+        max_states: .Some(20000000u64),
+        max_depth: .Some(40u64),
+        deadlock: true,
+    }
+}
+
+/// Explores `m` and prints one report line: verdict, space shape, wall time.
+fn measure(m: Membox, options: verify.ExploreOptions, tag: str) -> verify.Proof<Action> {
+    let sp = verify.spec<Membox, State, Action>(m)
+    let t0: u64 = std.perf.now_ns()
+    let found = sp.try_explore(options)
+    let t1: u64 = std.perf.now_ns()
+    let states: u64 = found.space.states_len()
+    let edges: u64 = found.space.generated_edges()
+    let exhausted: bool = found.space.is_exhausted()
+    let _ = dbg("[${tag}] verdict=${verdict_text(found.verdict)} space_states=${states} space_edges=${edges} exhausted=${exhausted} elapsed_ms=${(t1 - t0) / 1000000u64}")
+    found.verdict
+}
+
+test "full alphabet proves at 2 and 3 memories" {
+    let small = measure(sound(2u8), prd_options(), "full-cap2")
+    let mid = measure(sound(3u8), prd_options(), "full-cap3")
+    assert small is .Proved { .. }
+    assert mid is .Proved { .. }
+}
+
+@timeout(ms: 200000)
+test "full alphabet at 4 memories proves at 20M state ceiling" {
+    let verdict = measure(sound(4u8), prd_options(), "full-cap4-proved")
+    assert verdict is .Proved { .. }
+}
+
+test "symmetry folding shrinks the reported graph at 2 memories" {
+    let sp = verify.spec<Membox, State, Action>(sound(2u8))
+    let folded = sp.fold()
+    let t0: u64 = std.perf.now_ns()
+    let found = folded.try_explore(prd_options())
+    let t1: u64 = std.perf.now_ns()
+    let _ = dbg("[folded-cap2] verdict=${verdict_text(found.verdict)} space_states=${found.space.states_len()} space_edges=${found.space.generated_edges()} elapsed_ms=${(t1 - t0) / 1000000u64}")
+    assert found.verdict is .Proved { .. }
+}
+
+test "folded walk cannot certify the 3-memory model: 32768 concrete-state ceiling" {
+    let sp = verify.spec<Membox, State, Action>(sound(3u8))
+    let folded = sp.fold()
+    let t0: u64 = std.perf.now_ns()
+    let found = folded.try_explore(prd_options())
+    let t1: u64 = std.perf.now_ns()
+    let _ = dbg("[folded-cap3] verdict=${verdict_text(found.verdict)} space_states=${found.space.states_len()} elapsed_ms=${(t1 - t0) / 1000000u64}")
+    assert found.verdict is .Unknown { reason, .. } && reason is .BudgetExceeded
+}
+
+test "pruned alphabet proves at 4 memories" {
+    let verdict = measure(sound_pruned(4u8), prd_options(), "pruned-cap4")
+    assert verdict is .Proved { .. }
+}
+
+test "pruning does not change the reachable state set" {
+    let full2 = verify.spec<Membox, State, Action>(sound(2u8)).try_explore(prd_options())
+    let pruned2 = verify.spec<Membox, State, Action>(sound_pruned(2u8)).try_explore(prd_options())
+    let full3 = verify.spec<Membox, State, Action>(sound(3u8)).try_explore(prd_options())
+    let pruned3 = verify.spec<Membox, State, Action>(sound_pruned(3u8)).try_explore(prd_options())
+    let _ = dbg("[prune] cap2 full=${full2.space.states_len()}/${full2.space.generated_edges()} pruned=${pruned2.space.states_len()}/${pruned2.space.generated_edges()} cap3 full=${full3.space.states_len()}/${full3.space.generated_edges()} pruned=${pruned3.space.states_len()}/${pruned3.space.generated_edges()}")
+    assert full2.space.states_len() == pruned2.space.states_len()
+    assert full3.space.states_len() == pruned3.space.states_len()
+    assert pruned2.space.generated_edges() < full2.space.generated_edges()
+    assert pruned3.space.generated_edges() < full3.space.generated_edges()
+}
+
+/// What pruning gave up: every action the pruned alphabet dropped must be illegal or a
+/// self-loop at that state. Checked exhaustively over the whole explored space.
+fn audit_pruned(m: Membox, g: verify.Space<State, Action, verify.Exact<Membox, State>>) -> (u64, u64) {
+    let dropped: u64 = 0u64
+    let illegal: u64 = 0u64
+    let full: Vec<Action> = []
+    let kept: Vec<Action> = []
+    let unpruned: Membox = Membox { cap: m.cap, prune: false, dup_active: m.dup_active, leak_invalid: m.leak_invalid, no_unique_check: m.no_unique_check, bad_chain: m.bad_chain }
+    for idx in 0..g.states_len() {
+        let .Some(s) = g.get_cloned(idx) else { continue }
+        full.clear()
+        kept.clear()
+        membox_actions(unpruned, s, mut full)
+        membox_actions(m, s, mut kept)
+        for k in 0..full.len() {
+            let a: Action = full[k]
+            if kept.contains(a) { continue }
+            dropped = dropped + 1u64
+            let r: Option<State> = membox_step(m, s, a)
+            if r is .None {
+                illegal = illegal + 1u64
+            } else if r is .Some(t) {
+                assert t == s
+            }
+        }
+    }
+    (dropped, illegal)
+}
+
+test "pruning only ever drops illegal or idempotent actions" {
+    let m = sound_pruned(3u8)
+    let sp = verify.spec<Membox, State, Action>(m)
+    let found = sp.try_explore(prd_options())
+    assert found.verdict is .Proved { .. }
+    let counts = audit_pruned(m, found.space)
+    let _ = dbg("[prune-audit] cap3 dropped=${counts.0} of which illegal=${counts.1} states=${found.space.states_len()}")
+    assert counts.0 > 0u64
+}
+
+test "bounded walk reports Bounded with its reason" {
+    let sp = verify.spec<Membox, State, Action>(sound(4u8))
+    let found = sp.try_explore(verify.ExploreOptions { name: "membox-bounded", max_states: .Some(64u64), deadlock: true })
+    let _ = dbg("[bounded] verdict=${verdict_text(found.verdict)}")
+    assert found.verdict is .Bounded { reason, .. } && reason is .MaxStates
+}
+
+/// States where every action is illegal or a self-loop once `Read` is set aside. Because
+/// `Read` is always legal, `deadlock: true` can never fire on this model, so this is the
+/// check that actually looks for a stuck store.
+test "the memory cap can leave the store with no mutating action left" {
+    let m = sound(3u8)
+    let sp = verify.spec<Membox, State, Action>(m)
+    let found = sp.try_explore(prd_options())
+    assert found.verdict is .Proved { .. }
+    let full: Vec<Action> = []
+    let stuck: u64 = 0u64
+    for idx in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(idx) else { continue }
+        full.clear()
+        membox_actions(m, s, mut full)
+        let mutating: u64 = 0u64
+        for k in 0..full.len() {
+            let a: Action = full[k]
+            let is_read: bool = match a {
+                Action.Read { .. } => true,
+                _ => false,
+            }
+            if is_read { continue }
+            let r: Option<State> = membox_step(m, s, a)
+            if r is .Some(t) && t != s { mutating = mutating + 1u64 }
+        }
+        if mutating == 0u64 { stuck = stuck + 1u64 }
+    }
+    let _ = dbg("[stuck] cap3 states=${found.space.states_len()} states_with_no_mutating_action=${stuck}")
+    // Every row terminal and the table full: a real property of a hard cap, not a bug.
+    assert stuck > 0u64
+}
+
+test "mutant: a remember that skips retiring the old row is caught" {
+    let m = Membox { cap: 4u8, prune: false, dup_active: true, leak_invalid: false, no_unique_check: false, bad_chain: false }
+    let verdict = measure(m, prd_options(), "mutant-dup-active")
+    assert verdict is .Violated { id, .. } && id.op == "unique-active"
+    let caught = verify.breaks("dup-active", verdict, .{})
+    let _ = dbg("[mutant-dup-active] breaks=${caught.render()}")
+    assert caught is .Caught { .. }
+}
+
+test "mutant: a read path that stops filtering terminal rows is caught" {
+    let m = Membox { cap: 4u8, prune: false, dup_active: false, leak_invalid: true, no_unique_check: false, bad_chain: false }
+    let verdict = measure(m, prd_options(), "mutant-leak-invalid")
+    assert verdict is .Violated { id, .. } && id.op == "invalid-invisible"
+    let caught = verify.breaks("leak-invalid", verdict, .{})
+    let _ = dbg("[mutant-leak-invalid] breaks=${caught.render()}")
+    assert caught is .Caught { .. }
+}
+
+test "mutant: a supersedes pointer written from the wrong row is caught" {
+    let m = Membox { cap: 4u8, prune: false, dup_active: false, leak_invalid: false, no_unique_check: false, bad_chain: true }
+    let verdict = measure(m, prd_options(), "mutant-bad-chain")
+    assert verdict is .Violated { id, .. } && id.op == "version-chain"
+    let caught = verify.breaks("bad-chain", verdict, .{})
+    let _ = dbg("[mutant-bad-chain] breaks=${caught.render()}")
+    assert caught is .Caught { .. }
+}
+
+test "vacuity probe: the same step mutant survives once the unique-active audit is dropped" {
+    // Kept at 3 memories: with the step bug the reachable set grows, and this probe only has
+    // to show that dropping the audit is what makes the mutant survive.
+    let m = Membox { cap: 3u8, prune: false, dup_active: true, leak_invalid: false, no_unique_check: true, bad_chain: false }
+    let verdict = measure(m, prd_options(), "mutant-dup-active-without-unique-audit")
+    assert verdict is .Proved { .. }
+    let survived = verify.breaks("dup-active-without-unique-audit", verdict, .{})
+    let _ = dbg("[vacuity] breaks=${survived.render()}")
+    assert survived is .Survived { .. }
+}
