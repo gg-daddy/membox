@@ -468,7 +468,7 @@ priv fn parent_of(path: str) -> str {
 
 // Resolves a symlinked target so writes and backups land on the real file and never replace
 // the link itself.
-priv fn resolve_target(path: str) -> IoOutcome needs { std.sys.Fs } {
+priv fn connect_resolve_target(path: str) -> IoOutcome needs { std.sys.Fs } {
     if path.len() == 0 {
         return IoOutcome { ok: false, text: "", message: "no config path (HOME is not set)" }
     }
@@ -560,7 +560,7 @@ priv fn backup_stamp() -> str needs { std.sys.Clock, std.sys.Stdio } {
 
 priv fn config_step(plan: AgentPlan, o: ConnectOptions) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let label: str = pad(plan.name, NAME_WIDTH)
-    let resolved = resolve_target(plan.config)
+    let resolved = connect_resolve_target(plan.config)
     if !resolved.ok {
         say("  ${label} skipped: ${resolved.message}")
         return false
@@ -652,7 +652,7 @@ priv fn compute_edit(plan: AgentPlan, src: str, existing: bool) -> TextEdit fail
 }
 
 priv fn entry_json(shape: EntryShape, slug: str) -> str {
-    let agent: str = json_quote(slug)
+    let agent: str = connect_json_quote(slug)
     match shape {
         EntryShape.Local => "{\"type\":\"local\",\"command\":[\"membox\",\"mcp\"],\"environment\":{\"MEMBOX_AGENT\":${agent}}}",
         EntryShape.Stdio => "{\"type\":\"stdio\",\"command\":\"membox\",\"args\":[\"mcp\"],\"env\":{\"MEMBOX_AGENT\":${agent}}}",
@@ -664,7 +664,7 @@ priv fn entry_snippet(plan: AgentPlan) -> str {
         let agent: str = toml.format_toml_string(plan.slug)
         return "[mcp_servers.membox] command = \"membox\", args = [\"mcp\"], [mcp_servers.membox.env] MEMBOX_AGENT = ${agent}"
     }
-    "${json_quote(SERVER_KEY)}: ${entry_json(plan.shape, plan.slug)}"
+    "${connect_json_quote(SERVER_KEY)}: ${entry_json(plan.shape, plan.slug)}"
 }
 
 // ---------------------------------------------------------------------------
@@ -694,7 +694,7 @@ priv fn json_new_document(keys: Vec<str>, name: str, entry: str) -> TextEdit fai
 
 // Wraps `{"<name>": <entry>}` in one object per key from `keys[from..]`, outermost first.
 priv fn json_wrap(keys: Vec<str>, from: u64, name: str, entry: str) -> str {
-    let inner: str = "{${json_quote(name)}:${entry}}"
+    let inner: str = "{${connect_json_quote(name)}:${entry}}"
     let i: u64 = keys.len()
     loop {
         if i <= from {
@@ -702,7 +702,7 @@ priv fn json_wrap(keys: Vec<str>, from: u64, name: str, entry: str) -> str {
         }
         i -= 1
         let key: str = keys.get_cloned(i) ?? ""
-        inner = "{${json_quote(key)}:${inner}}"
+        inner = "{${connect_json_quote(key)}:${inner}}"
     }
     inner
 }
@@ -829,7 +829,7 @@ priv fn json_insert_member(src: str, container: std.json.Cursor, name: str, valu
     if !has_newline(src, p, close) {
         tail = "\n${close_indent}"
     }
-    let text: str = "${head}${member_indent}${json_quote(name)}: ${body}${tail}"
+    let text: str = "${head}${member_indent}${connect_json_quote(name)}: ${body}${tail}"
     TextEdit { changed: true, text: splice(src, p, p, text) }
 }
 
@@ -956,7 +956,7 @@ priv fn toml_apply(src: str, slug: str) -> TextEdit fails { ConnectError } {
 
 priv fn instruction_step(plan: AgentPlan, o: ConnectOptions) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let label: str = pad(plan.name, NAME_WIDTH)
-    let resolved = resolve_target(plan.instruction)
+    let resolved = connect_resolve_target(plan.instruction)
     if !resolved.ok {
         say("  ${label} instruction skipped: ${resolved.message}")
         return false
@@ -1032,7 +1032,7 @@ priv fn instruction_text(plan: AgentPlan, content: str, existing: bool) -> str {
 // Text helpers
 // ---------------------------------------------------------------------------
 
-priv fn json_quote(s: str) -> str {
+priv fn connect_json_quote(s: str) -> str {
     let w = std.json.Writer.new()
     w.str(s)
     w.finish()
