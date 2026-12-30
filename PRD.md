@@ -2,7 +2,7 @@
 
 > 目标读者：Scott，以及在 `omarchy-dev` 上用 **OpenCode + Blood v0.0.27** 实现 membox 的编码 Agent。
 > 本文所有命令、JSON、SQL、标识符和代码片段均为英文，不含中文字符。
-> 本版已采纳 Steve Jobs 式产品评审的全部意见：去掉 `tags` 与 TTL，人类界面不出现内部 ID 和哈希，防止 topic 漂移，让 `brief` 有取舍，并用 `membox connect` 做到真正的零配置。
+> 本版已采纳 Steve Jobs 式产品评审的全部意见：去掉 `tags` 与 TTL，人类界面不出现内部 ID 和哈希，防止 topic 漂移，让 `brief` 有取舍，并用 `membox connect` 做到真正的零配置。实现决策见 `docs/adr/`，术语见 `GLOSSARY.md`。
 
 ---
 
@@ -60,18 +60,16 @@ membox
 ```text
 membox   repo: membox   +  global
 
- #  topic              note                                              source        age
- 1  * release-process  Tag releases only from main after CI is green.     opencode      12d
- 2    deploy-branch    Deploy from the release branch only.               claude-code   2d
- 3    test-db          Local tests need Postgres on port 5433.            codex         5h
- 4    -                Parser rewrite lives on branch parser-v2.          cursor        1d
-
- global
- 5  * commit-style     Write commit messages in English.                  codex         9d
- 6    shell-snippets   Keep shell commands free of Chinese characters.    opencode      6d
+ #  topic              note                                              source        age   scope
+ 1  * release-process  Tag releases only from main after CI is green.     opencode      12d   repo
+ 2  * commit-style     Write commit messages in English.                  codex         9d    global
+ 3    deploy-branch    Deploy from the release branch only.               claude-code   2d    repo
+ 4    test-db          Local tests need Postgres on port 5433.            codex         5h    repo
+ 5    shell-snippets   Keep shell commands free of Chinese characters.    opencode      6d    global
+ 6    -                Parser rewrite lives on branch parser-v2.          cursor        1d    repo
 
 * = pinned    6 active memories
-Topics in use: release-process, deploy-branch, test-db, commit-style, shell-snippets
+Topics in use: release-process, commit-style, deploy-branch, test-db, shell-snippets
 ```
 
 这份输出体现了三条体验原则：
@@ -223,14 +221,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
 - `cjk` 列存放中文等无空格文字的二元切分结果。
 
 ### 6.3 检索
-已核实：bsqlite v0.0.27 支持 FTS5 与 `bm25()`，分词器只有 `unicode61` 与 `porter`，`trigram` 返回 `Unsupported`。`unicode61` 把连续汉字当作一个 token，所以中文子串检索需要应用层切分：
+已核实：bsqlite v0.0.27 支持 FTS5 与 `bm25()`，分词器只有 `unicode61` 与 `porter`，`trigram` 返回 `Unsupported`；**MATCH 中只支持引号词、`AND` 与尾部 `*`，`OR` / `NOT` / `NEAR` / 括号 / 列过滤返回 `Unsupported` 或 `Sql`**（见 ADR-0001）。`unicode61` 把连续汉字当作一个 token，所以中文子串检索需要应用层切分：
 1. 写入时，对 `topic` 与 `note` 中每段连续 CJK 字符生成相邻二元组，空格连接后写入 `cjk`；单字保留为单字。
-2. 查询时做同样处理，拉丁词按空白切分。
-3. 每个词项包成 FTS5 短语并转义内部双引号；拉丁词末项追加 `*` 做前缀匹配；词项之间用 `OR` 连接。
-4. 排序用 `bm25(memories_fts)` 升序，同分按 `created_at` 降序，再按 `id` 升序。
+2. 查询时做同样处理，拉丁词按空白切分；每个词项包成 FTS5 短语并转义内部双引号，拉丁词末项追加 `*`。
+3. 不生成单条 `OR` 查询：每个词项分别执行参数化 `MATCH ?`，在应用层按 `rowid` 归并并保留最小 `bm25` rank；单字 CJK 词项额外用参数化 `LIKE` 兜底（完整算法见 ADR-0001）。
+4. 排序用合并后的 `bm25` rank 升序，同分按 `created_at` 降序，再按 `id` 升序。
 5. 只取 `status = 'active'` 的行。
 
 ```sql
+-- One query per term; membox merges rowids by minimum rank in application code.
 SELECT m.id, m.scope, m.scope_label, m.topic, m.note, m.pinned, m.created_at,
        bm25(memories_fts) AS rank
 FROM memories_fts
@@ -241,6 +240,7 @@ WHERE memories_fts MATCH ?
 ORDER BY rank ASC, m.created_at DESC, m.id ASC
 LIMIT ?;
 ```
+（外部 `sqlite3` 可直接用 `OR` 语法检查数据库；membox 自身代码不发送 `OR`/`NOT`/`NEAR`/列过滤。）
 
 ### 6.4 并发
 - 建库时执行 `PRAGMA journal_mode=WAL;`。
@@ -263,11 +263,11 @@ LIMIT ?;
 4. `--pin` / `pin: true` 置顶；`--unpin` / `pin: false` 取消置顶。
 
 ### 7.2 防止 topic 漂移
-当 `remember` 不带 topic，或带的是该 scope 中尚不存在的新 topic 时：
-1. 用新 `note`（加上新 topic 名，如有）走同一套中文二元切分 + `unicode61` + `bm25` 流程，在**同一 scope** 的 active 记忆中检索，最多取 5 条。
-2. 对每条候选计算相似度：查询词项中出现在候选 `topic` 或 `note`（含其 `cjk` 二元组）里的比例。
-3. 相似度达到阈值（默认 0.5，可用常量调整）的候选进入返回结果的 `similar_topics`，每项包含 `topic`、`note`、`scope_label`、`similarity`，有 topic 的排在前面。
-4. 写入照常完成，不阻塞；调用方看到提示后可以决定：`forget` 刚写入的那条，改用已有 topic 重新 `remember`。
+当 `remember` 不带 topic，或带的是该 scope 中尚不存在的新 topic 时（实现细节见 ADR-0003）：
+1. 从新 `note`（加上新 topic 名，如有）按同一套 CJK 二元切分与拉丁分词得到词项；按 topic 词项优先、其余词项按字节长度降序的确定性顺序，最多探测 2 个词项做 FTS-only 查询（不 JOIN scope，取 top-K rowid 后按主键补全并按同一 scope、`status='active'` 过滤），合并去重，最多取 5 条候选。
+2. 对每条候选计算相似度：完整词项集合中出现在候选 `topic` 或 `note` 里的比例（ASCII 大小写折叠）。
+3. 相似度达到阈值（默认 0.5，可用常量调整）的候选进入返回结果的 `similar_topics`，每项包含 `topic`、`note`、`scope_label`、`similarity`，有 topic 的排在前面，再按 similarity 降序。
+4. 写入照常完成，不阻塞；调用方看到提示后可以决定：`forget` 刚写入的那条，改用已有 topic 重新 `remember`。目标是在 10k 库上额外耗时 < 10 ms。
 5. 人类输出中同样提示，例如：
 
 ```text
@@ -280,8 +280,8 @@ Tip: reuse an existing topic so all agents share one name.
 ```
 
 ### 7.3 forget 与 history 的目标解析
-`forget <target>` 与 `history <target>` 按以下顺序解析 `target`：
-1. 纯数字：当前 `membox` 列表中的序号（当前 repo + global 的 active 记忆，按显示顺序编号）。
+`forget <target>` 与 `history <target>` 按以下顺序解析 `target`（见 ADR-0004）：
+1. 纯数字：当前裸 `membox` 显示列表（与 MCP `brief` 相同默认上限与排序，见 §8）中的 1-based 序号。
 2. 以 `mb_` 开头且存在的内部 ID：供 `--json` 与 MCP 机器调用。
 3. 其他：当作 topic 名。先在当前 repo 找该 topic 的 active 记忆，没有再找 `global`；`history` 在没有 active 记忆时仍可显示该 topic 的历史链。
 4. 找不到：退出码 3，并提示运行 `membox` 查看列表。
@@ -297,23 +297,25 @@ Tip: reuse an existing topic so all agents share one name.
 
 ---
 
-## 8. brief 的排序
+## 8. brief 的排序与预算
 
-`brief` 不是简单的按时间倒序截断。候选为当前 repo 与 `global` 的 active 记忆，按三层排列：
+`brief` 不是简单的按时间倒序截断。候选为当前 repo 与 `global` 的 active 记忆，按三层排列（ADR-0004）：
 
 1. **置顶的核心规则**：`pinned = 1`，按 `created_at` 降序。
 2. **有 topic 的规则**：未置顶且 `topic` 非空。信号分 = `recall_count` + 版本链深度（该 topic 历史上被演进的次数）。按信号分降序，同分按 `created_at` 降序。
 3. **零散笔记**：`topic` 为空，按 `created_at` 降序。
 
 其他规则：
-- 同一层内当前 repo 的记忆排在 `global` 之前。
+- **层为主序**；同一层内当前 repo 的记忆排在 `global` 之前，最终同分按 `id` 升序。
+- 裸 `membox` 与 MCP `brief` 使用相同默认值（`max_bytes = 4096`、`max_items = 30`）、排序和内容文本；`bytes` 为最终文本 UTF-8 字节数且 `<= max_bytes`。
 - `recall_count` 在记忆被 `recall` 返回时加 1，在经 topic 演进时加 1。
-- 逐条加入，直到达到条数上限，或再加一条会超过字节预算；按 UTF-8 字符边界截断。
+- 预留省略提示行预算；逐条加入完整行直到达到条数上限或再加整行会超预算；对下一条放不下的记忆，将其文本行中的 `note` 按 UTF-8 字符边界截断并加 `...` 后纳入（若剩余空间足够容纳最小前缀），然后停止；结构化结果中的该项保留完整 `note`。
 - 因为置顶与高信号规则排在前面，最近的琐碎笔记不会把核心规则挤出窗口。
-- 末尾附上正在使用的 topic 列表（`topics_in_use`），受同一字节预算约束。
+- 末尾附上正在使用的 topic 列表（`topics_in_use`：已纳入项的不同 topic，按首次出现顺序），受同一字节预算约束。
 - 有省略时追加 `(+N more, use recall)`，计入预算。
+- MCP 数值参数越界或类型错误（含非整数）返回 `isError: true`，不做静默 clamp。
 
-版本链深度通过沿 `supersedes_id` 在应用层循环计算（bsqlite 不支持 `WITH RECURSIVE`），或在写入时把深度存为派生值；实现自选，但结果必须一致。
+版本链深度通过沿 `supersedes_id` 在应用层循环计算（bsqlite 不支持 `WITH RECURSIVE`）。
 
 ---
 
@@ -324,7 +326,7 @@ Tip: reuse an existing topic so all agents share one name.
 | 命令 | 作用 |
 | --- | --- |
 | `membox connect [--dry-run] [--yes]` | 检测本机 Agent，备份并接入 `membox mcp`，可选追加开场调用 `brief` 的说明 |
-| `membox` | 显示当前 repo + global 的简报（人类可读） |
+| `membox` | 显示当前 repo + global 的简报（人类可读；与 MCP `brief` 相同默认上限与排序） |
 | `membox remember "<note>" [--topic <topic>] [--global] [--pin \| --unpin] [--agent <name>]` | 记住或演进一条记忆 |
 | `membox recall "<query>" [--limit <n>] [--global-only \| --repo-only]` | 有界关键词检索 |
 | `membox forget <target>` | 软删除；`target` 为 topic、序号或内部 ID |
@@ -337,31 +339,31 @@ Tip: reuse an existing topic so all agents share one name.
 `topic` 规则：去首尾空白、转小写，1–64 字节；允许字母、数字、`-`、`_`、`.`、`/` 与 CJK 字符。纯数字 topic 不允许，以免与序号混淆。
 
 ### 9.2 membox connect
-1. 检测已安装的 Agent：OpenCode、Pi、Claude Code、Codex、Cursor。通过各自的配置目录或可执行文件判断。
-2. `--dry-run`：只打印将要修改的文件、将要写入的配置片段和备份路径，不做任何修改。
-3. 修改前把每个配置文件备份为 `<file>.membox-bak.<YYYYMMDD-HHMMSS>`。
-4. 在各客户端的 MCP 配置中注册 `membox mcp`，并设置 `MEMBOX_AGENT=<agent>`。保留文件中其他所有配置；解析失败时不修改该文件并报错。
-5. 已注册且内容一致时跳过，重复运行安全。
-6. 询问是否在各 Agent 的说明文件（如 `AGENTS.md`、`CLAUDE.md`）末尾追加一行：
+完整客户端格式与安全策略见 ADR-0005：
+1. 检测已安装的 Agent：OpenCode、Pi、Claude Code、Codex、Cursor（二进制在 PATH 或配置目录/文件存在）；尊重 `OPENCODE_CONFIG`、`PI_CODING_AGENT_DIR`、`CLAUDE_CONFIG_DIR`、`CODEX_HOME`。
+2. `--dry-run`：只打印将要修改的文件、脱敏配置片段和备份路径，不做任何修改。
+3. 已注册且 command/args/env 一致时跳过（无修改也不备份）；否则对已存在的文件先备份为 `<file>.membox-bak.<YYYYMMDD-HHMMSS>`（本地时间）。备份保留原 mode，同秒冲突用 `FailIfExists` 安全失败；不存在的配置文件直接创建、无备份。写入用保留权限的 `Fs.write`，不用 `Fs.write_atomic`。
+4. 在各客户端的 MCP 配置中注册 `membox mcp`，并设置 `MEMBOX_AGENT`：OpenCode 写入 `mcp.servers.membox`（V2 规范，保留旧 `mcp.<other>`）；Pi/Claude Code/Cursor 写入 `mcpServers.membox`；Codex 用 `toml` 包写 `[mcp_servers.membox]` 与 `.env` 并保留注释/格式。JSON 用严格解析 + 字节区间插入；JSONC（注释/尾逗号）在 v0.1 不解析、不改文件并报错跳过。
+5. 询问是否在各 Agent 的说明文件（`AGENTS.md`、`CLAUDE.md` 或 Cursor 规则文件）末尾追加一行：
 
 ```text
 At session start, call the membox "brief" tool and follow what it says.
 ```
 
-7. `--yes` 跳过所有询问。
-8. 各客户端配置格式不同（JSON、TOML 等），实现时以各客户端当前文档和本机实际文件为准，逐个验证。
-9. 手动配置方式见附录 A。
+OpenCode/Pi/Claude Code/Codex 的现有全局文件若含 magpie 标记（`<!-- magpie:begin`），跳过修改并提示把该行加入 magpie Library；Cursor 写入/更新 `~/.cursor/rules/membox.mdc`（frontmatter `alwaysApply: true`）。
+6. `--yes` 跳过所有询问；Cursor 写入后提示可能需要 `cursor-agent mcp enable membox`。
+7. 手动配置方式见附录 A。
 
 ### 9.3 人类可读输出
-- 不显示内部 ID 与 `repo:<hash>`，只显示 `scope_label`、topic 和序号。
-- `recall` 结果同样带序号，便于接着 `forget 3`。
+- 不显示内部 ID 与 `repo:<hash>`，只显示 `scope_label`、topic、pinned 标记与（简报中的）序号。
+- `recall` 结果不带跨命令数字目标；数字目标只对应当前裸 `membox` 列表（ADR-0004）。
 
 ```text
 recall "release"
 
- #  topic              note                                              scope
- 1  * release-process  Tag releases only from main after CI is green.     membox
- 2    deploy-branch    Deploy from the release branch only.               membox
+ topic              note                                              scope
+ * release-process  Tag releases only from main after CI is green.     membox
+   deploy-branch    Deploy from the release branch only.               membox
 
 2 results
 ```
@@ -428,8 +430,8 @@ recall "release"
 
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `max_bytes` | integer | 4096 | 范围 512–8192 |
-| `max_items` | integer | 30 | 范围 1–50 |
+| `max_bytes` | integer | 4096 | 范围 512–8192；越界或非整数返回 `isError: true` |
+| `max_items` | integer | 30 | 范围 1–50；越界或非整数返回 `isError: true` |
 
 按第 8 节排序。返回 `structuredContent`，并在 `content` 中给出同样内容的紧凑文本：
 
@@ -482,13 +484,15 @@ recall "release"
 
 ## 11. verify.Model 三条铁律与并发保证
 
-核心状态转换（remember、forget、pin）写成 `model.blood` 中不依赖 IO 的纯函数，存储层与模型检查共用。用有界抽象状态（2 个 scope、2 个 topic、最多 4 条记忆）穷举，动作包括 `Remember`、`RememberRetry`、`Pin`、`Forget`、`Read`。
+核心状态转换（remember、forget、pin）写成 `model.blood` 中不依赖 IO 的纯函数，存储层与模型检查共用；`model.blood` 不导入 `verify`，`impl verify.Model` 放在 `tests/model_tests.blood`（test-only 依赖）。用有界抽象状态（2 个 scope、2 个 topic + 无 topic、最多 4 条记忆）穷举，动作包括 `Remember`、`RememberRetry`（与 Remember 同义）、`Pin`、`Forget`、`Read`。
 
 1. **唯一生效**：topic 非空时，任意 `(scope, topic)` 至多有 1 条 `active` 记忆。
 2. **版本链无环且终止**：沿 `supersedes_id` 不会回到已访问节点，链长不超过记忆总数；只能指向同一 `(scope, topic)` 中更早的记忆。
 3. **失效不可见**：`brief` 与默认 `recall` 的结果中不存在 `superseded` 或 `forgotten` 记忆。
 
 并发与幂等作为第四项保证，用多进程集成测试与属性测试验证：任意交错写入序列化后，每次成功的 `remember` 都对应一条已持久化记录；重复提交同一请求不增加记录数，也不改变最终 active 记忆；失败事务不留下部分写入。
+
+实现方式（已按 v0.0.27 实测 API 校正，见 ADR-0006）：在 `check` 中把违反项写入 `broken`；`verify.spec(m).try_explore(verify.ExploreOptions { name: "membox-model", max_states: .Some(20_000_000), max_depth: .Some(40), deadlock: true })` 返回 `Explored`，断言结果字段 `.verdict is .Proved { .. }`（`Proof.Proved` 携带 `stats: ProofStats` 枚举；无 `report.verdict`）。完整 4-memory 模型约 4.26M 状态 / 89M 边，需显式 `--timeout`，推荐用 `--release` 跑（约 31–37s）；并保留三个不变量的变异测试与空洞控制。`verify` 作为测试依赖：`blood pkg add verify --test`。
 
 ---
 
@@ -513,7 +517,7 @@ membox/
   tests/
 ```
 
-依赖 `bsqlite`、`mcp`、`mcp.stdio`，测试依赖 `verify`（`blood pkg add verify --test`）。依赖写法以 `blood new` 模板和 `blood pkg add <name> --dry-run` 为准。
+依赖 `bsqlite`、`mcp`、`mcp.stdio`、`toml`（Codex 配置保注释编辑），测试依赖 `verify`（`blood pkg add verify --test`）。依赖写法以 `blood new` 模板和 `blood pkg add <name> --dry-run` 为准。
 
 ---
 
@@ -523,18 +527,21 @@ membox/
 
 | 能力 | 结论 |
 | --- | --- |
-| `bsqlite` | 纯 Blood 实现的 SQLite 3 读写器，文件格式兼容 SQLite 3 |
-| FTS5 | 支持，含 `bm25()` 与前缀查询 `term*` |
+| `bsqlite` | 纯 Blood 实现的 SQLite 3 读写器，文件格式兼容 SQLite 3；`Database.open` 只读，写用 `open_rw`/`open_rw_trusted`；`Database` 为 linear 类型 |
+| FTS5 | 支持建表、`bm25()`、引号词、`AND`、尾部 `*` 前缀；**`OR` / `NOT` / `NEAR` / 括号 / 列过滤返回 `Unsupported`/`Sql`** |
 | 分词器 | 仅 `unicode61` / `porter`；`trigram` 返回 `Unsupported` |
-| WAL | 支持；POSIX 上多写者共享 |
-| 忙等待与事务 | `set_busy_timeout`、`Error.Busy`、`transaction_immediate` |
-| 部分索引 | 未确认，需实现时验证 |
-| `WITH RECURSIVE` | 不支持 |
+| CJK | `unicode61` 将连续汉字当一个 token；应用层 bigram 命中二字子串，单字中间字符需 `LIKE` 兜底 |
+| WAL | 支持；POSIX 上多写者共享；`open_rw` 打开新库并发竞争可能先 `database is locked`，需 open+init 重试 |
+| 忙等待与事务 | `set_busy_timeout` 在引擎内等待后抛 `Error.Busy`；同一 handle 可重试 `transaction_immediate`；失败回滚无半写 |
+| 部分索引 | **支持**；`WHERE topic IS NOT NULL AND status = 'active'` 唯一索引生效 |
+| `WITH RECURSIVE` | 不支持；链深度在应用层计算 |
 | SQL 时钟 | 设置前停在固定时间，时间戳由应用传入 |
+| 无 FFI 权限 | `FsSys`/`Libc` 需要 `.Ffi`；用纯 `Fs.create_dir_mode(0o700)`、`Fs.open_mode_os(0o600)`、`Fs.resolve` 实现 |
 | MCP 服务端 | `mcp.Session` + `mcp.Catalog` + `mcp.Tool` + `mcp.stdio.Runner` |
-| MCP 协议版本 | `2025-06-18`、`2025-11-25`、`2026-07-28` |
+| MCP 协议版本 | `2025-06-18`、`2025-11-25` 握手回显原版本；`2026-07-28` 现代模式 `server/discover`，`initialize` 返回 `-32601` |
 | MCP 成熟度 | skill 标注为 early |
-| `verify.Model` | `init` / `actions` / `step` / `check`，`try_explore` 返回 `Proof.Proved` 或 `Violated` |
+| `verify.Model` | `Explored.verdict`、必须传 `ExploreOptions`、`Proof.Proved { stats }`；完整 4-memory 模型需 `max_states` 约 20M（release 31–37s） |
+| `connect` | `toml` 可保注释往返编辑；`std.json` 仅严格 JSON（无 JSONC）；OpenCode v2.7 规范为 `mcp.servers` |
 | 风险 | pre-alpha；TLS 与加密未审计；避免 C FFI |
 
 ---
@@ -551,7 +558,7 @@ membox/
 ### 14.2 性能基线（`omarchy-dev`）
 - 10,000 条记忆时 `membox` 与 `membox recall` 端到端 p95 < 50 ms。
 - `membox mcp` 启动到可响应首个请求 < 100 ms。
-- `remember` 的相似度检查额外耗时 < 10 ms。
+- `remember` 的相似度检查额外耗时 < 10 ms（按 ADR-0003 的受限词项探测实现；若 10k 实测未达标记为阻塞项重新评审）。
 - `brief` 永不超出 `max_bytes`。
 - 8 个并发写进程、每个 100 次写入，零丢失。
 
@@ -607,15 +614,17 @@ membox/
 
 ## 附录 A：手动接入 MCP（备用）
 
-仅在无法运行 `membox connect` 时使用。以下为 OpenCode 风格示意，其他客户端格式不同：
+仅在无法运行 `membox connect` 时使用。以下为 OpenCode v2 规范格式（V2 写作 `mcp.servers`，旧的直接 `mcp.membox` 已弃用）；其他客户端格式不同，见 ADR-0005：
 
 ```json
 {
   "mcp": {
-    "membox": {
-      "type": "local",
-      "command": ["membox", "mcp"],
-      "environment": { "MEMBOX_AGENT": "opencode" }
+    "servers": {
+      "membox": {
+        "type": "local",
+        "command": ["membox", "mcp"],
+        "environment": { "MEMBOX_AGENT": "opencode" }
+      }
     }
   }
 }
