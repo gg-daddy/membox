@@ -1,0 +1,622 @@
+namespace membox
+
+priv struct McpTestRun {
+    code: u8
+    out: str
+    err: str
+    lines: Vec<str>
+}
+
+priv layer McpTestBrokenOut: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        0u64
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n"
+        into.push_str(line)
+        line.len()
+    }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .BrokenPipe, path: "<stdout>" }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {
+        ()
+    }
+    fn eprintln(_s: str) {
+        ()
+    }
+    fn is_tty(_fd: i32) -> bool {
+        false
+    }
+}
+
+priv layer McpTestReadFail: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .UnexpectedEof, path: "<stdin>" }
+    }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .UnexpectedEof, path: "<stdin>" }
+    }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        ()
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {
+        ()
+    }
+    fn eprintln(_s: str) {
+        ()
+    }
+    fn is_tty(_fd: i32) -> bool {
+        false
+    }
+}
+
+priv fn mcp_test_seed_repo() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(".git")?
+    let cfg = "[remote \"origin\"]\nurl = https://github.com/acme/demo.git\n"
+    std.sys.Fs.write(".git/config", std.bytes.of_str(cfg))?
+}
+
+priv fn mcp_test_collect_lines(out: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if out.len() == 0 { return lines }
+    let raw = out.lines()
+    for i in 0..raw.len() {
+        let ln = raw.get_cloned(i) ?? ""
+        if ln.len() > 0 {
+            lines.push(ln)
+        }
+    }
+    lines
+}
+
+priv fn mcp_test_exec(args: Vec<str>, stdin_lines: Vec<str>, agent: Option<str>) -> McpTestRun needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        std.sys.Env.Test.unset("MEMBOX_DB")
+        match agent {
+            .Some(a) => std.sys.Env.Test.set("MEMBOX_AGENT", a),
+            .None => std.sys.Env.Test.unset("MEMBOX_AGENT"),
+        }
+        let feed = ""
+        for i in 0..stdin_lines.len() {
+            feed.push(stdin_lines[i])
+            feed.push("\n")
+        }
+        if feed.len() > 0 {
+            std.sys.Stdio.Capture.feed_text(feed)
+        }
+        let code = cli_run(args)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        let lines = mcp_test_collect_lines(out)
+        McpTestRun { code, out, err, lines }
+    }
+}
+
+priv fn mcp_test_init_req(id: i64, proto: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"initialize\",\"params\":{\"protocolVersion\":${json_quote(proto)},\"capabilities\":{},\"clientInfo\":{\"name\":\"test-client\",\"version\":\"0.1.0\"}}}"
+}
+
+priv fn mcp_test_inited_note() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+}
+
+priv fn mcp_test_call_req(id: i64, tool: str, args_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":${json_quote(tool)},\"arguments\":${args_json}}}"
+}
+
+priv fn mcp_test_modern_meta() -> str {
+    "{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+}
+
+priv fn mcp_test_parse_line(line: str) -> std.json.Value fails { std.json.Bad } {
+    let v = std.json.Value.parse(line)?
+    assert (v.get_view("jsonrpc") is .Some(jv)) && (jv.as_str() == .Some("2.0"))
+    v
+}
+
+priv fn mcp_test_tool_error_msg(resp: std.json.Value) -> str fails { std.NotFound } {
+    let res = resp.get("result")?
+    assert res.get("isError")?.as_bool() == .Some(true)
+    let content = res.get("content")?
+    assert content.len() >= 1
+    let first = content.at(0)?
+    assert first.get("type")?.as_str() == .Some("text")
+    first.get("text")?.as_str() ?? ""
+}
+
+test "mcp: cli argument validation, help, clean EOF, broken pipe and IO failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        mcp_test_seed_repo()?
+
+        let h1 = mcp_test_exec(["mcp", "--help"], [], .None)?
+        assert h1.code == 0
+        assert h1.out == ""
+
+        let h2 = mcp_test_exec(["mcp", "-h"], [], .None)?
+        assert h2.code == 0
+        assert h2.out == ""
+
+        let root_help = mcp_test_exec(["--help"], [], .None)?
+        assert root_help.code == 0
+        assert root_help.out.contains("  membox mcp [--db <path>]\n")
+
+        let bad_cases: Vec<Vec<str>> = [
+            ["mcp", "--unknown"],
+            ["mcp", "--json"],
+            ["mcp", "--db"],
+            ["mcp", "--db", ""],
+            ["mcp", "positional"],
+        ]
+        for i in 0..bad_cases.len() {
+            let r = mcp_test_exec(bad_cases[i], [], .None)?
+            assert r.code == 2
+            assert r.out == ""
+            assert r.err.len() > 0
+        }
+
+        let eof_run = mcp_test_exec(["mcp", "--db", "/db/eof.db"], [], .None)?
+        assert eof_run.code == 0
+        assert eof_run.out == ""
+        assert eof_run.err == ""
+
+        provide { std.sys.Env.Test, McpTestBrokenOut } {
+            std.sys.Env.Test.set("HOME", "/home/tester")
+            let bp_code = mcp_run(["--db", "/db/bp.db"])
+            assert bp_code == 0
+        }
+
+        provide { std.sys.Env.Test, McpTestReadFail } {
+            std.sys.Env.Test.set("HOME", "/home/tester")
+            let io_code = mcp_run(["--db", "/db/io.db"])
+            assert io_code == 1
+        }
+    }
+}
+
+test "mcp: 2025-06-18 and 2025-11-25 handshakes echo protocolVersion and list 4 tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        mcp_test_seed_repo()?
+        let versions: Vec<str> = ["2025-06-18", "2025-11-25"]
+        for vi in 0..versions.len() {
+            let ver = versions[vi]
+            let reqs: Vec<str> = [
+                mcp_test_init_req(1, ver),
+                mcp_test_inited_note(),
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
+            ]
+            let run = mcp_test_exec(["mcp", "--db", "/db/hs.db"], reqs, .None)?
+            assert run.code == 0
+            assert run.err == ""
+            assert run.lines.len() == 2
+
+            let r1 = mcp_test_parse_line(run.lines[0])?
+            assert r1.get("id")?.as_i64() == .Some(1)
+            let res1 = r1.get("result")?
+            assert (res1.get("protocolVersion")?.as_str() ?? "") == ver
+            let sinfo = res1.get("serverInfo")?
+            assert sinfo.get("name")?.as_str() == .Some("membox")
+            assert sinfo.get("version")?.as_str() == .Some("0.1.0")
+
+            let r2 = mcp_test_parse_line(run.lines[1])?
+            assert r2.get("id")?.as_i64() == .Some(2)
+            let tools = r2.get("result")?.get("tools")?
+            assert tools.len() == 4
+            assert tools.at(0)?.get("name")?.as_str() == .Some("brief")
+            assert tools.at(1)?.get("name")?.as_str() == .Some("remember")
+            assert tools.at(2)?.get("name")?.as_str() == .Some("recall")
+            assert tools.at(3)?.get("name")?.as_str() == .Some("forget")
+            for ti in 0..4 {
+                let schema = tools.at(ti)?.get("inputSchema")?
+                assert schema.get("type")?.as_str() == .Some("object")
+            }
+        }
+    }
+}
+
+test "mcp: 2026-07-28 modern server/discover, tools/list, tools/call and initialize -32601" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        mcp_test_seed_repo()?
+        let meta = mcp_test_modern_meta()
+        let reqs: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":${meta}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"_meta\":${meta}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"brief\",\"arguments\":{},\"_meta\":${meta}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2026-07-28\",\"capabilities\":{},\"clientInfo\":{\"name\":\"m\",\"version\":\"1\"},\"_meta\":${meta}}}",
+        ]
+        let run = mcp_test_exec(["mcp", "--db", "/db/modern.db"], reqs, .Some("codex"))?
+        assert run.code == 0
+        assert run.err == ""
+        assert run.lines.len() == 4
+
+        let d1 = mcp_test_parse_line(run.lines[0])?
+        assert d1.get("id")?.as_i64() == .Some(1)
+        let dr = d1.get("result")?
+        assert dr.get("resultType")?.as_str() == .Some("complete")
+        assert dr.get("supportedVersions")?.is_array() == true
+
+        let d2 = mcp_test_parse_line(run.lines[1])?
+        let tr = d2.get("result")?
+        assert tr.get("resultType")?.as_str() == .Some("complete")
+        assert tr.get("tools")?.len() == 4
+
+        let d3 = mcp_test_parse_line(run.lines[2])?
+        let cr = d3.get("result")?
+        assert cr.get("resultType")?.as_str() == .Some("complete")
+        assert cr.get("content")?.len() == 1
+        assert cr.get("structuredContent")?.get("repo")?.as_str() == .Some("demo")
+
+        let d4 = mcp_test_parse_line(run.lines[3])?
+        assert d4.get("id")?.as_i64() == .Some(4)
+        assert d4.get("error")?.get("code")?.as_i64() == .Some(-32601)
+    }
+}
+
+test "mcp: pipelined remember evolution, idempotency, pin, similar_topics and brief" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        mcp_test_seed_repo()?
+        let reqs: Vec<str> = [
+            mcp_test_init_req(1, "2025-11-25"),
+            mcp_test_inited_note(),
+            mcp_test_call_req(2, "remember", "{\"note\":\"Deploy from the release branch only.\",\"topic\":\" Deploy-Branch \"}"),
+            mcp_test_call_req(3, "remember", "{\"note\":\"Deploy from the release branch only.\",\"topic\":\"deploy-branch\"}"),
+            mcp_test_call_req(4, "remember", "{\"note\":\"Deploy from the release branch only.\",\"topic\":\"deploy-branch\",\"pin\":true}"),
+            mcp_test_call_req(5, "remember", "{\"note\":\"Deploy from the release branch after green CI.\",\"topic\":\"deploy-branch\"}"),
+            mcp_test_call_req(6, "remember", "{\"note\":\"Deploy from the release branch after green checks.\",\"topic\":\"deployment-branch\"}"),
+            mcp_test_call_req(7, "remember", "{\"note\":\"Write commit messages in English.\",\"topic\":\"commit-style\",\"scope\":\"global\",\"pin\":true}"),
+            mcp_test_call_req(8, "brief", "{}"),
+        ]
+        let run = mcp_test_exec(["mcp", "--db", "/db/flow.db"], reqs, .Some("  opencode  "))?
+        assert run.code == 0
+        assert run.err == ""
+        assert run.lines.len() == 8
+
+        // Call 2: initial remember
+        let r2 = mcp_test_parse_line(run.lines[1])?.get("result")?
+        let sc2 = r2.get("structuredContent")?
+        let id_v1 = sc2.get("id")?.as_str() ?? ""
+        assert id_v1.starts_with("mb_") && id_v1.len() == 19
+        assert sc2.get("topic")?.as_str() == .Some("deploy-branch")
+        assert sc2.get("scope_label")?.as_str() == .Some("demo")
+        assert sc2.get("pinned")?.as_bool() == .Some(false)
+        assert sc2.get("unchanged")?.as_bool() == .Some(false)
+        assert sc2.get("status")?.as_str() == .Some("active")
+        assert sc2.get("source_agent")?.as_str() == .Some("opencode")
+        assert sc2.get("supersedes_id")?.is_null() == true
+        assert sc2.get("superseded_id")?.is_null() == true
+        let txt2 = r2.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        assert txt2.contains("remembered") && txt2.contains("deploy-branch")
+        assert !txt2.starts_with("{")
+
+        // Call 3: idempotent retry
+        let sc3 = mcp_test_parse_line(run.lines[2])?.get("result")?.get("structuredContent")?
+        assert (sc3.get("id")?.as_str() ?? "") == id_v1
+        assert sc3.get("unchanged")?.as_bool() == .Some(true)
+
+        // Call 4: in-place pin update
+        let sc4 = mcp_test_parse_line(run.lines[3])?.get("result")?.get("structuredContent")?
+        assert (sc4.get("id")?.as_str() ?? "") == id_v1
+        assert sc4.get("pinned")?.as_bool() == .Some(true)
+        assert sc4.get("unchanged")?.as_bool() == .Some(false)
+        assert sc4.get("supersedes_id")?.is_null() == true
+
+        // Call 5: evolution inherits pin and links supersedes_id / superseded_id
+        let sc5 = mcp_test_parse_line(run.lines[4])?.get("result")?.get("structuredContent")?
+        let id_v2 = sc5.get("id")?.as_str() ?? ""
+        assert id_v2 != id_v1
+        assert sc5.get("pinned")?.as_bool() == .Some(true)
+        assert (sc5.get("supersedes_id")?.as_str() ?? "") == id_v1
+        assert (sc5.get("superseded_id")?.as_str() ?? "") == id_v1
+        assert sc5.get("unchanged")?.as_bool() == .Some(false)
+
+        // Call 6: topic-drift similarity hint
+        let r6 = mcp_test_parse_line(run.lines[5])?.get("result")?
+        let sc6 = r6.get("structuredContent")?
+        let sims = sc6.get("similar_topics")?
+        assert sims.len() >= 1
+        let found_deploy = false
+        for si in 0..sims.len() {
+            if sims.at(si)?.get("topic")?.as_str() == .Some("deploy-branch") {
+                found_deploy = true
+            }
+        }
+        assert found_deploy
+        let txt6 = r6.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        assert txt6.contains("Similar memories already exist:")
+
+        // Call 7: global scope
+        let sc7 = mcp_test_parse_line(run.lines[6])?.get("result")?.get("structuredContent")?
+        assert sc7.get("scope")?.as_str() == .Some("global")
+        assert sc7.get("scope_label")?.as_str() == .Some("global")
+
+        // Call 8: brief returns structuredContent + compact text
+        let r8 = mcp_test_parse_line(run.lines[7])?.get("result")?
+        let txt8 = r8.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let sc8 = r8.get("structuredContent")?
+        assert sc8.get("repo")?.as_str() == .Some("demo")
+        assert sc8.get("omitted")?.as_u64() == .Some(0)
+        assert sc8.get("bytes")?.as_u64() == .Some(txt8.len())
+        assert txt8.len() <= 4096
+        let items = sc8.get("items")?
+        assert items.len() == 3
+        // Tier 0 pinned: repo deploy-branch first, then global commit-style, then unpinned deployment-branch
+        assert items.at(0)?.get("n")?.as_u64() == .Some(1)
+        assert (items.at(0)?.get("id")?.as_str() ?? "") == id_v2
+        assert items.at(0)?.get("scope")?.as_str() == .Some("demo")
+        assert items.at(1)?.get("n")?.as_u64() == .Some(2)
+        assert items.at(1)?.get("scope")?.as_str() == .Some("global")
+        assert items.at(2)?.get("n")?.as_u64() == .Some(3)
+        assert items.at(2)?.get("topic")?.as_str() == .Some("deployment-branch")
+        assert sc8.get("topics_in_use")?.len() == 3
+    }
+}
+
+test "mcp: brief max_bytes 512 with long CJK notes preserves UTF-8 and omission footer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        mcp_test_seed_repo()?
+        // 14 CJK chars = 42 UTF-8 bytes per repeat; 12 repeats = 504 UTF-8 bytes.
+        let cjk_chunk = "\\u90e8\\u7f72\\u5206\\u652f\\u6d41\\u7a0b\\u5fc5\\u987b\\u68c0\\u67e5\\u6d4b\\u8bd5\\u73af\\u5883"
+        let long_escaped = ""
+        for _ in 0..12 { long_escaped.push(cjk_chunk) }
+        let reqs: Vec<str> = [
+            mcp_test_init_req(1, "2025-11-25"),
+            mcp_test_inited_note(),
+            mcp_test_call_req(2, "remember", "{\"note\":\"${long_escaped}\",\"topic\":\"cjk-core\",\"pin\":true}"),
+            mcp_test_call_req(3, "remember", "{\"note\":\"${long_escaped}\",\"topic\":\"cjk-two\"}"),
+            mcp_test_call_req(4, "remember", "{\"note\":\"${long_escaped}\",\"topic\":\"cjk-three\"}"),
+            mcp_test_call_req(5, "brief", "{\"max_bytes\":512,\"max_items\":30}"),
+        ]
+        let run = mcp_test_exec(["mcp", "--db", "/db/cjk_brief.db"], reqs, .None)?
+        assert run.code == 0
+        assert run.err == ""
+        assert run.lines.len() == 5
+
+        let res = mcp_test_parse_line(run.lines[4])?.get("result")?
+        let txt = res.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let sc = res.get("structuredContent")?
+        let bytes = sc.get("bytes")?.as_u64() ?? 9999
+        let omitted = sc.get("omitted")?.as_u64() ?? 0
+        assert bytes == txt.len()
+        assert bytes <= 512
+        assert omitted >= 2
+        let roundtrip = std.text.from_utf8(std.bytes.of_str(txt))?
+        assert roundtrip == txt
+        assert txt.contains("(+") && txt.contains("more, use recall)")
+        assert sc.get("items")?.len() >= 1
+        let full_note = sc.get("items")?.at(0)?.get("note")?.as_str() ?? ""
+        assert full_note.len() == 504
+    }
+}
+
+test "mcp: recall CJK, English, scope filter, recall_count bump, 400B note and 4096B cap" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        mcp_test_seed_repo()?
+        let cjk_repo = "\\u90e8\\u7f72\\u5206\\u652f\\u6d41\\u7a0b\\u5fc5\\u987b\\u68c0\\u67e5\\u6d4b\\u8bd5\\u73af\\u5883"
+        let cjk_glob = "\\u90e8\\u7f72\\u5206\\u652f\\u63d0\\u4ea4\\u4fe1\\u606f\\u5fc5\\u987b\\u662f\\u82f1\\u6587"
+        let over400 = "longtoken "
+        for _ in 0..45 { over400.push("0123456789") }
+
+        let reqs: Vec<str> = [
+            mcp_test_init_req(1, "2025-11-25"),
+            mcp_test_inited_note(),
+            mcp_test_call_req(2, "remember", "{\"note\":\"${cjk_repo}\",\"topic\":\"release-cjk\"}"),
+            mcp_test_call_req(3, "remember", "{\"note\":\"${cjk_glob}\",\"topic\":\"global-cjk\",\"scope\":\"global\"}"),
+            mcp_test_call_req(4, "remember", "{\"note\":\"Local tests need Postgres on port 5433.\",\"topic\":\"pg-port\"}"),
+            mcp_test_call_req(5, "remember", "{\"note\":\"${over400}\",\"topic\":\"over-400\"}"),
+        ]
+        let pad300 = ""
+        for _ in 0..32 { pad300.push("abcdefghij") }
+        for bi in 0..16 {
+            reqs.push(mcp_test_call_req((10 + bi).to_i64(), "remember", "{\"note\":\"bulkcap ${bi} ${pad300}\"}"))
+        }
+        // Query CJK bigram, single CJK char, repo scope, global scope, English, over400, bulkcap
+        reqs.push(mcp_test_call_req(40, "recall", "{\"query\":\"\\u90e8\\u7f72\"}"))
+        reqs.push(mcp_test_call_req(41, "recall", "{\"query\":\"\\u7f72\"}"))
+        reqs.push(mcp_test_call_req(42, "recall", "{\"query\":\"\\u90e8\\u7f72\",\"scope\":\"repo\"}"))
+        reqs.push(mcp_test_call_req(43, "recall", "{\"query\":\"\\u90e8\\u7f72\",\"scope\":\"global\"}"))
+        reqs.push(mcp_test_call_req(44, "recall", "{\"query\":\"postgres\"}"))
+        reqs.push(mcp_test_call_req(45, "recall", "{\"query\":\"longtoken\"}"))
+        reqs.push(mcp_test_call_req(46, "recall", "{\"query\":\"bulkcap\",\"limit\":16}"))
+
+        let run = mcp_test_exec(["mcp", "--db", "/db/recall_mcp.db"], reqs, .None)?
+        assert run.code == 0
+        assert run.err == ""
+
+        let n = run.lines.len()
+        let sc_bigram = mcp_test_parse_line(run.lines[n - 7])?.get("result")?.get("structuredContent")?
+        assert sc_bigram.get("results")?.len() == 2
+
+        let sc_single = mcp_test_parse_line(run.lines[n - 6])?.get("result")?.get("structuredContent")?
+        assert sc_single.get("results")?.len() == 2
+
+        let sc_repo = mcp_test_parse_line(run.lines[n - 5])?.get("result")?.get("structuredContent")?
+        assert sc_repo.get("results")?.len() == 1
+        assert sc_repo.get("results")?.at(0)?.get("scope_label")?.as_str() == .Some("demo")
+
+        let sc_glob = mcp_test_parse_line(run.lines[n - 4])?.get("result")?.get("structuredContent")?
+        assert sc_glob.get("results")?.len() == 1
+        assert sc_glob.get("results")?.at(0)?.get("scope_label")?.as_str() == .Some("global")
+
+        let sc_en = mcp_test_parse_line(run.lines[n - 3])?.get("result")?.get("structuredContent")?
+        assert sc_en.get("results")?.len() == 1
+        let pg_id = sc_en.get("results")?.at(0)?.get("id")?.as_str() ?? ""
+
+        let sc_400 = mcp_test_parse_line(run.lines[n - 2])?.get("result")?.get("structuredContent")?
+        assert sc_400.get("truncated")?.as_bool() == .Some(true)
+        let trunc_note = sc_400.get("results")?.at(0)?.get("note")?.as_str() ?? ""
+        assert trunc_note.len() <= 400 && trunc_note.ends_with("...")
+
+        let res_cap = mcp_test_parse_line(run.lines[n - 1])?.get("result")?
+        let txt_cap = res_cap.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let sc_cap = res_cap.get("structuredContent")?
+        assert txt_cap.len() <= 4096
+        let cap_utf8 = std.text.from_utf8(std.bytes.of_str(txt_cap))?
+        assert cap_utf8 == txt_cap
+        assert sc_cap.get("truncated")?.as_bool() == .Some(true)
+
+        // Verify recall_count was bumped in SQLite for pg_id
+        let db = open_for_read("/db/recall_mcp.db")?
+        defer bsqlite.Database.close(move db)
+        let rs = db.query_params("SELECT recall_count FROM memories WHERE id = ?", [bsqlite.OwnedVal.text(pg_id)])?
+        assert st_cell_i64(rs, 0, 0) == 1
+    }
+}
+
+test "mcp: forget by topic, brief list number, and mb_ id; repeat unchanged; missing error" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        mcp_test_seed_repo()?
+        // Session 1: seed 3 items and read brief to capture IDs and list numbers
+        let seed_reqs: Vec<str> = [
+            mcp_test_init_req(1, "2025-11-25"),
+            mcp_test_inited_note(),
+            mcp_test_call_req(2, "remember", "{\"note\":\"Pinned rule.\",\"topic\":\"core-rule\",\"pin\":true}"),
+            mcp_test_call_req(3, "remember", "{\"note\":\"Deploy from release.\",\"topic\":\"deploy-branch\"}"),
+            mcp_test_call_req(4, "remember", "{\"note\":\"Topicless note.\"}"),
+            mcp_test_call_req(5, "brief", "{}"),
+        ]
+        let s1 = mcp_test_exec(["mcp", "--db", "/db/forget_mcp.db"], seed_reqs, .None)?
+        assert s1.code == 0
+        let brief_items = mcp_test_parse_line(s1.lines[4])?.get("result")?.get("structuredContent")?.get("items")?
+        assert brief_items.len() == 3
+        let id_n1 = brief_items.at(0)?.get("id")?.as_str() ?? ""
+        let id_deploy = brief_items.at(1)?.get("id")?.as_str() ?? ""
+        let id_loose = brief_items.at(2)?.get("id")?.as_str() ?? ""
+
+        // Session 2: forget by topic (+ repeat), by list number 1, by mb_ id (+ repeat), missing target
+        let forget_reqs: Vec<str> = [
+            mcp_test_init_req(1, "2025-11-25"),
+            mcp_test_inited_note(),
+            mcp_test_call_req(2, "forget", "{\"target\":\"deploy-branch\"}"),
+            mcp_test_call_req(3, "forget", "{\"target\":\"deploy-branch\"}"),
+            mcp_test_call_req(4, "forget", "{\"target\":\"1\"}"),
+            mcp_test_call_req(5, "forget", "{\"target\":${json_quote(id_loose)}}"),
+            mcp_test_call_req(6, "forget", "{\"target\":${json_quote(id_loose)}}"),
+            mcp_test_call_req(7, "forget", "{\"target\":\"missing-topic\"}"),
+            mcp_test_call_req(8, "brief", "{}"),
+        ]
+        let s2 = mcp_test_exec(["mcp", "--db", "/db/forget_mcp.db"], forget_reqs, .None)?
+        assert s2.code == 0
+        assert s2.err == ""
+        assert s2.lines.len() == 8
+
+        let f_topic = mcp_test_parse_line(s2.lines[1])?.get("result")?.get("structuredContent")?
+        assert (f_topic.get("id")?.as_str() ?? "") == id_deploy
+        assert f_topic.get("status")?.as_str() == .Some("forgotten")
+        assert f_topic.get("unchanged")?.as_bool() == .Some(false)
+
+        let f_topic2 = mcp_test_parse_line(s2.lines[2])?.get("result")?.get("structuredContent")?
+        assert (f_topic2.get("id")?.as_str() ?? "") == id_deploy
+        assert f_topic2.get("unchanged")?.as_bool() == .Some(true)
+
+        let f_num = mcp_test_parse_line(s2.lines[3])?.get("result")?.get("structuredContent")?
+        assert (f_num.get("id")?.as_str() ?? "") == id_n1
+        assert f_num.get("unchanged")?.as_bool() == .Some(false)
+
+        let f_id = mcp_test_parse_line(s2.lines[4])?.get("result")?.get("structuredContent")?
+        assert (f_id.get("id")?.as_str() ?? "") == id_loose
+        assert f_id.get("unchanged")?.as_bool() == .Some(false)
+
+        let f_id2 = mcp_test_parse_line(s2.lines[5])?.get("result")?.get("structuredContent")?
+        assert (f_id2.get("id")?.as_str() ?? "") == id_loose
+        assert f_id2.get("unchanged")?.as_bool() == .Some(true)
+
+        let miss_msg = mcp_test_tool_error_msg(mcp_test_parse_line(s2.lines[6])?)?
+        assert miss_msg == "not found: missing-topic"
+
+        let final_brief = mcp_test_parse_line(s2.lines[7])?.get("result")?.get("structuredContent")?
+        assert final_brief.get("items")?.len() == 0
+    }
+}
+
+test "mcp: strict parameter validation and JSON-RPC -32602 / -32700 errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        mcp_test_seed_repo()?
+        let over2000 = ""
+        for _ in 0..201 { over2000.push("0123456789") }
+
+        let invalid_calls: Vec<(str, str, str)> = [
+            ("brief", "{\"max_bytes\":512.5}", "invalid parameter: max_bytes"),
+            ("brief", "{\"max_bytes\":512.0}", "invalid parameter: max_bytes"),
+            ("brief", "{\"max_bytes\":\"1024\"}", "invalid parameter: max_bytes"),
+            ("brief", "{\"max_bytes\":100}", "invalid parameter: max_bytes"),
+            ("brief", "{\"max_bytes\":9000}", "invalid parameter: max_bytes"),
+            ("brief", "{\"max_items\":3.5}", "invalid parameter: max_items"),
+            ("brief", "{\"max_items\":\"10\"}", "invalid parameter: max_items"),
+            ("brief", "{\"max_items\":0}", "invalid parameter: max_items"),
+            ("brief", "{\"max_items\":51}", "invalid parameter: max_items"),
+            ("brief", "{\"extra\":1}", "invalid parameter: extra"),
+            ("remember", "{}", "invalid parameter: note"),
+            ("remember", "{\"note\":123}", "invalid parameter: note"),
+            ("remember", "{\"note\":\"\"}", "invalid parameter: note"),
+            ("remember", "{\"note\":${json_quote(over2000)}}", "invalid parameter: note"),
+            ("remember", "{\"note\":\"ok\",\"topic\":\"123\"}", "invalid parameter: topic"),
+            ("remember", "{\"note\":\"ok\",\"topic\":99}", "invalid parameter: topic"),
+            ("remember", "{\"note\":\"ok\",\"scope\":\"all\"}", "invalid parameter: scope"),
+            ("remember", "{\"note\":\"ok\",\"pin\":\"true\"}", "invalid parameter: pin"),
+            ("recall", "{}", "invalid parameter: query"),
+            ("recall", "{\"query\":\"\"}", "invalid parameter: query"),
+            ("recall", "{\"query\":\"   \"}", "invalid parameter: query"),
+            ("recall", "{\"query\":false}", "invalid parameter: query"),
+            ("recall", "{\"query\":\"ok\",\"scope\":\"bad\"}", "invalid parameter: scope"),
+            ("recall", "{\"query\":\"ok\",\"limit\":3.5}", "invalid parameter: limit"),
+            ("recall", "{\"query\":\"ok\",\"limit\":\"8\"}", "invalid parameter: limit"),
+            ("recall", "{\"query\":\"ok\",\"limit\":0}", "invalid parameter: limit"),
+            ("recall", "{\"query\":\"ok\",\"limit\":21}", "invalid parameter: limit"),
+            ("forget", "{}", "invalid parameter: target"),
+            ("forget", "{\"target\":\"\"}", "invalid parameter: target"),
+            ("forget", "{\"target\":\"   \"}", "invalid parameter: target"),
+            ("forget", "{\"target\":1}", "invalid parameter: target"),
+        ]
+
+        let reqs: Vec<str> = [
+            mcp_test_init_req(1, "2025-11-25"),
+            mcp_test_inited_note(),
+        ]
+        for ci in 0..invalid_calls.len() {
+            let (tool_name, args_js, _) = invalid_calls[ci]
+            reqs.push(mcp_test_call_req((10 + ci).to_i64(), tool_name, args_js))
+        }
+        // JSON-RPC protocol errors: unknown tool (-32602), non-object arguments (-32602), malformed JSON (-32700)
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown_tool\",\"arguments\":{}}}")
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"brief\",\"arguments\":[1,2]}}")
+        reqs.push("{not valid json")
+
+        let run = mcp_test_exec(["mcp", "--db", "/db/val_mcp.db"], reqs, .None)?
+        assert run.code == 0
+        assert run.err == ""
+        assert run.lines.len() == 1 + invalid_calls.len() + 3
+
+        for ci in 0..invalid_calls.len() {
+            let (_, _, want_err) = invalid_calls[ci]
+            let resp = mcp_test_parse_line(run.lines[1 + ci])?
+            let got_err = mcp_test_tool_error_msg(resp)?
+            assert got_err == want_err
+        }
+
+        let base = 1 + invalid_calls.len()
+        let e_unknown = mcp_test_parse_line(run.lines[base])?
+        assert e_unknown.get("id")?.as_i64() == .Some(100)
+        assert e_unknown.get("error")?.get("code")?.as_i64() == .Some(-32602)
+
+        let e_nonobj = mcp_test_parse_line(run.lines[base + 1])?
+        assert e_nonobj.get("id")?.as_i64() == .Some(101)
+        assert e_nonobj.get("error")?.get("code")?.as_i64() == .Some(-32602)
+
+        let e_malformed = mcp_test_parse_line(run.lines[base + 2])?
+        match e_malformed.get_view("id") {
+            .Some(idv) => assert idv.is_null(),
+            .None => (),
+        }
+        assert e_malformed.get("error")?.get("code")?.as_i64() == .Some(-32700)
+
+        let busy_res = mcp_db_error(.Busy)
+        assert busy_res.is_error()
+        assert busy_res == mcp.Tool.Result.error("database busy, retry")
+    }
+}

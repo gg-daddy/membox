@@ -87,7 +87,7 @@ priv fn has_flag(args: Vec<str>, flag: str) -> bool {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    emit_out("membox ${MEMBOX_VERSION}\n\nUsage:\n  membox [--json] [--db <path>]\n  membox remember \"<note>\" [--topic <topic>] [--global] [--pin | --unpin] [--agent <name>] [--json] [--db <path>]\n  membox recall \"<query>\" [--limit <n>] [--global-only | --repo-only] [--json] [--db <path>]\n  membox forget <target> [--json] [--db <path>]\n  membox history <target> [--json] [--db <path>]\n  membox connect [--dry-run] [--yes]\n  membox --version\n  membox --help\n")
+    emit_out("membox ${MEMBOX_VERSION}\n\nUsage:\n  membox [--json] [--db <path>]\n  membox remember \"<note>\" [--topic <topic>] [--global] [--pin | --unpin] [--agent <name>] [--json] [--db <path>]\n  membox recall \"<query>\" [--limit <n>] [--global-only | --repo-only] [--json] [--db <path>]\n  membox forget <target> [--json] [--db <path>]\n  membox history <target> [--json] [--db <path>]\n  membox connect [--dry-run] [--yes]\n  membox mcp [--db <path>]\n  membox --version\n  membox --help\n")
 }
 
 priv struct BriefCliArgs {
@@ -668,8 +668,7 @@ priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     } else if first == "connect" {
         connect_main(rest)
     } else if first == "mcp" {
-        let json_mode = has_flag(args, "--json")
-        emit_error(first, json_mode, "usage", "command not implemented yet", 2)
+        mcp_run(rest)
     } else if first.starts_with("-") {
         run_brief(args)
     } else {
