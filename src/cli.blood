@@ -35,8 +35,10 @@ priv fn json_quote(s: str) -> str {
             b.push_byte(0x75)
             b.push_byte(0x30)
             b.push_byte(0x30)
-            let hi: u8 = if c < 16 { 0x30 } else { 0x41 + (c / 16) - 10 }
-            let lo: u8 = if (c % 16) < 10 { 0x30 + (c % 16) } else { 0x41 + (c % 16) - 10 }
+            let hi_n: u8 = c / 16
+            let lo_n: u8 = c % 16
+            let hi: u8 = if hi_n < 10 { 0x30 + hi_n } else { 0x41 + hi_n - 10 }
+            let lo: u8 = if lo_n < 10 { 0x30 + lo_n } else { 0x41 + lo_n - 10 }
             b.push_byte(hi)
             b.push_byte(lo)
         } else {
@@ -87,7 +89,7 @@ priv fn has_flag(args: Vec<str>, flag: str) -> bool {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    emit_out("membox ${MEMBOX_VERSION}\n\nUsage:\n  membox [--json] [--db <path>]\n  membox remember \"<note>\" [--topic <topic>] [--global] [--pin | --unpin] [--agent <name>] [--json] [--db <path>]\n  membox recall \"<query>\" [--limit <n>] [--global-only | --repo-only] [--json] [--db <path>]\n  membox forget <target> [--json] [--db <path>]\n  membox history <target> [--json] [--db <path>]\n  membox connect [--dry-run] [--yes]\n  membox mcp [--db <path>]\n  membox --version\n  membox --help\n")
+    emit_out("membox ${MEMBOX_VERSION}\n\nUsage:\n  membox [--json] [--db <path>]\n  membox remember \"<note>\" [--topic <topic>] [--global] [--pin | --unpin] [--agent <name>] [--json] [--db <path>]\n  membox recall \"<query>\" [--limit <n>] [--global-only | --repo-only] [--json] [--db <path>]\n  membox forget <target> [--json] [--db <path>]\n  membox history <target> [--json] [--db <path>]\n  membox connect [--dry-run] [--yes] [--json]\n  membox mcp [--db <path>]\n  membox --version\n  membox --help\n")
 }
 
 priv struct BriefCliArgs {
@@ -167,8 +169,9 @@ priv fn parse_remember_args(args: Vec<str>) -> RememberArgs fails { BadArg } {
             i += 2
         } else if !end_flags && a == "--agent" {
             if i + 1 >= args.len() { fail bad_arg("missing value for --agent") }
-            let v = args.get_cloned(i + 1) ?? ""
+            let v = (args.get_cloned(i + 1) ?? "").trim()
             if v.len() == 0 { fail bad_arg("empty value for --agent") }
+            if v.len() > 64 { fail bad_arg("agent must be at most 64 bytes") }
             agent = .Some(v)
             i += 2
         } else if !end_flags && a == "--db" {
@@ -305,12 +308,10 @@ priv fn run_remember(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         }
     }
     let agent = match parsed.agent {
-        .Some(a) => a.trim().clone(),
-        .None => match std.sys.Env.var("MEMBOX_AGENT") {
-            .Some(a) if a.trim().len() > 0 => a.trim().clone(),
-            _ => "unknown",
-        },
+        .Some(a) => a.trim(),
+        .None => mcp_source_agent(),
     }
+    if agent.len() == 0 { return emit_error(cmd, json_mode, "usage", "empty value for --agent", 2) }
     if agent.len() > 64 { return emit_error(cmd, json_mode, "usage", "agent must be at most 64 bytes", 2) }
     let id_res = try random_memory_id()
     let id = match id_res {
