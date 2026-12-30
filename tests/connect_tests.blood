@@ -27,6 +27,19 @@ priv fn run_connect_with(pairs: [(str, str)], args: Vec<str>, feed: str) -> Conn
     }
 }
 
+priv fn run_connect_bytes(home: str, bin: str, args: Vec<str>, feed: [u8]) -> ConnectRun needs { std.sys.Fs } {
+    let map = std.sys.EnvMap.from([("HOME", home.clone()), ("PATH", bin.clone())]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(map), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        if feed.len() > 0 {
+            std.sys.Stdio.Capture.feed(feed)
+        }
+        let code: u8 = connect_main(args)
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        ConnectRun { code: code, out: out, err: err }
+    }
+}
+
 priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let parent: str = std.path.parent(path) ?? ""
     if parent.len() > 0 {
@@ -691,13 +704,33 @@ priv fn case_path_detection(base: str) -> Vec<str> needs { std.sys.Fs } fails { 
     let bin: str = bin_of(base)
     std.sys.Fs.make_dir_all(bin)?
     std.sys.Fs.make_dir_all(home)?
-    write_file(std.path.join(bin, "pi"), "#!/bin/sh\n")?
+    write_file_mode(std.path.join(bin, "pi"), "#!/bin/sh\n", 0o755)?
+    std.sys.Fs.make_dir_all(std.path.join(bin, "codex"))?
+    write_file_mode(std.path.join(bin, "opencode"), "not executable\n", 0o644)?
+    let real_cursor: str = std.path.join(base, "real-cursor-bin")
+    write_file_mode(real_cursor, "#!/bin/sh\n", 0o755)?
+    std.sys.Fs.symlink(real_cursor, std.path.join(bin, "cursor"))?
+    let non_exec_claude: str = std.path.join(base, "non-exec-claude")
+    write_file_mode(non_exec_claude, "plain text\n", 0o644)?
+    std.sys.Fs.symlink(non_exec_claude, std.path.join(bin, "claude"))?
     let run = run_connect(home, bin, ["--yes"], "")
     if run.code != 0 {
         out.push("exit ${run.code}: ${run.out}")
     }
     if !run.out.contains("[x] Pi") {
-        out.push("a binary on PATH did not count as installed: ${run.out}")
+        out.push("an executable binary on PATH did not count as installed: ${run.out}")
+    }
+    if !run.out.contains("[x] Cursor") {
+        out.push("a symlinked executable binary on PATH did not count as installed: ${run.out}")
+    }
+    if run.out.contains("[x] Codex") || exists(codex_config(home)) {
+        out.push("a directory named codex on PATH was falsely detected as installed: ${run.out}")
+    }
+    if run.out.contains("[x] OpenCode") || exists(opencode_config(home)) {
+        out.push("a 0644 non-executable file named opencode on PATH was falsely detected as installed: ${run.out}")
+    }
+    if run.out.contains("[x] Claude Code") || exists(claude_config(home)) {
+        out.push("a symlink to a 0644 file named claude on PATH was falsely detected as installed: ${run.out}")
     }
     let cfg: str = std.path.join(pi_dir(home), "mcp.json")
     if !exists(cfg) {
@@ -808,6 +841,459 @@ priv fn case_stale_registration_replaced(base: str) -> Vec<str> needs { std.sys.
     }
     if !exists("${cfg}${BACKUP_TAG}${STAMP}") {
         out.push("no backup when replacing a stale registration")
+    }
+    out
+}
+
+priv fn case_skipped_config_leaves_instructions_untouched(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+
+    // Subcase A: 0 agents succeed in config_step -> neither prompt nor instruction edits run.
+    let home_zero: str = std.path.join(base, "home-zero")
+    let oc_cfg_zero: str = opencode_config(home_zero)
+    let oc_md_zero: str = opencode_agents(home_zero)
+    write_file(oc_cfg_zero, "{\n  // JSONC comment\n  \"mcp\": {}\n}\n")?
+    write_file(oc_md_zero, "# keep untouched\n")?
+
+    let dry_zero = run_connect(home_zero, bin, ["--dry-run"], "")
+    if dry_zero.code != 1 {
+        out.push("dry-run zero-succeeded expected exit 1, got ${dry_zero.code}: ${dry_zero.out}")
+    }
+    if dry_zero.out.contains("would add:") || dry_zero.out.contains("AGENTS.md") {
+        out.push("dry-run planned instruction edit for skipped agent: ${dry_zero.out}")
+    }
+
+    let prompt_zero = run_connect(home_zero, bin, [], "y\n")
+    if prompt_zero.code != 1 {
+        out.push("interactive zero-succeeded expected exit 1, got ${prompt_zero.code}: ${prompt_zero.out}")
+    }
+    if prompt_zero.out.contains("instruction file") {
+        out.push("prompted for instruction step when 0 agents succeeded: ${prompt_zero.out}")
+    }
+    if read_file(oc_md_zero)? != "# keep untouched\n" {
+        out.push("interactive run modified skipped agent AGENTS.md")
+    }
+    if exists("${oc_md_zero}${BACKUP_TAG}${STAMP}") {
+        out.push("backed up AGENTS.md for skipped agent")
+    }
+
+    // Subcase B: OpenCode (JSONC) and Claude (backup collision) fail config_step while Pi succeeds.
+    let home_mix: str = std.path.join(base, "home-mix")
+    write_file(opencode_config(home_mix), "{\n  // JSONC comment\n  \"mcp\": {}\n}\n")?
+    let claude_cfg_mix: str = claude_config(home_mix)
+    write_file(claude_cfg_mix, "{\n  \"mcpServers\": {}\n}\n")?
+    write_file("${claude_cfg_mix}${BACKUP_TAG}${STAMP}", "existing backup\n")?
+    std.sys.Fs.make_dir_all(pi_dir(home_mix))?
+
+    let dry_mix = run_connect(home_mix, bin, ["--dry-run"], "")
+    if dry_mix.code != 1 {
+        out.push("dry-run mix expected exit 1, got ${dry_mix.code}: ${dry_mix.out}")
+    }
+    if dry_mix.out.contains(opencode_agents(home_mix)) {
+        out.push("dry-run planned AGENTS.md for skipped OpenCode: ${dry_mix.out}")
+    }
+    if !dry_mix.out.contains(std.path.join(pi_dir(home_mix), "AGENTS.md")) {
+        out.push("dry-run omitted AGENTS.md for valid Pi: ${dry_mix.out}")
+    }
+
+    let live_mix = run_connect(home_mix, bin, ["--yes"], "")
+    if live_mix.code != 1 {
+        out.push("live mix expected exit 1, got ${live_mix.code}: ${live_mix.out}")
+    }
+    if exists(opencode_agents(home_mix)) {
+        out.push("created AGENTS.md for skipped OpenCode")
+    }
+    if exists(claude_instructions(home_mix)) {
+        out.push("created CLAUDE.md for backup-collided Claude")
+    }
+    let pi_md: str = std.path.join(pi_dir(home_mix), "AGENTS.md")
+    if !exists(pi_md) {
+        out.push("did not create AGENTS.md for succeeded Pi")
+    } else if !read_file(pi_md)?.contains(INSTRUCTION_LINE) {
+        out.push("Pi AGENTS.md missing instruction line")
+    }
+    out
+}
+
+priv fn case_codex_stale_toml_and_invalid_toml(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, toml.Error } {
+    let out: Vec<str> = []
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+
+    // Subcase A: stale keys (url, enabled = false, extra env key) are removed cleanly.
+    let home_stale: str = std.path.join(base, "home-stale")
+    let cfg_stale: str = codex_config(home_stale)
+    let before: str = "# top comment\nmodel = \"o3\"\n\n[mcp_servers.magpie] # keep sibling comment\nurl = \"http://127.0.0.1:9999/mcp\"\n\n[mcp_servers.membox]\nurl = \"http://127.0.0.1:8787/mcp\"\nenabled = false\ncommand = \"membox-old\"\nargs = [\"legacy\"]\n\n[mcp_servers.membox.env]\nMEMBOX_AGENT = \"wrong\"\nEXTRA_STALE = \"remove-me\"\n\n[tui]\ntheme = \"dark\" # keep tui comment\n"
+    write_file(cfg_stale, before)?
+
+    let first = run_connect(home_stale, bin, ["--yes"], "")
+    if first.code != 0 {
+        out.push("stale codex first run exit ${first.code}: ${first.out}")
+    }
+    let after: str = read_file(cfg_stale)?
+    let parsed = toml.parse(after)?
+    let membox_tbl_opt = parsed.get_table("mcp_servers").unwrap_or(toml.Value.Bool { v: false }).get_table("membox")
+    if membox_tbl_opt.is_none() {
+        out.push("missing mcp_servers.membox table after edit: ${after}")
+    } else {
+        let .Some(membox_tbl) = membox_tbl_opt else { return out }
+        if membox_tbl.get("url").is_some() {
+            out.push("stale url key remained in mcp_servers.membox: ${after}")
+        }
+        if membox_tbl.get("enabled").is_some() {
+            out.push("stale enabled key remained in mcp_servers.membox: ${after}")
+        }
+        if (membox_tbl.get_str("command") ?? "") != "membox" {
+            out.push("command was not updated to membox: ${after}")
+        }
+        let env_opt = membox_tbl.get_table("env")
+        if env_opt.is_none() {
+            out.push("missing mcp_servers.membox.env table: ${after}")
+        } else {
+            let .Some(env_tbl) = env_opt else { return out }
+            if (env_tbl.get_str("MEMBOX_AGENT") ?? "") != "codex" {
+                out.push("MEMBOX_AGENT was not updated to codex: ${after}")
+            }
+            if env_tbl.get("EXTRA_STALE").is_some() {
+                out.push("stale EXTRA_STALE env key remained: ${after}")
+            }
+        }
+    }
+    for kept in ["# top comment", "# keep sibling comment", "http://127.0.0.1:9999/mcp", "[tui]", "# keep tui comment"] {
+        if !after.contains(kept) {
+            out.push("lost unrelated TOML content \"${kept}\": ${after}")
+        }
+    }
+
+    // Second run is 100% byte-identical and reports already connected.
+    let second = run_connect(home_stale, bin, ["--yes"], "")
+    if second.code != 0 {
+        out.push("stale codex second run exit ${second.code}: ${second.out}")
+    }
+    if !second.out.contains("already connected") {
+        out.push("second run did not report already connected: ${second.out}")
+    }
+    if read_file(cfg_stale)? != after {
+        out.push("second run modified canonical Codex TOML")
+    }
+
+    // Subcase B: already-canonical TOML with custom comments is left byte-for-byte untouched without backup.
+    let home_canon: str = std.path.join(base, "home-canon")
+    let cfg_canon: str = codex_config(home_canon)
+    let canon_src: str = "# hand-crafted\n[mcp_servers.membox] # user comment\ncommand = \"membox\"\nargs = [\"mcp\"]\n\n[mcp_servers.membox.env]\nMEMBOX_AGENT = \"codex\" # agent comment\n"
+    write_file(cfg_canon, canon_src)?
+    let canon_run = run_connect(home_canon, bin, ["--yes"], "")
+    if canon_run.code != 0 {
+        out.push("canonical codex run exit ${canon_run.code}: ${canon_run.out}")
+    }
+    if read_file(cfg_canon)? != canon_src {
+        out.push("canonical Codex TOML with comments was rewritten")
+    }
+    if exists("${cfg_canon}${BACKUP_TAG}${STAMP}") {
+        out.push("canonical Codex TOML wrote an unnecessary backup")
+    }
+
+    // Subcase C: malformed TOML raises ConnectError.Toml and leaves config & AGENTS.md untouched.
+    let home_bad: str = std.path.join(base, "home-bad-toml")
+    let cfg_bad: str = codex_config(home_bad)
+    let bad_toml: str = "model = \"unterminated\n[broken\n"
+    write_file(cfg_bad, bad_toml)?
+    let bad_run = run_connect(home_bad, bin, ["--yes"], "")
+    if bad_run.code != 1 {
+        out.push("malformed TOML expected exit 1, got ${bad_run.code}: ${bad_run.out}")
+    }
+    if read_file(cfg_bad)? != bad_toml {
+        out.push("malformed TOML file was modified")
+    }
+    if exists(std.path.join(std.path.join(home_bad, ".codex"), "AGENTS.md")) {
+        out.push("malformed TOML still created Codex AGENTS.md")
+    }
+    out
+}
+
+priv fn case_prompt_safety(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+
+    // 1. Non-yes words ("nope", "cancel", "abort") decline registration without writing.
+    for word in ["nope\n", "cancel\n", "abort\n", "quit\n"] {
+        let h: str = std.path.join(base, "decline-${word.trim()}")
+        std.sys.Fs.make_dir_all(pi_dir(h))?
+        let r = run_connect(h, bin, [], word)
+        if r.code != 0 {
+            out.push("word ${word.trim()} exited ${r.code}: ${r.out}")
+        }
+        if exists(std.path.join(pi_dir(h), "mcp.json")) {
+            out.push("word \"${word.trim()}\" falsely confirmed register prompt")
+        }
+    }
+
+    // 2. Empty or whitespace-only stdin EOF (e.g. `< /dev/null` without --yes) declines safely.
+    let h_eof: str = std.path.join(base, "eof-empty")
+    std.sys.Fs.make_dir_all(pi_dir(h_eof))?
+    let r_eof = run_connect(h_eof, bin, [], "")
+    if r_eof.code != 0 {
+        out.push("empty EOF exited ${r_eof.code}: ${r_eof.out}")
+    }
+    if exists(std.path.join(pi_dir(h_eof), "mcp.json")) {
+        out.push("empty EOF falsely confirmed register prompt")
+    }
+    let r_ws_eof = run_connect(h_eof, bin, [], "   ")
+    if r_ws_eof.code != 0 {
+        out.push("whitespace EOF exited ${r_ws_eof.code}: ${r_ws_eof.out}")
+    }
+    if exists(std.path.join(pi_dir(h_eof), "mcp.json")) {
+        out.push("whitespace-only EOF without newline falsely confirmed register prompt")
+    }
+
+    // 3. Invalid UTF-8 on first prompt warns on stderr and declines safely.
+    let h_utf8: str = std.path.join(base, "bad-utf8-1")
+    std.sys.Fs.make_dir_all(pi_dir(h_utf8))?
+    let r_utf8 = run_connect_bytes(h_utf8, bin, [], [0xffu8, 0xfeu8, 0x0au8])
+    if r_utf8.code != 0 {
+        out.push("invalid UTF-8 prompt exited ${r_utf8.code}")
+    }
+    if !r_utf8.err.contains("not valid UTF-8") {
+        out.push("invalid UTF-8 did not warn on stderr: ${r_utf8.err}")
+    }
+    if exists(std.path.join(pi_dir(h_utf8), "mcp.json")) {
+        out.push("invalid UTF-8 falsely confirmed register prompt")
+    }
+
+    // 4. "y\ncancel\n", "y\n" (EOF on second prompt), and invalid UTF-8 on second prompt decline instruction edit.
+    let h_sec_cancel: str = std.path.join(base, "sec-cancel")
+    std.sys.Fs.make_dir_all(pi_dir(h_sec_cancel))?
+    let r_sec_cancel = run_connect(h_sec_cancel, bin, [], "y\ncancel\n")
+    if r_sec_cancel.code != 0 {
+        out.push("y+cancel exited ${r_sec_cancel.code}")
+    }
+    if !exists(std.path.join(pi_dir(h_sec_cancel), "mcp.json")) {
+        out.push("y+cancel did not write config")
+    }
+    if exists(std.path.join(pi_dir(h_sec_cancel), "AGENTS.md")) {
+        out.push("cancel on second prompt still wrote AGENTS.md")
+    }
+
+    let h_sec_eof: str = std.path.join(base, "sec-eof")
+    std.sys.Fs.make_dir_all(pi_dir(h_sec_eof))?
+    let r_sec_eof = run_connect(h_sec_eof, bin, [], "y\n")
+    if r_sec_eof.code != 0 {
+        out.push("y+EOF exited ${r_sec_eof.code}")
+    }
+    if !exists(std.path.join(pi_dir(h_sec_eof), "mcp.json")) {
+        out.push("y+EOF did not write config")
+    }
+    if exists(std.path.join(pi_dir(h_sec_eof), "AGENTS.md")) {
+        out.push("EOF on second prompt still wrote AGENTS.md")
+    }
+
+    let h_sec_utf8: str = std.path.join(base, "sec-utf8")
+    std.sys.Fs.make_dir_all(pi_dir(h_sec_utf8))?
+    let r_sec_utf8 = run_connect_bytes(h_sec_utf8, bin, [], [0x79u8, 0x0au8, 0xffu8, 0x0au8])
+    if r_sec_utf8.code != 0 {
+        out.push("y+bad-utf8 exited ${r_sec_utf8.code}")
+    }
+    if !r_sec_utf8.err.contains("not valid UTF-8") {
+        out.push("invalid UTF-8 on second prompt did not warn: ${r_sec_utf8.err}")
+    }
+    if exists(std.path.join(pi_dir(h_sec_utf8), "AGENTS.md")) {
+        out.push("invalid UTF-8 on second prompt still wrote AGENTS.md")
+    }
+
+    // 5. Explicit "yes" / "YES" confirms both prompts.
+    let h_yes: str = std.path.join(base, "explicit-yes")
+    std.sys.Fs.make_dir_all(pi_dir(h_yes))?
+    let r_yes = run_connect(h_yes, bin, [], "YES\nyes\n")
+    if r_yes.code != 0 {
+        out.push("YES+yes exited ${r_yes.code}")
+    }
+    if !exists(std.path.join(pi_dir(h_yes), "mcp.json")) || !exists(std.path.join(pi_dir(h_yes), "AGENTS.md")) {
+        out.push("YES+yes did not write config and AGENTS.md")
+    }
+    out
+}
+
+priv fn find_agent_json(agents: std.json.Value, slug: str) -> Option<std.json.Value> fails { std.NotFound } {
+    for i in 0..agents.len() {
+        let item = agents.at(i)?
+        if (item.get("slug")?.as_str() ?? "") == slug {
+            return .Some(item)
+        }
+    }
+    .None
+}
+
+priv fn case_json_mode(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.NotFound } {
+    let out: Vec<str> = []
+    let bin: str = bin_of(base)
+    std.sys.Fs.make_dir_all(bin)?
+
+    // 1. Bad flag with --json emits structured usage error on stdout and exits 2.
+    let h_empty: str = std.path.join(base, "home-empty")
+    std.sys.Fs.make_dir_all(h_empty)?
+    let bad_flag = run_connect(h_empty, bin, ["--bogus", "--json"], "")
+    if bad_flag.code != 2 {
+        out.push("--bogus --json expected exit 2, got ${bad_flag.code}")
+    }
+    if bad_flag.err.len() != 0 {
+        out.push("--bogus --json wrote stderr: ${bad_flag.err}")
+    }
+    let bad_v = std.json.Value.parse(bad_flag.out)?
+    if bad_v.get("ok")?.as_bool() != .Some(false)
+        || bad_v.get("command")?.as_str() != .Some("connect")
+        || bad_v.get("error")?.get("code")?.as_str() != .Some("usage")
+        || bad_v.get("error")?.get("message")?.as_str() != .Some("usage: membox connect [--dry-run] [--yes] [--json]")
+    {
+        out.push("unexpected --bogus --json payload: ${bad_flag.out}")
+    }
+
+    // 2. Bare --json with found == 0 succeeds without needing interactive prompts.
+    let zero_json = run_connect(h_empty, bin, ["--json"], "")
+    if zero_json.code != 0 {
+        out.push("empty --json expected exit 0, got ${zero_json.code}: ${zero_json.out}")
+    }
+    let zv = std.json.Value.parse(zero_json.out)?
+    if zv.get("ok")?.as_bool() != .Some(true) || zv.get("data")?.get("found")?.as_u64() != .Some(0) {
+        out.push("unexpected empty --json payload: ${zero_json.out}")
+    }
+
+    // 3. Bare --json with found > 0 (without --yes or --dry-run) exits 2 with usage error.
+    let h_live: str = std.path.join(base, "home-json")
+    std.sys.Fs.make_dir_all(pi_dir(h_live))?
+    write_file(claude_config(h_live), "{}\n")?
+    write_file(claude_instructions(h_live), "<!-- magpie:begin -->\nmanaged\n<!-- magpie:end -->\n")?
+
+    let missing_mode = run_connect(h_live, bin, ["--json"], "")
+    if missing_mode.code != 2 {
+        out.push("connect --json without --yes/--dry-run expected exit 2, got ${missing_mode.code}")
+    }
+    let mv = std.json.Value.parse(missing_mode.out)?
+    if mv.get("ok")?.as_bool() != .Some(false)
+        || mv.get("error")?.get("code")?.as_str() != .Some("usage")
+        || mv.get("error")?.get("message")?.as_str() != .Some("connect --json requires --yes or --dry-run")
+    {
+        out.push("unexpected missing-mode --json payload: ${missing_mode.out}")
+    }
+    if exists(std.path.join(pi_dir(h_live), "mcp.json")) {
+        out.push("connect --json without --yes modified files")
+    }
+
+    // 4. --dry-run --json emits single JSON line, suppresses human text, and mutates nothing.
+    let dry_js = run_connect(h_live, bin, ["--dry-run", "--json"], "")
+    if dry_js.code != 0 {
+        out.push("--dry-run --json expected exit 0, got ${dry_js.code}: ${dry_js.out}")
+    }
+    if dry_js.out.contains("Found ") {
+        out.push("--dry-run --json leaked human output: ${dry_js.out}")
+    }
+    let dv = std.json.Value.parse(dry_js.out)?
+    let ddata = dv.get("data")?
+    if dv.get("ok")?.as_bool() != .Some(true)
+        || dv.get("command")?.as_str() != .Some("connect")
+        || ddata.get("dry_run")?.as_bool() != .Some(true)
+        || ddata.get("found")?.as_u64() != .Some(2)
+    {
+        out.push("unexpected --dry-run --json envelope: ${dry_js.out}")
+    }
+    let dagents = ddata.get("agents")?
+    if dagents.len() != 5 {
+        out.push("expected 5 agents in --json data.agents, got ${dagents.len()}")
+    }
+    let dpi = find_agent_json(dagents, "pi")?
+    let dclaude = find_agent_json(dagents, "claude-code")?
+    let doc = find_agent_json(dagents, "opencode")?
+    if dpi.is_none() || dclaude.is_none() || doc.is_none() {
+        out.push("missing expected agent slugs in --dry-run --json")
+    } else {
+        let .Some(pi_obj) = dpi else { return out }
+        let .Some(cl_obj) = dclaude else { return out }
+        let .Some(oc_obj) = doc else { return out }
+        if pi_obj.get("installed")?.as_bool() != .Some(true)
+            || pi_obj.get("status")?.as_str() != .Some("would_connect")
+            || pi_obj.get("instruction_status")?.as_str() != .Some("would_add")
+        {
+            out.push("unexpected Pi dry-run json entry: ${dry_js.out}")
+        }
+        if cl_obj.get("status")?.as_str() != .Some("would_connect")
+            || cl_obj.get("instruction_status")?.as_str() != .Some("magpie_managed")
+        {
+            out.push("unexpected Claude dry-run json entry: ${dry_js.out}")
+        }
+        if oc_obj.get("installed")?.as_bool() != .Some(false)
+            || oc_obj.get("status")?.as_str() != .Some("not_installed")
+            || oc_obj.get("instruction_status")?.as_str() != .Some("skipped")
+        {
+            out.push("unexpected OpenCode dry-run json entry: ${dry_js.out}")
+        }
+    }
+
+    // 5. --yes --json live run and idempotent rerun.
+    let yes_js = run_connect(h_live, bin, ["--yes", "--json"], "")
+    if yes_js.code != 0 {
+        out.push("--yes --json expected exit 0, got ${yes_js.code}: ${yes_js.out}")
+    }
+    let yv = std.json.Value.parse(yes_js.out)?
+    let yagents = yv.get("data")?.get("agents")?
+    let .Some(ypi) = find_agent_json(yagents, "pi")? else {
+        out.push("missing pi in --yes --json")
+        return out
+    }
+    let .Some(ycl) = find_agent_json(yagents, "claude-code")? else {
+        out.push("missing claude-code in --yes --json")
+        return out
+    }
+    if ypi.get("status")?.as_str() != .Some("connected")
+        || ypi.get("instruction_status")?.as_str() != .Some("added")
+    {
+        out.push("unexpected Pi --yes --json status: ${yes_js.out}")
+    }
+    if ycl.get("status")?.as_str() != .Some("connected")
+        || ycl.get("instruction_status")?.as_str() != .Some("magpie_managed")
+    {
+        out.push("unexpected Claude --yes --json status: ${yes_js.out}")
+    }
+
+    let rerun_js = run_connect(h_live, bin, ["--yes", "--json"], "")
+    if rerun_js.code != 0 {
+        out.push("rerun --yes --json expected exit 0, got ${rerun_js.code}")
+    }
+    let rv = std.json.Value.parse(rerun_js.out)?
+    let ragents = rv.get("data")?.get("agents")?
+    let .Some(rpi) = find_agent_json(ragents, "pi")? else {
+        out.push("missing pi in rerun --yes --json")
+        return out
+    }
+    if rpi.get("status")?.as_str() != .Some("already_connected")
+        || rpi.get("instruction_status")?.as_str() != .Some("already_present")
+    {
+        out.push("unexpected Pi rerun --yes --json status: ${rerun_js.out}")
+    }
+
+    // 6. Failure in --yes --json exits 1 with connect_failed error + data payload.
+    write_file(opencode_config(h_live), "{\n  // JSONC\n  \"mcp\": {}\n}\n")?
+    let fail_js = run_connect(h_live, bin, ["--yes", "--json"], "")
+    if fail_js.code != 1 {
+        out.push("failed --yes --json expected exit 1, got ${fail_js.code}: ${fail_js.out}")
+    }
+    let fv = std.json.Value.parse(fail_js.out)?
+    if fv.get("ok")?.as_bool() != .Some(false)
+        || fv.get("command")?.as_str() != .Some("connect")
+        || fv.get("error")?.get("code")?.as_str() != .Some("connect_failed")
+        || fv.get("error")?.get("message")?.as_str() != .Some("at least one agent was left untouched")
+    {
+        out.push("unexpected failed --yes --json error envelope: ${fail_js.out}")
+    }
+    let .Some(foc) = find_agent_json(fv.get("data")?.get("agents")?, "opencode")? else {
+        out.push("missing opencode in failed --yes --json")
+        return out
+    }
+    if foc.get("status")?.as_str() != .Some("skipped")
+        || foc.get("instruction_status")?.as_str() != .Some("skipped")
+    {
+        out.push("unexpected opencode status in failed --yes --json: ${fail_js.out}")
     }
     out
 }
@@ -1128,6 +1614,67 @@ test "connect replaces a stale membox registration only" {
             std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
             std.Malformed => { ["not valid UTF-8"] },
             std.json.Bad => { ["config is not strict JSON"] },
+            std.NotFound => { ["missing JSON key"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect skips instruction edits for agents whose config step failed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_skipped_config_leaves_instructions_untouched(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect replaces stale Codex TOML keys and skips malformed TOML" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_codex_stale_toml_and_invalid_toml(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.Malformed => { ["not valid UTF-8"] },
+            toml.Error { .. } => { ["toml parse error"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect prompts reject non-yes words, empty EOF and invalid UTF-8" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_prompt_safety(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+        }
+        t.close()?
+        assert std.text.join(fails, "; ") == ""
+    }
+}
+
+test "connect --json emits structured output and validates flags" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("membox-connect")?
+        let base: str = t.path()
+        let fails: Vec<str> = try {
+            case_json_mode(base)?
+        } catch {
+            std.sys.IoError { kind, .. } => { ["io: ${kind.message()}"] },
+            std.json.Bad => { ["output is not strict JSON"] },
             std.NotFound => { ["missing JSON key"] },
         }
         t.close()?

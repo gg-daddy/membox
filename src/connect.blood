@@ -14,6 +14,7 @@ priv const MAGPIE_MARKER: str = "<!-- magpie:begin"
 priv const BACKUP_TAG: str = ".membox-bak."
 priv const CURSOR_FRONTMATTER: str = "---\ndescription: membox opening brief\nalwaysApply: true\n---\n"
 priv const CURSOR_HINT: str = "Cursor may still ask for approval on first launch: run `cursor-agent mcp enable membox` if it does."
+priv const CONNECT_USAGE: str = "usage: membox connect [--dry-run] [--yes] [--json]"
 priv const NAME_WIDTH: u64 = 13
 
 @derive(Copy)
@@ -52,6 +53,12 @@ priv struct AgentStatus {
 priv struct ConnectOptions {
     dry_run: bool,
     assume_yes: bool,
+    json: bool,
+}
+
+priv struct StepResult {
+    ok: bool,
+    status: str,
 }
 
 priv struct Answer {
@@ -84,12 +91,14 @@ priv enum ConnectError {
 priv fn connect_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
     let parsed = parse_connect_args(args)
     if parsed.is_none() {
-        std.sys.Stdio.eprintln("usage: membox connect [--dry-run] [--yes]")
+        if connect_has_json_flag(args) {
+            say("{\"ok\":false,\"command\":\"connect\",\"error\":{\"code\":\"usage\",\"message\":${connect_json_quote(CONNECT_USAGE)}}}")
+        } else {
+            std.sys.Stdio.eprintln(CONNECT_USAGE)
+        }
         return 2
     }
     let .Some(o) = parsed else { return 2 }
-    say("membox connect")
-    say("")
     let statuses = collect_agents()
     let found: u64 = 0
     for s in statuses {
@@ -97,16 +106,32 @@ priv fn connect_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
             found += 1
         }
     }
-    say("Found ${found} coding agent(s):")
+    if o.json && !o.dry_run && !o.assume_yes && found > 0 {
+        say("{\"ok\":false,\"command\":\"connect\",\"error\":{\"code\":\"usage\",\"message\":\"connect --json requires --yes or --dry-run\"}}")
+        return 2
+    }
+    say_human(o, "membox connect")
+    say_human(o, "")
+    say_human(o, "Found ${found} coding agent(s):")
     for s in statuses {
         if s.installed {
-            say("  [x] ${pad(s.plan.name, NAME_WIDTH)} ${s.plan.config}")
+            say_human(o, "  [x] ${pad(s.plan.name, NAME_WIDTH)} ${s.plan.config}")
         } else {
-            say("  [ ] ${pad(s.plan.name, NAME_WIDTH)} not installed")
+            say_human(o, "  [ ] ${pad(s.plan.name, NAME_WIDTH)} not installed")
         }
     }
-    say("")
+    say_human(o, "")
     if found == 0 {
+        if o.json {
+            let empty_cfg: Vec<str> = []
+            let empty_inst: Vec<str> = []
+            for _i in 0..statuses.len() {
+                empty_cfg.push("not_installed")
+                empty_inst.push("skipped")
+            }
+            emit_connect_json(o.dry_run, 0, statuses, empty_cfg, empty_inst, false)
+            return 0
+        }
         say("No supported coding agents found. Nothing to do.")
         return 0
     }
@@ -118,44 +143,83 @@ priv fn connect_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         rest = a.rest
     }
     if !register {
-        say("Nothing to do.")
+        let _ = rest
+        say_human(o, "Nothing to do.")
         return 0
     }
     let failed: bool = false
+    let config_succeeded: u64 = 0
+    let cfg_statuses: Vec<str> = []
+    let cfg_oks: Vec<bool> = []
     for s in statuses {
         if s.installed {
-            if !config_step(s.plan, o) {
+            let res = config_step(s.plan, o)
+            cfg_statuses.push(res.status)
+            cfg_oks.push(res.ok)
+            if res.ok {
+                config_succeeded += 1
+            } else {
                 failed = true
             }
+        } else {
+            cfg_statuses.push("not_installed")
+            cfg_oks.push(false)
         }
     }
-    say("")
-    if o.dry_run {
-        say("  would add: ${INSTRUCTION_LINE}")
-        for s in statuses {
-            if s.installed {
-                if !instruction_step(s.plan, o) {
-                    failed = true
+    let inst_statuses: Vec<str> = []
+    if config_succeeded > 0 {
+        say_human(o, "")
+        if o.dry_run {
+            say_human(o, "  would add: ${INSTRUCTION_LINE}")
+            for i in 0..statuses.len() {
+                if statuses[i].installed && cfg_oks[i] {
+                    let res = instruction_step(statuses[i].plan, o)
+                    inst_statuses.push(res.status)
+                    if !res.ok {
+                        failed = true
+                    }
+                } else {
+                    inst_statuses.push("skipped")
+                }
+            }
+        } else {
+            let add_line: bool = true
+            if !o.assume_yes {
+                let a2 = ask(move rest, "Add this line to each agent's instruction file (AGENTS.md / CLAUDE.md / Cursor rule)? [Y/n] ")
+                add_line = a2.yes
+                rest = a2.rest
+            }
+            if add_line {
+                say_human(o, "  ${INSTRUCTION_LINE}")
+                for i in 0..statuses.len() {
+                    if statuses[i].installed && cfg_oks[i] {
+                        let res = instruction_step(statuses[i].plan, o)
+                        inst_statuses.push(res.status)
+                        if !res.ok {
+                            failed = true
+                        }
+                    } else {
+                        inst_statuses.push("skipped")
+                    }
+                }
+            } else {
+                for _i in 0..statuses.len() {
+                    inst_statuses.push("skipped")
                 }
             }
         }
     } else {
-        let add_line: bool = true
-        if !o.assume_yes {
-            let a2 = ask(move rest, "Add this line to each agent's instruction file (AGENTS.md / CLAUDE.md / Cursor rule)? [Y/n] ")
-            add_line = a2.yes
-            rest = a2.rest
+        for _i in 0..statuses.len() {
+            inst_statuses.push("skipped")
         }
-        if add_line {
-            say("  ${INSTRUCTION_LINE}")
-            for s in statuses {
-                if s.installed {
-                    if !instruction_step(s.plan, o) {
-                        failed = true
-                    }
-                }
-            }
+    }
+    let _ = rest
+    if o.json {
+        emit_connect_json(o.dry_run, found, statuses, cfg_statuses, inst_statuses, failed)
+        if failed {
+            return 1
         }
+        return 0
     }
     say("")
     if failed {
@@ -167,17 +231,55 @@ priv fn connect_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
 }
 
 priv fn parse_connect_args(args: Vec<str>) -> Option<ConnectOptions> {
-    let o = ConnectOptions { dry_run: false, assume_yes: false }
+    let o = ConnectOptions { dry_run: false, assume_yes: false, json: false }
     for a in args {
         if a == "--dry-run" {
             o.dry_run = true
         } else if a == "--yes" {
             o.assume_yes = true
+        } else if a == "--json" {
+            o.json = true
         } else {
             return .None
         }
     }
     .Some(o)
+}
+
+priv fn connect_has_json_flag(args: Vec<str>) -> bool {
+    for a in args {
+        if a == "--json" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emit_connect_json(
+    dry_run: bool,
+    found: u64,
+    statuses: Vec<AgentStatus>,
+    cfg_statuses: Vec<str>,
+    inst_statuses: Vec<str>,
+    failed: bool,
+) needs { std.sys.Stdio } {
+    let agents_json: str = "["
+    for i in 0..statuses.len() {
+        if i > 0 {
+            agents_json.push(",")
+        }
+        let s = statuses[i]
+        let cs: str = cfg_statuses.get_cloned(i) ?? "skipped"
+        let is_st: str = inst_statuses.get_cloned(i) ?? "skipped"
+        agents_json.push("{\"name\":${connect_json_quote(s.plan.name)},\"slug\":${connect_json_quote(s.plan.slug)},\"installed\":${s.installed},\"config\":${connect_json_quote(s.plan.config)},\"status\":${connect_json_quote(cs)},\"instruction\":${connect_json_quote(s.plan.instruction)},\"instruction_status\":${connect_json_quote(is_st)}}")
+    }
+    agents_json.push("]")
+    let data_json: str = "{\"dry_run\":${dry_run},\"found\":${found},\"agents\":${agents_json}}"
+    if failed {
+        say("{\"ok\":false,\"command\":\"connect\",\"error\":{\"code\":\"connect_failed\",\"message\":\"at least one agent was left untouched\"},\"data\":${data_json}}")
+    } else {
+        say("{\"ok\":true,\"command\":\"connect\",\"data\":${data_json}}")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -443,6 +545,19 @@ priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     r
 }
 
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return false
+    }
+    let r: bool = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        (st.kind is .File) && ((st.mode & 0o111) != 0)
+    } catch {
+        std.sys.IoError { .. } => { false },
+    }
+    r
+}
+
 priv fn binary_on_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let path_var = env_non_empty("PATH")
     if path_var.is_none() {
@@ -452,7 +567,7 @@ priv fn binary_on_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
         if dir.len() == 0 {
             continue
         }
-        if path_exists(std.path.join(dir, name)) {
+        if is_executable_file(std.path.join(dir, name)) {
             return true
         }
     }
@@ -558,12 +673,12 @@ priv fn backup_stamp() -> str needs { std.sys.Clock, std.sys.Stdio } {
 // Config step
 // ---------------------------------------------------------------------------
 
-priv fn config_step(plan: AgentPlan, o: ConnectOptions) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn config_step(plan: AgentPlan, o: ConnectOptions) -> StepResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let label: str = pad(plan.name, NAME_WIDTH)
     let resolved = connect_resolve_target(plan.config)
     if !resolved.ok {
-        say("  ${label} skipped: ${resolved.message}")
-        return false
+        say_human(o, "  ${label} skipped: ${resolved.message}")
+        return StepResult { ok: false, status: "skipped" }
     }
     let path: str = resolved.text
     let existing: bool = path_exists(path)
@@ -571,8 +686,8 @@ priv fn config_step(plan: AgentPlan, o: ConnectOptions) -> bool needs { std.sys.
     if existing {
         let rd = read_text_file(path)
         if !rd.ok {
-            say("  ${label} skipped: cannot read ${path} (${rd.message})")
-            return false
+            say_human(o, "  ${label} skipped: cannot read ${path} (${rd.message})")
+            return StepResult { ok: false, status: "skipped" }
         }
         src = rd.text
     }
@@ -580,64 +695,64 @@ priv fn config_step(plan: AgentPlan, o: ConnectOptions) -> bool needs { std.sys.
         .Some(compute_edit(plan, src, existing)?)
     } catch {
         ConnectError.JsonParse(m) => {
-            say("  ${label} skipped: ${path} is not strict JSON (${m}); leaving it untouched")
+            say_human(o, "  ${label} skipped: ${path} is not strict JSON (${m}); leaving it untouched")
             .None
         },
         ConnectError.JsonShape(m) => {
-            say("  ${label} skipped: ${path} has an unexpected shape (${m}); leaving it untouched")
+            say_human(o, "  ${label} skipped: ${path} has an unexpected shape (${m}); leaving it untouched")
             .None
         },
         ConnectError.Toml(m) => {
-            say("  ${label} skipped: cannot edit ${path} (${m}); leaving it untouched")
+            say_human(o, "  ${label} skipped: cannot edit ${path} (${m}); leaving it untouched")
             .None
         },
     }
     if computed.is_none() {
-        return false
+        return StepResult { ok: false, status: "skipped" }
     }
-    let .Some(edit) = computed else { return false }
+    let .Some(edit) = computed else { return StepResult { ok: false, status: "skipped" } }
     if !edit.changed {
-        say("  ${label} already connected (${path})")
-        return true
+        say_human(o, "  ${label} already connected (${path})")
+        return StepResult { ok: true, status: "already_connected" }
     }
     let stamp: str = backup_stamp()
     let bak: str = "${path}${BACKUP_TAG}${stamp}"
     if o.dry_run {
         if existing {
-            say("  ${label} would back up ${path} to ${bak} and register membox")
+            say_human(o, "  ${label} would back up ${path} to ${bak} and register membox")
         } else {
-            say("  ${label} would create ${path} (no backup)")
+            say_human(o, "  ${label} would create ${path} (no backup)")
         }
-        say("      ${entry_snippet(plan)}")
-        return true
+        say_human(o, "      ${entry_snippet(plan)}")
+        return StepResult { ok: true, status: "would_connect" }
     }
     if existing {
         let made = make_backup(path, stamp)
         if !made.ok {
-            say("  ${label} skipped: cannot back up ${path} to ${bak} (${made.message}); leaving it untouched")
-            return false
+            say_human(o, "  ${label} skipped: cannot back up ${path} to ${bak} (${made.message}); leaving it untouched")
+            return StepResult { ok: false, status: "skipped" }
         }
     } else {
         let parent = ensure_parent(path)
         if !parent.ok {
-            say("  ${label} skipped: cannot create ${parent_of(path)} (${parent.message})")
-            return false
+            say_human(o, "  ${label} skipped: cannot create ${parent_of(path)} (${parent.message})")
+            return StepResult { ok: false, status: "skipped" }
         }
     }
     let wrote = write_text_file(path, edit.text)
     if !wrote.ok {
-        say("  ${label} failed: cannot write ${path} (${wrote.message})")
-        return false
+        say_human(o, "  ${label} failed: cannot write ${path} (${wrote.message})")
+        return StepResult { ok: false, status: "failed" }
     }
     if existing {
-        say("  ${label} backed up to ${bak}   connected")
+        say_human(o, "  ${label} backed up to ${bak}   connected")
     } else {
-        say("  ${label} created ${path}   connected")
+        say_human(o, "  ${label} created ${path}   connected")
     }
     if plan.kind is .Cursor {
-        say("      ${CURSOR_HINT}")
+        say_human(o, "      ${CURSOR_HINT}")
     }
-    true
+    StepResult { ok: true, status: "connected" }
 }
 
 priv fn compute_edit(plan: AgentPlan, src: str, existing: bool) -> TextEdit fails { ConnectError } {
@@ -935,9 +1050,47 @@ priv fn field_str_array(c: std.json.Cursor, key: str) -> Option<Vec<str>> fails 
 // Comment-preserving TOML editing (Codex)
 // ---------------------------------------------------------------------------
 
+priv fn toml_table_len(v: toml.Value) -> Option<u64> {
+    let toml.Value.Table { entries } = v else { return .None }
+    .Some(entries.len())
+}
+
+priv fn toml_entry_matches(root: toml.Value, slug: str) -> bool {
+    let .Some(servers) = root.get_table("mcp_servers") else { return false }
+    let .Some(membox) = servers.get_table(SERVER_KEY) else { return false }
+    if toml_table_len(membox) != .Some(3) {
+        return false
+    }
+    if (membox.get_str("command") ?? "") != "membox" {
+        return false
+    }
+    let .Some(args) = membox.get_array("args") else { return false }
+    if args.len() != 1 {
+        return false
+    }
+    let toml.Value.Str { v: arg0 } = args[0] else { return false }
+    if arg0 != "mcp" {
+        return false
+    }
+    let .Some(env) = membox.get_table("env") else { return false }
+    if toml_table_len(env) != .Some(1) {
+        return false
+    }
+    (env.get_str("MEMBOX_AGENT") ?? "") == slug
+}
+
 priv fn toml_apply(src: str, slug: str) -> TextEdit fails { ConnectError } {
+    let parsed: toml.Value = try {
+        toml.parse(src)?
+    } catch {
+        e => { fail ConnectError.Toml("${e}") },
+    }
+    if toml_entry_matches(parsed, slug) {
+        return TextEdit { changed: false, text: src.clone() }
+    }
     let agent: str = toml.format_toml_string(slug)
     let ops: [toml.EditOp] = [
+        .Del { path: "mcp_servers.membox", if_exists: true },
         .Set { path: "mcp_servers.membox.command", raw_value: "\"membox\"", as_string: false },
         .Set { path: "mcp_servers.membox.args", raw_value: "[\"mcp\"]", as_string: false },
         .Set { path: "mcp_servers.membox.env.MEMBOX_AGENT", raw_value: agent, as_string: false },
@@ -954,12 +1107,12 @@ priv fn toml_apply(src: str, slug: str) -> TextEdit fails { ConnectError } {
 // Instruction line
 // ---------------------------------------------------------------------------
 
-priv fn instruction_step(plan: AgentPlan, o: ConnectOptions) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn instruction_step(plan: AgentPlan, o: ConnectOptions) -> StepResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let label: str = pad(plan.name, NAME_WIDTH)
     let resolved = connect_resolve_target(plan.instruction)
     if !resolved.ok {
-        say("  ${label} instruction skipped: ${resolved.message}")
-        return false
+        say_human(o, "  ${label} instruction skipped: ${resolved.message}")
+        return StepResult { ok: false, status: "skipped" }
     }
     let path: str = resolved.text
     let existing: bool = path_exists(path)
@@ -967,17 +1120,17 @@ priv fn instruction_step(plan: AgentPlan, o: ConnectOptions) -> bool needs { std
     if existing {
         let rd = read_text_file(path)
         if !rd.ok {
-            say("  ${label} instruction skipped: cannot read ${path} (${rd.message})")
-            return false
+            say_human(o, "  ${label} instruction skipped: cannot read ${path} (${rd.message})")
+            return StepResult { ok: false, status: "skipped" }
         }
         content = rd.text
         if content.contains(INSTRUCTION_LINE) {
-            say("  ${label} instruction line already present in ${path}")
-            return true
+            say_human(o, "  ${label} instruction line already present in ${path}")
+            return StepResult { ok: true, status: "already_present" }
         }
         if !(plan.kind is .Cursor) && content.contains(MAGPIE_MARKER) {
-            say("  ${label} instruction skipped: ${path} is magpie-managed; add the line in magpie's Library")
-            return true
+            say_human(o, "  ${label} instruction skipped: ${path} is magpie-managed; add the line in magpie's Library")
+            return StepResult { ok: true, status: "magpie_managed" }
         }
     }
     let text: str = instruction_text(plan, content, existing)
@@ -985,32 +1138,32 @@ priv fn instruction_step(plan: AgentPlan, o: ConnectOptions) -> bool needs { std
     let bak: str = "${path}${BACKUP_TAG}${stamp}"
     if o.dry_run {
         if existing {
-            say("  ${label} would back up ${path} to ${bak} and add the instruction line")
+            say_human(o, "  ${label} would back up ${path} to ${bak} and add the instruction line")
         } else {
-            say("  ${label} would create ${path} with the instruction line")
+            say_human(o, "  ${label} would create ${path} with the instruction line")
         }
-        return true
+        return StepResult { ok: true, status: "would_add" }
     }
     if existing {
         let made = make_backup(path, stamp)
         if !made.ok {
-            say("  ${label} instruction skipped: cannot back up ${path} to ${bak} (${made.message})")
-            return false
+            say_human(o, "  ${label} instruction skipped: cannot back up ${path} to ${bak} (${made.message})")
+            return StepResult { ok: false, status: "skipped" }
         }
     } else {
         let parent = ensure_parent(path)
         if !parent.ok {
-            say("  ${label} instruction skipped: cannot create ${parent_of(path)} (${parent.message})")
-            return false
+            say_human(o, "  ${label} instruction skipped: cannot create ${parent_of(path)} (${parent.message})")
+            return StepResult { ok: false, status: "skipped" }
         }
     }
     let wrote = write_text_file(path, text)
     if !wrote.ok {
-        say("  ${label} instruction failed: cannot write ${path} (${wrote.message})")
-        return false
+        say_human(o, "  ${label} instruction failed: cannot write ${path} (${wrote.message})")
+        return StepResult { ok: false, status: "failed" }
     }
-    say("  ${label} instruction line added to ${path}")
-    true
+    say_human(o, "  ${label} instruction line added to ${path}")
+    StepResult { ok: true, status: "added" }
 }
 
 priv fn instruction_text(plan: AgentPlan, content: str, existing: bool) -> str {
@@ -1133,6 +1286,12 @@ priv fn pad(s: str, width: u64) -> str {
 // Output and prompts
 // ---------------------------------------------------------------------------
 
+priv fn say_human(o: ConnectOptions, line: str) needs { std.sys.Stdio } {
+    if !o.json {
+        say(line)
+    }
+}
+
 priv fn say(line: str) needs { std.sys.Stdio } {
     let bytes: Vec<u8> = std.bytes.of_str("${line}\n")
     let ok: bool = try {
@@ -1164,9 +1323,10 @@ priv fn ask(move rest: std.bytes.Bytes, question: str) -> Answer needs { std.sys
     }
     let _ = shown
     let buf = rest
-    let line: str = ""
+    let decoded: Option<str> = .None
     let tail = std.bytes.Bytes.new()
     let got: bool = false
+    let eof: bool = false
     loop {
         if got {
             break
@@ -1174,18 +1334,28 @@ priv fn ask(move rest: std.bytes.Bytes, question: str) -> Answer needs { std.sys
         let idx: u64 = newline_index(buf.view_of())
         if idx < buf.len() {
             let view: [u8] = buf.view_of()
-            line = decode_prefix(view, idx)
+            decoded = decode_prefix(view, idx)
             tail = bytes_from(view, idx + 1)
             got = true
         } else {
             let n: u64 = read_stdin(mut buf)
             if n == 0 {
+                if buf.len() == 0 {
+                    return Answer { yes: false, rest: std.bytes.Bytes.new() }
+                }
                 let view2: [u8] = buf.view_of()
-                line = decode_prefix(view2, view2.len())
+                decoded = decode_prefix(view2, view2.len())
                 tail = std.bytes.Bytes.new()
                 got = true
+                eof = true
             }
         }
+    }
+    let .Some(line) = decoded else {
+        return Answer { yes: false, rest: tail }
+    }
+    if eof && line.trim().len() == 0 {
+        return Answer { yes: false, rest: tail }
     }
     Answer { yes: parse_yes(line), rest: tail }
 }
@@ -1201,13 +1371,13 @@ priv fn newline_index(view: [u8]) -> u64 {
     idx
 }
 
-priv fn decode_prefix(view: [u8], end: u64) -> str needs { std.sys.Stdio } {
-    let s: str = try {
-        std.text.from_utf8_slice(view[0..end])?
+priv fn decode_prefix(view: [u8], end: u64) -> Option<str> needs { std.sys.Stdio } {
+    let s: Option<str> = try {
+        .Some(std.text.from_utf8_slice(view[0..end])?)
     } catch {
         std.Malformed => {
             warn("membox: ignoring an answer that is not valid UTF-8")
-            ""
+            .None
         },
     }
     s
@@ -1230,14 +1400,5 @@ priv fn read_stdin(mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Stdio } {
 
 priv fn parse_yes(line: str) -> bool {
     let t: str = line.trim()
-    if t.len() == 0 {
-        return true
-    }
-    if std.text.eq_ignore_ascii_case(t, "n") {
-        return false
-    }
-    if std.text.eq_ignore_ascii_case(t, "no") {
-        return false
-    }
-    true
+    t.len() == 0 || std.text.eq_ignore_ascii_case(t, "y") || std.text.eq_ignore_ascii_case(t, "yes")
 }
