@@ -614,3 +614,160 @@ test "acceptance: cli connect dry-run and idempotent --yes setup coexist with st
         assert yes2.out.contains("already connected")
     }
 }
+
+test "acceptance: duplicate-named repos and repo named global disambiguate labels in CLI and MCP" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        let tmp = std.r#test.TempDir.with_prefix("membox-acc-disambig")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let repo_a = "${root}/client-a/app"
+        let repo_b = "${root}/client-b/app"
+        let repo_global = "${root}/workspace/global"
+        let other_membox = "${root}/other-org/membox"
+        std.sys.Fs.make_dir_all("${repo_a}/.git")?
+        std.sys.Fs.make_dir_all("${repo_b}/.git")?
+        std.sys.Fs.make_dir_all("${repo_global}/.git")?
+        std.sys.Fs.make_dir_all("${other_membox}/.git")?
+
+        let info_a = detect_scope_at(repo_a)?
+        let info_b = detect_scope_at(repo_b)?
+        let info_g = detect_scope_at(repo_global)?
+        let info_other = detect_scope_at(other_membox)?
+
+        assert info_a.scope != info_b.scope
+        assert info_a.scope_label == "app"
+        assert info_b.scope_label == "app"
+        assert info_g.scope_label == "workspace/global"
+
+        let db_path = "${root}/shared/disambig.db"
+        std.sys.Env.Test.set("HOME", "${root}/home")
+        std.sys.Env.Test.set("MEMBOX_AGENT", "opencode")
+
+        // 1. Single repo uses bare label "app" when no duplicate exists yet.
+        provide { AccRandom(901) } {
+            let ra1 = mcp_handle_remember(
+                "{\"note\":\"Client A deploy rule.\",\"topic\":\"deploy-rule\"}",
+                db_path,
+                info_a,
+            )
+            assert !ra1.is_error()
+            let .Some(sa1) = ra1.structured else { assert false; return }
+            let va1 = std.json.Value.parse(mcp.JsonValue.as_str(sa1))?
+            assert va1.get("scope_label")?.as_str() == .Some("app")
+        }
+
+        // 2. Second repo with basename "app" disambiguates to "client-b/app".
+        provide { AccRandom(902) } {
+            let rb1 = mcp_handle_remember(
+                "{\"note\":\"Client B deploy rule.\",\"topic\":\"deploy-rule\"}",
+                db_path,
+                info_b,
+            )
+            assert !rb1.is_error()
+            let .Some(sb1) = rb1.structured else { assert false; return }
+            let vb1 = std.json.Value.parse(mcp.JsonValue.as_str(sb1))?
+            assert vb1.get("scope_label")?.as_str() == .Some("client-b/app")
+        }
+
+        let brief_b = mcp_handle_brief("{}", db_path, info_b)
+        assert !brief_b.is_error()
+        let .Some(sbb) = brief_b.structured else { assert false; return }
+        let vbb = std.json.Value.parse(mcp.JsonValue.as_str(sbb))?
+        assert vbb.get("repo")?.as_str() == .Some("client-b/app")
+        assert vbb.get("items")?.at(0)?.get("scope")?.as_str() == .Some("client-b/app")
+
+        // 3. First repo now also disambiguates its header and pre-existing rows to "client-a/app".
+        let brief_a = mcp_handle_brief("{}", db_path, info_a)
+        assert !brief_a.is_error()
+        let .Some(sba) = brief_a.structured else { assert false; return }
+        let vba = std.json.Value.parse(mcp.JsonValue.as_str(sba))?
+        assert vba.get("repo")?.as_str() == .Some("client-a/app")
+        assert vba.get("items")?.at(0)?.get("scope")?.as_str() == .Some("client-a/app")
+
+        let rec_a = mcp_handle_recall("{\"query\":\"deploy\"}", db_path, info_a)
+        assert !rec_a.is_error()
+        let .Some(sra) = rec_a.structured else { assert false; return }
+        let vra = std.json.Value.parse(mcp.JsonValue.as_str(sra))?
+        assert vra.get("results")?.len() == 1
+        assert vra.get("results")?.at(0)?.get("scope_label")?.as_str() == .Some("client-a/app")
+
+        provide { AccRandom(903) } {
+            let ra_retry = mcp_handle_remember(
+                "{\"note\":\"Client A deploy rule.\",\"topic\":\"deploy-rule\"}",
+                db_path,
+                info_a,
+            )
+            assert !ra_retry.is_error()
+            let .Some(sra2) = ra_retry.structured else { assert false; return }
+            let vra2 = std.json.Value.parse(mcp.JsonValue.as_str(sra2))?
+            assert vra2.get("unchanged")?.as_bool() == .Some(true)
+            assert vra2.get("scope_label")?.as_str() == .Some("client-a/app")
+        }
+
+        // 4. Repo named "global" stays distinct from true global scope.
+        provide { AccRandom(904) } {
+            let rg_repo = mcp_handle_remember(
+                "{\"note\":\"Repo note inside global dir.\",\"topic\":\"r-only\"}",
+                db_path,
+                info_g,
+            )
+            assert !rg_repo.is_error()
+            let rg_glob = mcp_handle_remember(
+                "{\"note\":\"True global note.\",\"topic\":\"g-only\",\"scope\":\"global\"}",
+                db_path,
+                info_g,
+            )
+            assert !rg_glob.is_error()
+        }
+        let brief_g = mcp_handle_brief("{}", db_path, info_g)
+        assert !brief_g.is_error()
+        let .Some(sbg) = brief_g.structured else { assert false; return }
+        let vbg = std.json.Value.parse(mcp.JsonValue.as_str(sbg))?
+        assert vbg.get("repo")?.as_str() == .Some("workspace/global")
+        assert vbg.get("items")?.len() == 2
+        assert vbg.get("items")?.at(0)?.get("scope")?.as_str() == .Some("workspace/global")
+        assert vbg.get("items")?.at(1)?.get("scope")?.as_str() == .Some("global")
+
+        // 5. CLI end-to-end disambiguation across remember, brief, recall, and history.
+        let cli_db = "${root}/shared/cli-disambig.db"
+        let cwd_info = detect_scope()?
+        let expected_cli_label = parent_disambiguated_label(cwd_info.scope_label, cwd_info.repo_root)
+        provide { AccRandom(905) } {
+            let ro = mcp_handle_remember(
+                "{\"note\":\"Other org membox note.\",\"topic\":\"other-rule\"}",
+                cli_db,
+                info_other,
+            )
+            assert !ro.is_error()
+        }
+        let c_rem = acc_run_cli([
+            "remember", "Local membox checkout rule.", "--topic", "local-rule",
+            "--db", cli_db.clone(), "--json",
+        ], 906)?
+        assert c_rem.code == 0
+        let vc_rem = std.json.Value.parse(c_rem.out)?
+        assert vc_rem.get("data")?.get("scope_label")?.as_str() == .Some(expected_cli_label.clone())
+
+        let c_brief_h = acc_run_cli(["--db", cli_db.clone()], 907)?
+        assert c_brief_h.code == 0
+        assert c_brief_h.out.contains("membox  repo: ${expected_cli_label}  +  global\n")
+
+        let c_brief_j = acc_run_cli(["--db", cli_db.clone(), "--json"], 908)?
+        assert c_brief_j.code == 0
+        let vc_brief = std.json.Value.parse(c_brief_j.out)?
+        assert vc_brief.get("data")?.get("repo")?.as_str() == .Some(expected_cli_label.clone())
+        assert vc_brief.get("data")?.get("items")?.at(0)?.get("scope")?.as_str() == .Some(expected_cli_label.clone())
+
+        let c_rec = acc_run_cli(["recall", "Local", "--db", cli_db.clone(), "--json"], 909)?
+        assert c_rec.code == 0
+        let vc_rec = std.json.Value.parse(c_rec.out)?
+        assert vc_rec.get("data")?.get("results")?.at(0)?.get("scope_label")?.as_str() == .Some(expected_cli_label.clone())
+
+        let c_hist = acc_run_cli(["history", "local-rule", "--db", cli_db, "--json"], 910)?
+        assert c_hist.code == 0
+        let vc_hist = std.json.Value.parse(c_hist.out)?
+        assert vc_hist.get("data")?.get("items")?.at(0)?.get("scope_label")?.as_str() == .Some(expected_cli_label)
+    }
+}

@@ -245,13 +245,15 @@ priv fn run_brief(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         .Err(e) => return db_error_exit(cmd, json_mode, e),
     }
     defer bsqlite.Database.close(move db)
-    let rows_res = try brief_rows(mut db, info.scope.clone())
-    let rows = match rows_res {
+    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
+    let rows_res = try brief_rows(mut db, info.scope)
+    let raw_rows = match rows_res {
         .Ok(v) => v,
         .Err(e) => return db_error_exit(cmd, json_mode, e),
     }
+    let rows = apply_repo_label_brief(move raw_rows, info.scope, repo_label)
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let rendered = render_brief(rows, info.scope_label.clone(), DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, now_ms)
+    let rendered = render_brief(rows, repo_label, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, now_ms)
     if !json_mode {
         emit_out(rendered.text)
         return 0
@@ -269,7 +271,7 @@ priv fn run_brief(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         topics_json.push(json_quote(rendered.topics_in_use[i]))
     }
     topics_json.push("]")
-    let js = "{\"ok\":true,\"command\":\"membox\",\"data\":{\"repo\":${json_quote(info.scope_label)},\"items\":${items_json},\"topics_in_use\":${topics_json},\"omitted\":${rendered.omitted},\"bytes\":${rendered.bytes}}}\n"
+    let js = "{\"ok\":true,\"command\":\"membox\",\"data\":{\"repo\":${json_quote(repo_label)},\"items\":${items_json},\"topics_in_use\":${topics_json},\"omitted\":${rendered.omitted},\"bytes\":${rendered.bytes}}}\n"
     emit_out(js)
     0
 }
@@ -294,15 +296,17 @@ priv fn run_remember(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         .Err(_) => return emit_error(cmd, json_mode, "io", "cannot prepare database directory", 1),
     }
     let scope: str = ""
-    let scope_label: str = ""
+    let base_label: str = ""
+    let repo_root: str = ""
     if parsed.global {
         scope = "global"
-        scope_label = "global"
+        base_label = "global"
     } else {
         match detect_scope_opt() {
             .Some(info) => {
                 scope = info.scope.clone()
-                scope_label = info.scope_label.clone()
+                base_label = info.scope_label.clone()
+                repo_root = info.repo_root.clone()
             }
             .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
         }
@@ -324,11 +328,16 @@ priv fn run_remember(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         .Err(e) => return db_error_exit(cmd, json_mode, e),
     }
     defer bsqlite.Database.close(move db)
+    let scope_label = if parsed.global {
+        "global"
+    } else {
+        effective_repo_label(mut db, scope, base_label, repo_root)
+    }
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
     let input = RememberInput {
         id: id.clone(),
         scope: scope.clone(),
-        scope_label: scope_label.clone(),
+        scope_label,
         topic: parsed.topic,
         note: parsed.note,
         pin: parsed.pin,
@@ -505,11 +514,13 @@ priv fn run_recall(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         .Err(e) => return db_error_exit(cmd, json_mode, e),
     }
     defer bsqlite.Database.close(move db)
-    let rows_res = try store_recall(mut db, parsed.query.clone(), info.scope.clone(), parsed.mode.clone(), parsed.limit)
-    let rows = match rows_res {
+    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
+    let rows_res = try store_recall(mut db, parsed.query, info.scope, parsed.mode, parsed.limit)
+    let raw_rows = match rows_res {
         .Ok(v) => v,
         .Err(e) => return db_error_exit(cmd, json_mode, e),
     }
+    let rows = apply_repo_label_recall(move raw_rows, info.scope, repo_label)
     let truncated = false
     for i in 0..rows.len() {
         if rows[i].truncated { truncated = true }
@@ -567,8 +578,9 @@ priv fn run_forget(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         .Err(e) => return db_error_exit(cmd, json_mode, e),
     }
     defer bsqlite.Database.close(move db)
+    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let res_try = try store_forget(mut db, parsed.target.clone(), info.scope.clone(), info.scope_label.clone(), now_ms)
+    let res_try = try store_forget(mut db, parsed.target, info.scope, repo_label, now_ms)
     let out = match res_try {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return emit_error(cmd, json_mode, "not_found", "no active memory matches target: ${parsed.target}", 3),
@@ -616,11 +628,13 @@ priv fn run_history(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         .Err(e) => return db_error_exit(cmd, json_mode, e),
     }
     defer bsqlite.Database.close(move db)
+    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let rows = match store_history(mut db, parsed.target.clone(), info.scope.clone(), info.scope_label.clone(), now_ms) {
+    let raw_rows = match store_history(mut db, parsed.target, info.scope, repo_label, now_ms) {
         .Some(v) => v,
         .None => return emit_error(cmd, json_mode, "not_found", "no history matches target: ${parsed.target}", 3),
     }
+    let rows = apply_repo_label_memory(move raw_rows, info.scope, repo_label)
     if !json_mode {
         let out = "history  ${parsed.target}\n"
         for i in 0..rows.len() {

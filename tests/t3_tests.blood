@@ -473,3 +473,17 @@ test "store: effective_repo_label disambiguates duplicate repo basenames with pa
         assert effective_repo_label(mut db, "repo:rel", "demo", "demo") == "demo"
     }
 }
+
+test "store: init_db_fresh short-circuits when concurrent writer already initialized schema" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        prepare_db_path("/db/raced_init.db")?
+        let writer = open_for_write("/db/raced_init.db")?
+        defer bsqlite.Database.close(move writer)
+        let _ = writer.exec("BEGIN IMMEDIATE;")?
+
+        let late_init = init_db_fresh("/db/raced_init.db", 5)?
+        defer bsqlite.Database.close(move late_init)
+        assert schema_ready(mut late_init)
+        let _ = writer.exec("ROLLBACK;")?
+    }
+}

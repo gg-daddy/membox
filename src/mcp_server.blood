@@ -263,12 +263,14 @@ priv fn mcp_handle_brief(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.To
         .Err(e) => return mcp_db_error(e),
     }
     defer bsqlite.Database.close(move db)
-    let rows = match try brief_rows(mut db, info.scope) {
+    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
+    let raw_rows = match try brief_rows(mut db, info.scope) {
         .Ok(v) => v,
         .Err(e) => return mcp_db_error(e),
     }
+    let rows = apply_repo_label_brief(move raw_rows, info.scope, repo_label)
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let rendered = render_brief(rows, info.scope_label, params.max_bytes, params.max_items, now_ms)
+    let rendered = render_brief(rows, repo_label, params.max_bytes, params.max_items, now_ms)
     let items_json = "["
     for i in 0..rendered.items.len() {
         if i > 0 { items_json.push(",") }
@@ -282,7 +284,7 @@ priv fn mcp_handle_brief(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.To
         topics_json.push(json_quote(rendered.topics_in_use[i]))
     }
     topics_json.push("]")
-    let js = "{\"repo\":${json_quote(info.scope_label)},\"items\":${items_json},\"topics_in_use\":${topics_json},\"omitted\":${rendered.omitted},\"bytes\":${rendered.bytes}}"
+    let js = "{\"repo\":${json_quote(repo_label)},\"items\":${items_json},\"topics_in_use\":${topics_json},\"omitted\":${rendered.omitted},\"bytes\":${rendered.bytes}}"
     mcp_ok_result(rendered.text, js)
 }
 
@@ -307,7 +309,8 @@ priv fn mcp_handle_remember(raw_args: str, db_path: str, info: ScopeInfo) -> mcp
     let (scope, scope_label) = if params.scope == "global" {
         ("global", "global")
     } else {
-        (info.scope.clone(), info.scope_label.clone())
+        let lbl = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
+        (info.scope.clone(), lbl)
     }
     let agent = mcp_source_agent()
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
@@ -362,10 +365,12 @@ priv fn mcp_handle_recall(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.T
         .Err(e) => return mcp_db_error(e),
     }
     defer bsqlite.Database.close(move db)
-    let rows = match try store_recall(mut db, params.query, info.scope, params.scope, params.limit) {
+    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
+    let raw_rows = match try store_recall(mut db, params.query, info.scope, params.scope, params.limit) {
         .Ok(v) => v,
         .Err(e) => return mcp_db_error(e),
     }
+    let rows = apply_repo_label_recall(move raw_rows, info.scope, repo_label)
     let raw_text = "recall \"${params.query}\"\n"
     for i in 0..rows.len() {
         let r = rows[i]
@@ -411,8 +416,9 @@ priv fn mcp_handle_forget(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.T
         .Err(e) => return mcp_db_error(e),
     }
     defer bsqlite.Database.close(move db)
+    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let out = match try store_forget(mut db, params.target, info.scope, info.scope_label, now_ms) {
+    let out = match try store_forget(mut db, params.target, info.scope, repo_label, now_ms) {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return mcp.Tool.Result.error("not found: ${params.target}"),
         .Err(e) => return mcp_db_error(e),

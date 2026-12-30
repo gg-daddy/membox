@@ -195,12 +195,33 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqli
     })?
 }
 
+priv fn is_uninitialized_db_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.len < 4096,
+        .Err(_) => true,
+    }
+}
+
+priv fn open_ro_retry(path: str, attempt: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let res = try bsqlite.Database.open(path)
+    match res {
+        .Ok(db) => db,
+        .Err(.Busy) | .Err(.Io) | .Err(.Truncated) | .Err(.InvalidHeader) => {
+            if attempt >= 8 { fail .Busy }
+            let factor: u64 = 1 << attempt
+            std.time.sleep(std.time.millis((10 * factor).to_i64()))
+            open_ro_retry(path, attempt + 1)?
+        }
+        .Err(e) => fail e,
+    }
+}
+
 priv fn open_rw_retry(path: str, attempt: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let res = try bsqlite.Database.open_rw(path)
     match res {
         .Ok(db) => db,
-        .Err(.Busy) => {
-            if attempt >= 5 { fail .Busy }
+        .Err(.Busy) | .Err(.Io) | .Err(.Truncated) | .Err(.InvalidHeader) => {
+            if attempt >= 8 { fail .Busy }
             let factor: u64 = 1 << attempt
             std.time.sleep(std.time.millis((10 * factor).to_i64()))
             open_rw_retry(path, attempt + 1)?
@@ -213,8 +234,8 @@ priv fn open_rw_trusted_retry(path: str, attempt: u64) -> bsqlite.Database needs
     let res = try bsqlite.Database.open_rw_trusted(path)
     match res {
         .Ok(db) => db,
-        .Err(.Busy) => {
-            if attempt >= 5 { fail .Busy }
+        .Err(.Busy) | .Err(.Io) | .Err(.Truncated) | .Err(.InvalidHeader) => {
+            if attempt >= 8 { fail .Busy }
             let factor: u64 = 1 << attempt
             std.time.sleep(std.time.millis((10 * factor).to_i64()))
             open_rw_trusted_retry(path, attempt + 1)?
@@ -237,42 +258,87 @@ priv fn schema_ready(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn init_db_fresh(path: str, attempt: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn init_db_once(path: str, attempt: u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = open_rw_retry(path, 0)?
+    db.set_busy_timeout(std.time.millis(5000))
+    if schema_ready(mut db) {
+        bsqlite.Database.close(move db)
+        return ()
+    }
     let init_res = try init_schema(mut db)
+    bsqlite.Database.close(move db)
     match init_res {
-        .Ok(_) => db,
-        .Err(.Busy) => {
-            bsqlite.Database.close(move db)
-            if attempt >= 5 { fail .Busy }
+        .Ok(_) => (),
+        .Err(.Busy) | .Err(.Io) | .Err(.Truncated) | .Err(.InvalidHeader) => {
+            if attempt >= 8 { fail .Busy }
             let factor: u64 = 1 << attempt
             std.time.sleep(std.time.millis((10 * factor).to_i64()))
-            init_db_fresh(path, attempt + 1)?
+            init_db_once(path, attempt + 1)?
         }
-        .Err(e) => {
-            bsqlite.Database.close(move db)
-            fail e
-        }
+        .Err(e) => fail e,
     }
+}
+
+priv fn ensure_db_initialized(path: str, attempt: u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if path.len() == 0 || path == ":memory:" {
+        return ()
+    }
+    let lock_file = "${path}.init.lock"
+    try {
+        ensure_private_file(lock_file)?
+        std.sys.Fs.with_lock(lock_file, std.os.FlockMode.Exclusive) {
+            init_db_once(path, attempt)?
+        }?
+    } catch {
+        std.sys.IoError { .. } => init_db_once(path, attempt)?,
+        _ => ?,
+    }
+}
+
+priv fn init_db_fresh(path: str, attempt: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if path == ":memory:" {
+        let db = open_rw_retry(path, 0)?
+        errdefer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        return db
+    }
+    ensure_db_initialized(path, attempt)?
+    let db = open_rw_trusted_retry(path, 0)?
+    db.set_busy_timeout(std.time.millis(5000))
+    db
 }
 
 /// Opens a read handle on an initialized DB; initializes first when missing/empty/uninitialized.
 priv fn open_for_read(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let res = try bsqlite.Database.open(path)
+    if is_uninitialized_db_file(path) {
+        ensure_db_initialized(path, 0)?
+    }
+    let res = try open_ro_retry(path, 0)
     match res {
         .Ok(db) => {
             db.set_busy_timeout(std.time.millis(5000))
             if schema_ready(mut db) { return db }
             bsqlite.Database.close(move db)
-            open_for_write(path)?
+            ensure_db_initialized(path, 0)?
+            let db2 = open_ro_retry(path, 0)?
+            db2.set_busy_timeout(std.time.millis(5000))
+            db2
         }
-        .Err(_) => open_for_write(path)?,
+        .Err(_) => {
+            ensure_db_initialized(path, 0)?
+            let db2 = open_ro_retry(path, 0)?
+            db2.set_busy_timeout(std.time.millis(5000))
+            db2
+        }
     }
 }
 
 /// Opens a write handle on the membox-owned DB: fast trusted open once schema is ready,
 /// otherwise full init with retry (ADR-0002).
 priv fn open_for_write(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if is_uninitialized_db_file(path) {
+        return init_db_fresh(path, 0)?
+    }
     let open_res = try open_rw_trusted_retry(path, 0)
     match open_res {
         .Ok(db) => {
@@ -450,36 +516,49 @@ priv fn store_remember_tx(mut tx: bsqlite.Database, input: RememberInput, now_ms
                 let old_agent = st_cell_str(active_rs, 0, 6) ?? ""
                 let old_created = st_cell_i64(active_rs, 0, 7)
                 let old_supersedes = st_cell_opt_str(active_rs, 0, 8)
+                let eff_label = if input.scope == "global" { old_label.clone() } else { input.scope_label.clone() }
                 let decision = decide_remember(true, old_note == input.note, old_pinned, input.pin)
                 match decision {
-                    .Unchanged => RememberResult {
-                        id: old_id.clone(),
-                        scope: input.scope.clone(),
-                        scope_label: old_label,
-                        topic: .Some(t.clone()),
-                        note: old_note.clone(),
-                        pinned: old_pinned,
-                        status: "active",
-                        supersedes_id: old_supersedes,
-                        superseded_id: .None,
-                        unchanged: true,
-                        source_agent: old_agent,
-                        created_at: old_created,
-                        similar_topics: [],
-                    },
+                    .Unchanged => {
+                        if eff_label != old_label {
+                            let _ = tx.exec_params(
+                                "UPDATE memories SET scope_label = ? WHERE rowid = ?",
+                                [
+                                    bsqlite.OwnedVal.text(eff_label),
+                                    bsqlite.OwnedVal.Int(old_rowid),
+                                ],
+                            )?
+                        }
+                        RememberResult {
+                            id: old_id.clone(),
+                            scope: input.scope.clone(),
+                            scope_label: eff_label,
+                            topic: .Some(t.clone()),
+                            note: old_note.clone(),
+                            pinned: old_pinned,
+                            status: "active",
+                            supersedes_id: old_supersedes,
+                            superseded_id: .None,
+                            unchanged: true,
+                            source_agent: old_agent,
+                            created_at: old_created,
+                            similar_topics: [],
+                        }
+                    }
                     .PinUpdate => {
                         let want = effective_pin(old_pinned, input.pin)
                         let _ = tx.exec_params(
-                            "UPDATE memories SET pinned = ? WHERE rowid = ?",
+                            "UPDATE memories SET pinned = ?, scope_label = ? WHERE rowid = ?",
                             [
                                 bsqlite.OwnedVal.Int(if want { 1 } else { 0 }),
+                                bsqlite.OwnedVal.text(eff_label),
                                 bsqlite.OwnedVal.Int(old_rowid),
                             ],
                         )?
                         RememberResult {
                             id: old_id.clone(),
                             scope: input.scope.clone(),
-                            scope_label: old_label,
+                            scope_label: eff_label,
                             topic: .Some(t.clone()),
                             note: old_note.clone(),
                             pinned: want,
@@ -605,36 +684,49 @@ priv fn store_remember_tx(mut tx: bsqlite.Database, input: RememberInput, now_ms
                 let old_label = st_cell_str(active_rs, 0, 5) ?? ""
                 let old_agent = st_cell_str(active_rs, 0, 6) ?? ""
                 let old_created = st_cell_i64(active_rs, 0, 7)
+                let eff_label = if input.scope == "global" { old_label.clone() } else { input.scope_label.clone() }
                 let decision = decide_remember(true, true, old_pinned, input.pin)
                 match decision {
-                    .Unchanged => RememberResult {
-                        id: old_id.clone(),
-                        scope: input.scope.clone(),
-                        scope_label: old_label,
-                        topic: .None,
-                        note: old_note.clone(),
-                        pinned: old_pinned,
-                        status: "active",
-                        supersedes_id: .None,
-                        superseded_id: .None,
-                        unchanged: true,
-                        source_agent: old_agent,
-                        created_at: old_created,
-                        similar_topics: [],
-                    },
+                    .Unchanged => {
+                        if eff_label != old_label {
+                            let _ = tx.exec_params(
+                                "UPDATE memories SET scope_label = ? WHERE rowid = ?",
+                                [
+                                    bsqlite.OwnedVal.text(eff_label),
+                                    bsqlite.OwnedVal.Int(old_rowid),
+                                ],
+                            )?
+                        }
+                        RememberResult {
+                            id: old_id.clone(),
+                            scope: input.scope.clone(),
+                            scope_label: eff_label,
+                            topic: .None,
+                            note: old_note.clone(),
+                            pinned: old_pinned,
+                            status: "active",
+                            supersedes_id: .None,
+                            superseded_id: .None,
+                            unchanged: true,
+                            source_agent: old_agent,
+                            created_at: old_created,
+                            similar_topics: [],
+                        }
+                    }
                     .PinUpdate => {
                         let want = effective_pin(old_pinned, input.pin)
                         let _ = tx.exec_params(
-                            "UPDATE memories SET pinned = ? WHERE rowid = ?",
+                            "UPDATE memories SET pinned = ?, scope_label = ? WHERE rowid = ?",
                             [
                                 bsqlite.OwnedVal.Int(if want { 1 } else { 0 }),
+                                bsqlite.OwnedVal.text(eff_label),
                                 bsqlite.OwnedVal.Int(old_rowid),
                             ],
                         )?
                         RememberResult {
                             id: old_id.clone(),
                             scope: input.scope.clone(),
-                            scope_label: old_label,
+                            scope_label: eff_label,
                             topic: .None,
                             note: old_note.clone(),
                             pinned: want,
@@ -650,7 +742,7 @@ priv fn store_remember_tx(mut tx: bsqlite.Database, input: RememberInput, now_ms
                     _ => RememberResult {
                         id: old_id.clone(),
                         scope: input.scope.clone(),
-                        scope_label: old_label,
+                        scope_label: eff_label,
                         topic: .None,
                         note: old_note.clone(),
                         pinned: old_pinned,
@@ -755,7 +847,81 @@ priv fn effective_repo_label(mut db: bsqlite.Database, scope: str, base_label: s
     if parent_name.len() == 0 || parent_name == "/" || parent_name == "." {
         return base_label.clone()
     }
+    if base_label.starts_with("${parent_name}/") {
+        if (try std.path.parent(parent_dir)) is .Ok(gp) {
+            let gp_name = basename(gp)
+            if gp_name.len() > 0 && gp_name != "/" && gp_name != "." {
+                return "${gp_name}/${base_label}"
+            }
+        }
+        return base_label.clone()
+    }
     "${parent_name}/${base_label}"
+}
+
+priv fn apply_repo_label_brief(move rows: Vec<BriefRow>, repo_scope: str, repo_label: str) -> Vec<BriefRow> {
+    let out: Vec<BriefRow> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let lbl = if r.scope == repo_scope { repo_label.clone() } else { r.scope_label.clone() }
+        out.push(BriefRow {
+            id: r.id.clone(),
+            scope: r.scope.clone(),
+            scope_label: lbl,
+            topic: r.topic.clone(),
+            note: r.note.clone(),
+            pinned: r.pinned,
+            recall_count: r.recall_count,
+            depth: r.depth,
+            source_agent: r.source_agent.clone(),
+            created_at: r.created_at,
+        })
+    }
+    out
+}
+
+priv fn apply_repo_label_recall(move rows: Vec<RecallRow>, repo_scope: str, repo_label: str) -> Vec<RecallRow> {
+    let out: Vec<RecallRow> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let lbl = if r.scope == repo_scope { repo_label.clone() } else { r.scope_label.clone() }
+        out.push(RecallRow {
+            id: r.id.clone(),
+            scope: r.scope.clone(),
+            scope_label: lbl,
+            topic: r.topic.clone(),
+            note: r.note.clone(),
+            pinned: r.pinned,
+            recall_count: r.recall_count,
+            created_at: r.created_at,
+            rank: r.rank,
+            truncated: r.truncated,
+        })
+    }
+    out
+}
+
+priv fn apply_repo_label_memory(move rows: Vec<MemoryRow>, repo_scope: str, repo_label: str) -> Vec<MemoryRow> {
+    let out: Vec<MemoryRow> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let lbl = if r.scope == repo_scope { repo_label.clone() } else { r.scope_label.clone() }
+        out.push(MemoryRow {
+            rowid: r.rowid,
+            id: r.id.clone(),
+            scope: r.scope.clone(),
+            scope_label: lbl,
+            topic: r.topic.clone(),
+            note: r.note.clone(),
+            pinned: r.pinned,
+            recall_count: r.recall_count,
+            status: r.status.clone(),
+            supersedes_id: r.supersedes_id.clone(),
+            source_agent: r.source_agent.clone(),
+            created_at: r.created_at,
+        })
+    }
+    out
 }
 
 /// Loads active repo+global memories, computes chain depth, and sorts per ADR-0004:
