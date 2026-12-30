@@ -53,9 +53,6 @@ priv fn render_brief(
         let t = utf8_truncate(text, max_bytes)
         return BriefRender { text: t.clone(), items: [], topics_in_use: [], omitted: rows.len(), bytes: t.len() }
     }
-    // Reserve space for the worst-case omission footer (total eligible count digits).
-    let worst_footer = "(+${rows.len()} more, use recall)\n"
-    let reserve: u64 = if rows.len() > 0 { worst_footer.len() } else { 0 }
     let items: Vec<BriefItem> = []
     let included: u64 = 0
     let stopped: bool = false
@@ -66,7 +63,13 @@ priv fn render_brief(
         let prefix = brief_line_prefix(n, r.pinned, r.topic)
         let suffix = brief_line_suffix(r.source_agent, r.created_at, r.scope_label, now_ms)
         let full_line = "${prefix}${r.note}${suffix}"
-        if text.len() + full_line.len() + reserve <= max_bytes {
+        let rem_if_included: u64 = rows.len() - (included + 1)
+        let footer_if_included: u64 = if rem_if_included > 0 {
+            "(+${rem_if_included} more, use recall)\n".len()
+        } else {
+            0
+        }
+        if text.len() + full_line.len() + footer_if_included <= max_bytes {
             text.push(full_line)
             included += 1
             let topic_copy: Option<str> = match r.topic { .Some(t) => .Some(t.clone()), .None => .None }
@@ -80,23 +83,53 @@ priv fn render_brief(
             })
             i += 1
         } else {
-            // Try fitting a truncated note for this item, then stop.
-            let used = text.len() + prefix.len() + suffix.len() + reserve
-            if used + 6 <= max_bytes {
-                let note_budget = max_bytes - used
-                let note_t = utf8_truncate_ellipsis(r.note, note_budget)
-                if note_t.len() > 0 && text.len() + prefix.len() + note_t.len() + suffix.len() + reserve <= max_bytes {
-                    text.push("${prefix}${note_t}${suffix}")
-                    included += 1
-                    let topic_copy: Option<str> = match r.topic { .Some(t) => .Some(t.clone()), .None => .None }
-                    items.push(BriefItem {
-                        n: included,
-                        id: r.id.clone(),
-                        scope: r.scope_label.clone(),
-                        topic: topic_copy,
-                        note: r.note.clone(),
-                        pinned: r.pinned,
-                    })
+            // Try fitting a truncated note (with >= 1 scalar before "...") for this item, then stop.
+            if r.note.len() > 0 {
+                let used_with_footer = text.len() + prefix.len() + suffix.len() + footer_if_included
+                let cand_topics: Vec<str> = []
+                for j in 0..items.len() {
+                    if items[j].topic is .Some(t) {
+                        if !cand_topics.contains(t) { cand_topics.push(t.clone()) }
+                    }
+                }
+                if r.topic is .Some(rt) {
+                    if !cand_topics.contains(rt) { cand_topics.push(rt.clone()) }
+                }
+                let full_topics_len: u64 = if cand_topics.len() > 0 {
+                    "Topics in use: ${std.text.join(cand_topics, ", ")}\n".len()
+                } else {
+                    0
+                }
+                let min_topics_len: u64 = if cand_topics.len() > 0 {
+                    "Topics in use: ${cand_topics[0]}\n".len()
+                } else {
+                    0
+                }
+                let first_char_len: u64 = std.text.decode_char(r.note, 0).len
+                let min_note_bytes: u64 = first_char_len + 3
+                let topics_reserve: u64 = if full_topics_len > 0 && used_with_footer + full_topics_len + min_note_bytes + 8 <= max_bytes {
+                    full_topics_len
+                } else if min_topics_len > 0 && used_with_footer + min_topics_len + min_note_bytes <= max_bytes {
+                    min_topics_len
+                } else {
+                    0
+                }
+                if used_with_footer + topics_reserve + min_note_bytes <= max_bytes {
+                    let note_budget = max_bytes - used_with_footer - topics_reserve
+                    let note_t = utf8_truncate_ellipsis(r.note, note_budget)
+                    if note_t.len() >= min_note_bytes && text.len() + prefix.len() + note_t.len() + suffix.len() + footer_if_included <= max_bytes {
+                        text.push("${prefix}${note_t}${suffix}")
+                        included += 1
+                        let topic_copy: Option<str> = match r.topic { .Some(t) => .Some(t.clone()), .None => .None }
+                        items.push(BriefItem {
+                            n: included,
+                            id: r.id.clone(),
+                            scope: r.scope_label.clone(),
+                            topic: topic_copy,
+                            note: r.note.clone(),
+                            pinned: r.pinned,
+                        })
+                    }
                 }
             }
             stopped = true
@@ -120,9 +153,15 @@ priv fn render_brief(
         }
     }
     if topics.len() > 0 && text.len() < max_bytes {
-        let topics_line = "Topics in use: ${std.text.join(topics.clone(), ", ")}\n"
-        if text.len() + topics_line.len() <= max_bytes {
-            text.push(topics_line)
+        let k: u64 = topics.len()
+        while k >= 1 {
+            let sub = topics.slice(0, k)
+            let topics_line = "Topics in use: ${std.text.join(sub, ", ")}\n"
+            if text.len() + topics_line.len() <= max_bytes {
+                text.push(topics_line)
+                break
+            }
+            k -= 1
         }
     }
     let final_text = if text.len() > max_bytes { utf8_truncate(text, max_bytes) } else { text.clone() }

@@ -620,3 +620,467 @@ test "mcp: strict parameter validation and JSON-RPC -32602 / -32700 errors" {
         assert busy_res == mcp.Tool.Result.error("database busy, retry")
     }
 }
+
+priv fn mcp_test_hex_digit(n: u8) -> u8 {
+    if n < 10 {
+        0x30 + n
+    } else {
+        0x41 + (n - 10)
+    }
+}
+
+/// Independently encodes an arbitrary UTF-8 string as a JSON string literal using `\u00XX`
+/// for every byte `< 0x20` plus `\"` and `\\`, without calling `json_quote`.
+priv fn mcp_test_manual_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x22)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 0x22 {
+            b.push_byte(0x5c)
+            b.push_byte(0x22)
+        } else if c == 0x5c {
+            b.push_byte(0x5c)
+            b.push_byte(0x5c)
+        } else if c < 0x20 {
+            b.push_byte(0x5c)
+            b.push_byte(0x75)
+            b.push_byte(0x30)
+            b.push_byte(0x30)
+            b.push_byte(mcp_test_hex_digit(c / 16))
+            b.push_byte(mcp_test_hex_digit(c % 16))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte(0x22)
+    b.to_str() ?? "\"\""
+}
+
+priv fn mcp_test_repeat_ascii(ch: u8, count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..count {
+        b.push_byte(ch)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn mcp_test_repeat_scalar(cp: u32, count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..count {
+        let _ = b.push_scalar(cp)
+    }
+    b.to_str() ?? ""
+}
+
+test "finding 3: json_quote and CLI/MCP roundtrip all control bytes 0x00..0x1F" {
+    // 1. Direct per-byte roundtrip across every control byte 0x00..0x1F.
+    let all_ctrl_bytes = std.bytes.Bytes.new()
+    all_ctrl_bytes.push_str("ctrl[")
+    for code in 0..32 {
+        let c = code.to_u8()
+        let single_b = std.bytes.Bytes.new()
+        single_b.push_byte(c)
+        let single = single_b.to_str()?
+        let quoted = json_quote(single)
+        let decoded = std.json.Value.parse(quoted)?
+        assert decoded.as_str() == .Some(single)
+        all_ctrl_bytes.push_byte(c)
+    }
+    all_ctrl_bytes.push_str("] ctrlroundtrip")
+    let ctrl_note = all_ctrl_bytes.to_str()?
+
+    // Explicit spot check on ESC (0x1B): must never become \u008B.
+    let esc_b = std.bytes.Bytes.new()
+    esc_b.push_byte(0x1bu8)
+    let esc_s = esc_b.to_str()?
+    assert json_quote(esc_s) == "\"\\u001B\""
+
+    // 2. End-to-end CLI --json roundtrip (remember, brief, recall, history).
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        mcp_test_seed_repo()?
+
+        let c_rem = mcp_test_exec(
+            ["remember", ctrl_note.clone(), "--topic", "ctrl-cli", "--db", "/db/ctrl.db", "--json"],
+            [],
+            .Some("codex"),
+        )?
+        assert c_rem.code == 0
+        let c_rem_note = std.json.Value.parse(c_rem.out)?.get("data")?.get("note")?.as_str() ?? ""
+        assert c_rem_note == ctrl_note
+
+        let c_brief = mcp_test_exec(["--db", "/db/ctrl.db", "--json"], [], .None)?
+        assert c_brief.code == 0
+        let c_brief_note = std.json.Value.parse(c_brief.out)?.get("data")?.get("items")?.at(0)?.get("note")?.as_str() ?? ""
+        assert c_brief_note == ctrl_note
+
+        let c_rec = mcp_test_exec(["recall", "ctrlroundtrip", "--db", "/db/ctrl.db", "--json"], [], .None)?
+        assert c_rec.code == 0
+        let c_rec_note = std.json.Value.parse(c_rec.out)?.get("data")?.get("results")?.at(0)?.get("note")?.as_str() ?? ""
+        assert c_rec_note == ctrl_note
+
+        let c_hist = mcp_test_exec(["history", "ctrl-cli", "--db", "/db/ctrl.db", "--json"], [], .None)?
+        assert c_hist.code == 0
+        let c_hist_note = std.json.Value.parse(c_hist.out)?.get("data")?.get("items")?.at(0)?.get("note")?.as_str() ?? ""
+        assert c_hist_note == ctrl_note
+
+        // 3. End-to-end MCP structuredContent roundtrip (remember, brief, recall).
+        let manual_note_js = mcp_test_manual_json_str(ctrl_note)
+        let mcp_reqs: Vec<str> = [
+            mcp_test_init_req(1, "2025-11-25"),
+            mcp_test_inited_note(),
+            mcp_test_call_req(2, "remember", "{\"note\":${manual_note_js},\"topic\":\"ctrl-mcp\",\"pin\":true}"),
+            mcp_test_call_req(3, "brief", "{}"),
+            mcp_test_call_req(4, "recall", "{\"query\":\"ctrlroundtrip\"}"),
+        ]
+        let m_run = mcp_test_exec(["mcp", "--db", "/db/ctrl_mcp.db"], mcp_reqs, .Some("opencode"))?
+        assert m_run.code == 0
+        assert m_run.lines.len() == 4
+
+        let m_rem_note = mcp_test_parse_line(m_run.lines[1])?.get("result")?.get("structuredContent")?.get("note")?.as_str() ?? ""
+        assert m_rem_note == ctrl_note
+
+        let m_brief_note = mcp_test_parse_line(m_run.lines[2])?.get("result")?.get("structuredContent")?.get("items")?.at(0)?.get("note")?.as_str() ?? ""
+        assert m_brief_note == ctrl_note
+
+        let m_rec_note = mcp_test_parse_line(m_run.lines[3])?.get("result")?.get("structuredContent")?.get("results")?.at(0)?.get("note")?.as_str() ?? ""
+        assert m_rec_note == ctrl_note
+    }
+}
+
+test "finding 8a: render_brief does not reserve omission footer for final fitting item" {
+    let now_ms: i64 = 5_000_000
+    // Header "membox  repo: demo  +  global\n" = 30B.
+    // Topicless line overhead: "#N   -  " (8B) + "  [codex, 0m, demo]\n" (20B) = 28B.
+    // Case 1: 30 + (28 + 215) + (28 + 205) = 506B <= 512B -> final note must NOT be truncated with "...".
+    let note1 = mcp_test_repeat_ascii(0x61u8, 215)
+    let note2 = mcp_test_repeat_ascii(0x62u8, 205)
+    let rows_a: Vec<BriefRow> = [
+        BriefRow {
+            id: "mb_0000000000000001",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .None,
+            note: note1,
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+        BriefRow {
+            id: "mb_0000000000000002",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .None,
+            note: note2.clone(),
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+    ]
+    let r_a = render_brief(rows_a, "demo", 512, 30, now_ms)
+    assert r_a.omitted == 0
+    assert r_a.items.len() == 2
+    assert r_a.bytes == 506
+    assert !r_a.text.contains("...")
+    assert !r_a.text.contains("more, use recall)")
+    assert r_a.text.contains(note2)
+
+    // Case 2: 30 + (28 + 418) + (28 + 8) = 512B exact fit -> final short item must NOT be omitted.
+    let note1_exact = mcp_test_repeat_ascii(0x61u8, 418)
+    let note2_exact = "fitexact"
+    let rows_b: Vec<BriefRow> = [
+        BriefRow {
+            id: "mb_0000000000000001",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .None,
+            note: note1_exact,
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+        BriefRow {
+            id: "mb_0000000000000002",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .None,
+            note: note2_exact,
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+    ]
+    let r_b = render_brief(rows_b, "demo", 512, 30, now_ms)
+    assert r_b.omitted == 0
+    assert r_b.items.len() == 2
+    assert r_b.bytes == 512
+    assert r_b.text.contains("fitexact")
+    assert !r_b.text.contains("more, use recall)")
+}
+
+test "finding 8b: render_brief requires at least one UTF-8 scalar before ellipsis on 4-byte notes" {
+    let now_ms: i64 = 5_000_000
+    let ext_b_one = mcp_test_repeat_scalar(0x20000u32, 1)
+    let ext_b_ten = mcp_test_repeat_scalar(0x20000u32, 10)
+
+    // Header (30B) + item 1 ("#1   t1  " 9B + 396B note + 20B suffix = 425B) = 455B.
+    // With 3 total rows, including item 2 leaves 1 omitted -> footer "(+1 more, use recall)\n" = 22B.
+    // Item 2 overhead: "#2   t2  " (9B) + suffix (20B) + footer (22B) = 51B.
+    // Remaining budget for item 2 note = 512 - (455 + 51) = 6B < 4 + 3 (7B needed for 1 scalar + "...").
+    let rows_6b: Vec<BriefRow> = [
+        BriefRow {
+            id: "mb_0000000000000001",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .Some("t1"),
+            note: mcp_test_repeat_ascii(0x61u8, 396),
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+        BriefRow {
+            id: "mb_0000000000000002",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .Some("t2"),
+            note: ext_b_ten.clone(),
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+        BriefRow {
+            id: "mb_0000000000000003",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .Some("t3"),
+            note: "third item",
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+    ]
+    let r_6b = render_brief(rows_6b, "demo", 512, 30, now_ms)
+    assert r_6b.bytes <= 512
+    assert r_6b.items.len() == 1
+    assert r_6b.omitted == 2
+    assert !r_6b.text.contains("#2   t2  ...")
+    assert r_6b.text.contains("(+2 more, use recall)\n")
+
+    // With 395B in item 1, 7B remain for item 2's note -> fits exactly 1 4-byte scalar + "...".
+    let rows_7b: Vec<BriefRow> = [
+        BriefRow {
+            id: "mb_0000000000000001",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .Some("t1"),
+            note: mcp_test_repeat_ascii(0x61u8, 395),
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+        BriefRow {
+            id: "mb_0000000000000002",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .Some("t2"),
+            note: ext_b_ten,
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+        BriefRow {
+            id: "mb_0000000000000003",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .Some("t3"),
+            note: "third item",
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+    ]
+    let r_7b = render_brief(rows_7b, "demo", 512, 30, now_ms)
+    assert r_7b.bytes <= 512
+    assert r_7b.items.len() == 2
+    assert r_7b.omitted == 1
+    assert r_7b.text.contains("#2   t2  ${ext_b_one}...")
+}
+
+test "finding 8c: render_brief tail-drops Topics in use and avoids starving topics on note truncation" {
+    let now_ms: i64 = 5_000_000
+
+    // Part 1: All 5 items fit, leaving 46B for Topics in use.
+    // Header = 30B.
+    // Items 1..4 with 11-char topic ("#N   topic-xxxxx  " = 18B) + 46B note + 20B suffix = 84B each -> 336B.
+    // Item 5 ("#5   topic-epsil  " = 18B) + 62B note + 20B suffix = 100B.
+    // Total before Topics = 30 + 336 + 100 = 466B; remaining = 512 - 466 = 46B.
+    // Full 5 topics line = "Topics in use: topic-alpha, topic-bravo, topic-charl, topic-delta, topic-epsil\n" = 79B (> 46B).
+    // 2 topics line = "Topics in use: topic-alpha, topic-bravo\n" = 40B (<= 46B); 3 topics = 53B (> 46B).
+    let n46 = mcp_test_repeat_ascii(0x61u8, 46)
+    let n62 = mcp_test_repeat_ascii(0x62u8, 62)
+    let rows_tail: Vec<BriefRow> = [
+        BriefRow { id: "mb_0000000000000001", scope: "repo:demo", scope_label: "demo", topic: .Some("topic-alpha"), note: n46.clone(), pinned: false, recall_count: 0, source_agent: "codex", created_at: now_ms, depth: 0 },
+        BriefRow { id: "mb_0000000000000002", scope: "repo:demo", scope_label: "demo", topic: .Some("topic-bravo"), note: n46.clone(), pinned: false, recall_count: 0, source_agent: "codex", created_at: now_ms, depth: 0 },
+        BriefRow { id: "mb_0000000000000003", scope: "repo:demo", scope_label: "demo", topic: .Some("topic-charl"), note: n46.clone(), pinned: false, recall_count: 0, source_agent: "codex", created_at: now_ms, depth: 0 },
+        BriefRow { id: "mb_0000000000000004", scope: "repo:demo", scope_label: "demo", topic: .Some("topic-delta"), note: n46, pinned: false, recall_count: 0, source_agent: "codex", created_at: now_ms, depth: 0 },
+        BriefRow { id: "mb_0000000000000005", scope: "repo:demo", scope_label: "demo", topic: .Some("topic-epsil"), note: n62, pinned: false, recall_count: 0, source_agent: "codex", created_at: now_ms, depth: 0 },
+    ]
+    let r_tail = render_brief(rows_tail, "demo", 512, 30, now_ms)
+    assert r_tail.bytes <= 512
+    assert r_tail.omitted == 0
+    assert r_tail.topics_in_use.len() == 5
+    assert r_tail.text.contains("Topics in use: topic-alpha, topic-bravo\n")
+    assert !r_tail.text.contains("topic-charl\n")
+
+    // Part 2: Item 2's 600B note is truncated with "..." and budget easily permits Topics in use;
+    // note truncation must reserve space rather than starving Topics in use to 0 bytes.
+    let rows_trunc: Vec<BriefRow> = [
+        BriefRow {
+            id: "mb_0000000000000001",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .Some("core-rule"),
+            note: "Always run checks.",
+            pinned: true,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+        BriefRow {
+            id: "mb_0000000000000002",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .Some("long-rule"),
+            note: mcp_test_repeat_ascii(0x78u8, 600),
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+    ]
+    let r_trunc = render_brief(rows_trunc, "demo", 512, 30, now_ms)
+    assert r_trunc.bytes <= 512
+    assert r_trunc.items.len() == 2
+    assert r_trunc.omitted == 0
+    assert r_trunc.text.contains("...")
+    assert r_trunc.text.contains("Topics in use: core-rule, long-rule\n")
+
+    // Part 3: Tight budget during note truncation where full_topics_len (40B) does not fit,
+    // so min_topics_len (27B) is reserved and tail-dropping emits the first topic alongside "...".
+    // Header (30B) + item 1 (18B + 370B + 20B = 408B) = 438B; item 2 overhead = 38B -> used = 476B, 36B left.
+    let rows_min_res: Vec<BriefRow> = [
+        BriefRow {
+            id: "mb_0000000000000001",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .Some("topic-alpha"),
+            note: mcp_test_repeat_ascii(0x61u8, 370),
+            pinned: true,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+        BriefRow {
+            id: "mb_0000000000000002",
+            scope: "repo:demo",
+            scope_label: "demo",
+            topic: .Some("topic-bravo"),
+            note: mcp_test_repeat_ascii(0x78u8, 200),
+            pinned: false,
+            recall_count: 0,
+            source_agent: "codex",
+            created_at: now_ms,
+            depth: 0,
+        },
+    ]
+    let r_min_res = render_brief(rows_min_res, "demo", 512, 30, now_ms)
+    assert r_min_res.bytes == 512
+    assert r_min_res.items.len() == 2
+    assert r_min_res.topics_in_use.len() == 2
+    assert r_min_res.text.contains("#2   topic-bravo  xxxxxx...")
+    assert r_min_res.text.contains("Topics in use: topic-alpha\n")
+}
+
+test "finding 11b: cli --agent validation, long MEMBOX_AGENT truncation parity, and connect --json help" {
+    // 1. parse_remember_args rejects whitespace-only --agent and >64B --agent, trims valid --agent.
+    let ws_err = try parse_remember_args(["hello", "--agent", "   \t  "])
+    assert ws_err is .Err(e1) && e1.msg == "empty value for --agent"
+
+    let a65 = mcp_test_repeat_ascii(0x61u8, 65)
+    let len_err = try parse_remember_args(["hello", "--agent", a65.clone()])
+    assert len_err is .Err(e2) && e2.msg == "agent must be at most 64 bytes"
+
+    let ok_parsed = parse_remember_args(["hello", "--agent", "  opencode  "])?
+    assert ok_parsed.agent == .Some("opencode")
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        mcp_test_seed_repo()?
+
+        // 2. CLI --help advertises [--json] on membox connect.
+        let help_run = mcp_test_exec(["--help"], [], .None)?
+        assert help_run.code == 0
+        assert help_run.out.contains("  membox connect [--dry-run] [--yes] [--json]\n")
+
+        // 3. CLI remember --agent "   " exits 2 without writing empty source_agent.
+        let bad_ws = mcp_test_exec(["remember", "note", "--agent", "   ", "--db", "/db/ag.db", "--json"], [], .None)?
+        assert bad_ws.code == 2
+        assert std.json.Value.parse(bad_ws.out)?.get("error")?.get("message")?.as_str() == .Some("empty value for --agent")
+
+        let bad_65 = mcp_test_exec(["remember", "note", "--agent", a65, "--db", "/db/ag.db", "--json"], [], .None)?
+        assert bad_65.code == 2
+        assert std.json.Value.parse(bad_65.out)?.get("error")?.get("message")?.as_str() == .Some("agent must be at most 64 bytes")
+
+        // 4. Long MEMBOX_AGENT (62 ASCII bytes + 3-byte UTF-8 scalar U+90E8 = 65 bytes) truncates
+        // cleanly at UTF-8 boundary (62 bytes) in CLI remember, matching MCP remember parity.
+        let prefix62 = mcp_test_repeat_ascii(0x7au8, 62)
+        let cjk3 = mcp_test_repeat_scalar(0x90E8u32, 1)
+        let env_long = "  ${prefix62}${cjk3}  "
+
+        let cli_env = mcp_test_exec(["remember", "cli env note", "--topic", "env-cli", "--db", "/db/ag.db", "--json"], [], .Some(env_long.clone()))?
+        assert cli_env.code == 0
+        let cli_agent = std.json.Value.parse(cli_env.out)?.get("data")?.get("source_agent")?.as_str() ?? ""
+        assert cli_agent == prefix62
+
+        let mcp_env = mcp_test_exec(
+            ["mcp", "--db", "/db/ag.db"],
+            [
+                mcp_test_init_req(1, "2025-11-25"),
+                mcp_test_inited_note(),
+                mcp_test_call_req(2, "remember", "{\"note\":\"mcp env note\",\"topic\":\"env-mcp\"}"),
+            ],
+            .Some(env_long),
+        )?
+        assert mcp_env.code == 0
+        let mcp_agent = mcp_test_parse_line(mcp_env.lines[1])?.get("result")?.get("structuredContent")?.get("source_agent")?.as_str() ?? ""
+        assert mcp_agent == cli_agent
+
+        // Whitespace-only MEMBOX_AGENT falls back to "unknown" in CLI just like MCP.
+        let cli_ws_env = mcp_test_exec(["remember", "ws env note", "--db", "/db/ag_ws.db", "--json"], [], .Some("   \t "))?
+        assert cli_ws_env.code == 0
+        assert std.json.Value.parse(cli_ws_env.out)?.get("data")?.get("source_agent")?.as_str() == .Some("unknown")
+    }
+}
