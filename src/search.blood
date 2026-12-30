@@ -82,6 +82,40 @@ priv fn cjk_bigrams(text: str) -> str {
     out
 }
 
+/// Emits `cjk_bigrams(text)` plus non-CJK text with every CJK scalar and whitespace
+/// collapsed to single spaces, so Latin/digit tokens glued to CJK runs are indexed
+/// as standalone tokens in `memories_fts.cjk`.
+priv fn fts_cjk_and_mixed_tokens(text: str) -> str {
+    let bigrams = cjk_bigrams(text)
+    let non_cjk = ""
+    let pending_space: bool = false
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let cp: u32 = d.c
+        let next = at + d.len
+        if is_cjk(cp) || is_space_cp(cp) {
+            if non_cjk.len() > 0 {
+                pending_space = true
+            }
+        } else {
+            if pending_space && non_cjk.len() > 0 {
+                non_cjk.push(" ")
+                pending_space = false
+            }
+            non_cjk.push(text[at..next].clone())
+        }
+        at = next
+    }
+    if bigrams.len() == 0 {
+        return non_cjk
+    }
+    if non_cjk.len() == 0 {
+        return bigrams
+    }
+    "${bigrams} ${non_cjk}"
+}
+
 /// List form of the same bigram tokenization (used by reconstruction tests/PBT).
 priv fn cjk_bigram_list(text: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -242,6 +276,37 @@ priv fn is_single_char_term(t: QueryTerm) -> bool {
     d.len == t.text.len()
 }
 
+priv fn is_trim_punct_byte(b: u8) -> bool {
+    b == 0x2c
+        || b == 0x2e
+        || b == 0x21
+        || b == 0x3f
+        || b == 0x3b
+        || b == 0x3a
+        || b == 0x27
+        || b == 0x22
+        || b == 0x28
+        || b == 0x29
+        || b == 0x5b
+        || b == 0x5d
+        || b == 0x7b
+        || b == 0x7d
+        || b == 0x3c
+        || b == 0x3e
+}
+
+priv fn trim_latin_term_punct(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_trim_punct_byte(s.byte(start)) {
+        start += 1
+    }
+    while end > start && is_trim_punct_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
 /// Distinct query terms from a note + optional topic (used for similarity checks).
 priv fn distinct_terms(note: str, topic: Option<str>) -> Vec<QueryTerm> {
     let text = match topic {
@@ -253,10 +318,12 @@ priv fn distinct_terms(note: str, topic: Option<str>) -> Vec<QueryTerm> {
     let seen: Vec<str> = []
     for i in 0..raw.len() {
         let t = raw[i]
-        let lower = std.text.ascii_lower_str(t.text)
-        if !seen.contains(lower.clone()) {
-            seen.push(lower)
-            out.push(QueryTerm { text: std.text.ascii_lower_str(t.text), latin: t.latin, prefix: t.prefix })
+        let cleaned = if t.latin { trim_latin_term_punct(t.text) } else { t.text.clone() }
+        if cleaned.len() == 0 { continue }
+        let lower = std.text.ascii_lower_str(cleaned)
+        if !seen.contains(lower) {
+            seen.push(lower.clone())
+            out.push(QueryTerm { text: lower, latin: t.latin, prefix: t.prefix })
         }
     }
     out

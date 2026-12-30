@@ -1,5 +1,13 @@
 namespace membox
 
+priv fn t3_scalars_str(cps: [u32]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..cps.len() {
+        let _ = b.push_scalar(cps[i])
+    }
+    b.to_str() ?? ""
+}
+
 priv fn t3_input(seq: u64, scope: str, label: str, topic: Option<str>, note: str, pin: Option<bool>) -> RememberInput {
     RememberInput {
         id: make_memory_id(seq),
@@ -22,25 +30,37 @@ test "store: recall search across CJK, bilingual, LIKE fallback, scopes and host
         let db = t3_open("/db/recall.db")?
         defer bsqlite.Database.close(move db)
         let repo = "repo:r"
-        let _ = store_remember(mut db, t3_input(1, repo, "r", .Some("release-flow"), "部署分支流程必须检查测试环境", .Some(true)), 1000)?
-        let _ = store_remember(mut db, t3_input(2, repo, "r", .None, "Local tests need Postgres on port 5433.", .None), 2000)?
-        let _ = store_remember(mut db, t3_input(3, "global", "global", .Some("commit-style"), "部署分支提交信息必须是英文", .None), 3000)?
+        let note_repo_cjk = t3_scalars_str([
+            0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32, 0x6D41u32, 0x7A0Bu32, 0x5FC5u32,
+            0x987Bu32, 0x68C0u32, 0x67E5u32, 0x6D4Bu32, 0x8BD5u32, 0x73AFu32, 0x5883u32,
+        ])
+        let note_global_cjk = t3_scalars_str([
+            0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32, 0x63D0u32, 0x4EA4u32, 0x4FE1u32,
+            0x606Fu32, 0x5FC5u32, 0x987Bu32, 0x662Fu32, 0x82F1u32, 0x6587u32,
+        ])
+        let q_bushu = t3_scalars_str([0x90E8u32, 0x7F72u32])
+        let q_shu = t3_scalars_str([0x7F72u32])
+        let q_hostile_cjk = t3_scalars_str([0x90E8u32, 0x7F72u32, 0xFF08u32, 0x5206u32, 0x652Fu32, 0xFF09u32])
 
-        let two = store_recall(mut db, "部署", repo, "all", 8)?
+        let _ = store_remember(mut db, t3_input(1, repo, "r", .Some("release-flow"), note_repo_cjk, .Some(true)), 1000)?
+        let _ = store_remember(mut db, t3_input(2, repo, "r", .None, "Local tests need Postgres on port 5433.", .None), 2000)?
+        let _ = store_remember(mut db, t3_input(3, "global", "global", .Some("commit-style"), note_global_cjk, .None), 3000)?
+
+        let two = store_recall(mut db, q_bushu, repo, "all", 8)?
         assert two.len() == 2
-        let single = store_recall(mut db, "署", repo, "all", 8)?
+        let single = store_recall(mut db, q_shu, repo, "all", 8)?
         assert single.len() == 2
         let en = store_recall(mut db, "postgres", repo, "all", 8)?
         assert en.len() == 1
         assert en[0].topic is .None
-        let repo_only = store_recall(mut db, "部署", repo, "repo", 8)?
+        let repo_only = store_recall(mut db, q_bushu, repo, "repo", 8)?
         assert repo_only.len() == 1
         assert repo_only[0].scope == repo
-        let global_only = store_recall(mut db, "部署", repo, "global", 8)?
+        let global_only = store_recall(mut db, q_bushu, repo, "global", 8)?
         assert global_only.len() == 1
         assert global_only[0].scope == "global"
 
-        let inputs: Vec<str> = ["\"", "AND", "OR", "NOT", "*", "(", ")", ":", "^", "foo\"bar", "部署（分支）", "{x}", "a:b", "OR AND NOT", "   "]
+        let inputs: Vec<str> = ["\"", "AND", "OR", "NOT", "*", "(", ")", ":", "^", "foo\"bar", q_hostile_cjk, "{x}", "a:b", "OR AND NOT", "   "]
         for i in 0..inputs.len() {
             let r = try { store_recall(mut db, inputs[i], repo, "all", 8)? }
             let _ = r
@@ -182,4 +202,274 @@ test "cli: recall and target argument parsing" {
     assert tgt.json == true
     let tgt_bad = try parse_target_args([])
     assert tgt_bad is .Err(_)
+}
+
+test "store: recall scoped FTS avoids cross-repo and repo-vs-global LIMIT 64 starvation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/recall_starve.db")?
+        defer bsqlite.Database.close(move db)
+        let seq: u64 = 1
+        for i in 0..70 {
+            let _ = store_remember(
+                mut db,
+                t3_input(seq, "repo:other", "other", .None, "deploy deploy other repo item ${i}", .None),
+                1000 + i.to_i64(),
+            )?
+            seq += 1
+        }
+        for i in 0..70 {
+            let _ = store_remember(
+                mut db,
+                t3_input(seq, "repo:heavy", "heavy", .None, "deploy deploy heavy repo item ${i}", .None),
+                5000 + i.to_i64(),
+            )?
+            seq += 1
+        }
+        let _ = store_remember(
+            mut db,
+            t3_input(seq, "repo:tiny", "tiny", .Some("deploy-rule"), "deploy pipeline gate in tiny repo", .None),
+            9000,
+        )?
+        seq += 1
+        let _ = store_remember(
+            mut db,
+            t3_input(seq, "global", "global", .Some("global-deploy"), "deploy policy shared globally", .None),
+            9500,
+        )?
+
+        let tiny_only = store_recall(mut db, "deploy", "repo:tiny", "repo", 8)?
+        assert tiny_only.len() == 1
+        assert tiny_only[0].scope == "repo:tiny"
+
+        let tiny_all = store_recall(mut db, "deploy", "repo:tiny", "all", 8)?
+        assert tiny_all.len() == 2
+
+        let heavy_global = store_recall(mut db, "deploy", "repo:heavy", "global", 8)?
+        assert heavy_global.len() == 1
+        assert heavy_global[0].scope == "global"
+    }
+}
+
+test "store: single-char CJK LIKE fallback returns newest active rows beyond 64 matches" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/recall_like_order.db")?
+        defer bsqlite.Database.close(move db)
+        let phrase = t3_scalars_str([0x90E8u32, 0x7F72u32, 0x6D41u32, 0x7A0Bu32])
+        let mid_char = t3_scalars_str([0x6D41u32])
+        for i in 0..70 {
+            let ts = ((i + 1) * 1000).to_i64()
+            let _ = store_remember(
+                mut db,
+                t3_input(i + 1, "repo:r", "r", .None, "${phrase} step ${i}", .None),
+                ts,
+            )?
+        }
+        let hits = store_recall(mut db, mid_char, "repo:r", "repo", 5)?
+        assert hits.len() == 5
+        assert hits[0].created_at == 70_000
+        assert hits[1].created_at == 69_000
+        assert hits[2].created_at == 68_000
+        assert hits[3].created_at == 67_000
+        assert hits[4].created_at == 66_000
+    }
+}
+
+test "store: mixed CJK and English or digits without spaces recall English and numeric terms" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/recall_mixed.db")?
+        defer bsqlite.Database.close(move db)
+        let pre = t3_scalars_str([
+            0x672Cu32, 0x5730u32, 0x6D4Bu32, 0x8BD5u32,
+            0x9700u32, 0x8981u32, 0x542Fu32, 0x52A8u32,
+        ])
+        let mid = t3_scalars_str([0x670Du32, 0x52A1u32, 0x5E76u32, 0x68C0u32, 0x67E5u32])
+        let suf = t3_scalars_str([0x7AEFu32, 0x53E3u32])
+        let note1 = "${pre}Postgres${mid}5433${suf}"
+        let note2 = "deploy${suf}branch"
+        let _ = store_remember(mut db, t3_input(1, "repo:r", "r", .None, note1, .None), 1000)?
+        let _ = store_remember(mut db, t3_input(2, "repo:r", "r", .None, note2, .None), 2000)?
+
+        let r_pg = store_recall(mut db, "Postgres", "repo:r", "all", 8)?
+        assert r_pg.len() == 1
+        assert r_pg[0].id == make_memory_id(1)
+
+        let r_port = store_recall(mut db, "5433", "repo:r", "all", 8)?
+        assert r_port.len() == 1
+        assert r_port[0].id == make_memory_id(1)
+
+        let r_dep = store_recall(mut db, "deploy", "repo:r", "all", 8)?
+        assert r_dep.len() == 1
+        assert r_dep[0].id == make_memory_id(2)
+
+        let r_br = store_recall(mut db, "branch", "repo:r", "all", 8)?
+        assert r_br.len() == 1
+        assert r_br[0].id == make_memory_id(2)
+
+        let r_cjk = store_recall(mut db, suf, "repo:r", "all", 8)?
+        assert r_cjk.len() == 2
+    }
+}
+
+test "store: forget rejects superseded historical row id without mutating terminal status" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/forget_superseded.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = store_remember(mut db, t3_input(1, "repo:r", "r", .Some("deploy-branch"), "Deploy v1.", .None), 1000)?
+        let _ = store_remember(mut db, t3_input(2, "repo:r", "r", .Some("deploy-branch"), "Deploy v2.", .None), 2000)?
+
+        let f_sup = store_forget(mut db, make_memory_id(1), "repo:r", "r", 3000)?
+        assert f_sup is .None
+
+        let hist = store_history(mut db, "deploy-branch", "repo:r", "r", 4000)
+        let chain = match hist { .Some(v) => v, .None => [] }
+        assert chain.len() == 2
+        assert chain[0].id == make_memory_id(1)
+        assert chain[0].status == "superseded"
+        assert chain[1].id == make_memory_id(2)
+        assert chain[1].status == "active"
+    }
+}
+
+test "store: remember preserves supersedes_id after forgotten topic and across retry or pin update" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/remember_supersedes.db")?
+        defer bsqlite.Database.close(move db)
+        let r1 = store_remember(mut db, t3_input(1, "repo:r", "r", .Some("deploy-branch"), "Deploy from main.", .None), 1000)?
+        assert r1.supersedes_id is .None
+        let _ = store_forget(mut db, "deploy-branch", "repo:r", "r", 1500)?
+
+        // Re-remembering a previously forgotten topic links supersedes_id to the forgotten row.
+        let r2 = store_remember(mut db, t3_input(2, "repo:r", "r", .Some("deploy-branch"), "Deploy from release.", .None), 2000)?
+        assert r2.supersedes_id == .Some(make_memory_id(1))
+        assert r2.superseded_id is .None
+
+        // Evolving the active topic links supersedes_id and superseded_id to r2.
+        let r3 = store_remember(mut db, t3_input(3, "repo:r", "r", .Some("deploy-branch"), "Deploy after green CI.", .None), 3000)?
+        assert r3.supersedes_id == .Some(make_memory_id(2))
+        assert r3.superseded_id == .Some(make_memory_id(2))
+
+        // Idempotent retry (.Unchanged) preserves existing supersedes_id.
+        let r4 = store_remember(mut db, t3_input(4, "repo:r", "r", .Some("deploy-branch"), "Deploy after green CI.", .None), 4000)?
+        assert r4.unchanged == true
+        assert r4.id == make_memory_id(3)
+        assert r4.supersedes_id == .Some(make_memory_id(2))
+        assert r4.superseded_id is .None
+
+        // In-place pin update (.PinUpdate) preserves existing supersedes_id.
+        let r5 = store_remember(mut db, t3_input(5, "repo:r", "r", .Some("deploy-branch"), "Deploy after green CI.", .Some(true)), 5000)?
+        assert r5.unchanged == false
+        assert r5.pinned == true
+        assert r5.id == make_memory_id(3)
+        assert r5.supersedes_id == .Some(make_memory_id(2))
+        assert r5.superseded_id is .None
+    }
+}
+
+test "store: forget and history resolve valid mb_ prefixed topic names when no id matches" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/mb_topic.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = store_remember(mut db, t3_input(1, "repo:r", "r", .Some("mb_parser"), "Parser v1.", .None), 1000)?
+        let _ = store_remember(mut db, t3_input(2, "repo:r", "r", .Some("mb_parser"), "Parser v2.", .None), 2000)?
+
+        let hist = store_history(mut db, "mb_parser", "repo:r", "r", 3000)
+        let chain = match hist { .Some(v) => v, .None => [] }
+        assert chain.len() == 2
+        assert chain[1].id == make_memory_id(2)
+
+        let f = store_forget(mut db, "mb_parser", "repo:r", "r", 4000)?
+        assert (match f { .Some(o) => o.id, .None => "" }) == make_memory_id(2)
+
+        let miss = store_forget(mut db, "mb_missing_topic", "repo:r", "r", 5000)?
+        assert miss is .None
+    }
+}
+
+test "store: target resolution trims whitespace and case-folds topic targets" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/target_norm.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = store_remember(mut db, t3_input(1, "repo:r", "r", .Some("deploy-branch"), "Deploy from release.", .Some(true)), 1000)?
+
+        let hist_padded = store_history(mut db, "  Deploy-Branch  ", "repo:r", "r", 2000)
+        assert (match hist_padded { .Some(v) => v.len(), .None => 0 }) == 1
+
+        let hist_num = store_history(mut db, " 1 ", "repo:r", "r", 2000)
+        assert (match hist_num { .Some(v) => v[0].id.clone(), .None => "" }) == make_memory_id(1)
+
+        let f_upper = store_forget(mut db, " DEPLOY-BRANCH ", "repo:r", "r", 3000)?
+        assert (match f_upper { .Some(o) => o.id, .None => "" }) == make_memory_id(1)
+
+        let f_repeat = store_forget(mut db, "Deploy-Branch", "repo:r", "r", 3500)?
+        assert (match f_repeat { .Some(o) => o.unchanged, .None => false }) == true
+
+        let f_blank = store_forget(mut db, "   ", "repo:r", "r", 4000)?
+        assert f_blank is .None
+    }
+}
+
+test "search: similarity_ratio and hints strip sentence punctuation while keeping internal punctuation" {
+    let terms = distinct_terms("Deploy, release, branch, green, checks!", .None)
+    let ratio = similarity_ratio(terms.view_of(), "Deploy from release branch after green checks")
+    assert ratio == 1.0
+
+    let terms_inner = distinct_terms("See (v0.1): 'deploy-branch', [src/store.blood]!", .None)
+    assert similarity_ratio(terms_inner.view_of(), "see v0.1 deploy-branch src/store.blood") == 1.0
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/sim_punct.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = store_remember(
+            mut db,
+            t3_input(1, "repo:a", "a", .Some("deploy-branch"), "Deploy from release branch after green checks", .None),
+            1000,
+        )?
+        let r = store_remember(
+            mut db,
+            t3_input(2, "repo:a", "a", .None, "Deploy, release, branch, green, checks!", .None),
+            2000,
+        )?
+        assert r.similar_topics.len() >= 1
+        assert r.similar_topics[0].topic == .Some("deploy-branch")
+    }
+}
+
+test "search: fts_cjk_and_mixed_tokens preserves cjk_bigrams and separates script boundaries" {
+    let pre = t3_scalars_str([0x542Fu32, 0x52A8u32])
+    let mid = t3_scalars_str([0x670Du32, 0x52A1u32])
+    let suf = t3_scalars_str([0x7AEFu32, 0x53E3u32])
+    assert cjk_bigrams("deploy${suf}branch") == suf
+    let mixed = fts_cjk_and_mixed_tokens("${pre}Postgres${mid}5433${suf}")
+    assert mixed == "${pre} ${mid} ${suf} Postgres 5433"
+    assert fts_cjk_and_mixed_tokens("deploy${suf}branch") == "${suf} deploy branch"
+    assert fts_cjk_and_mixed_tokens(suf) == suf
+}
+
+test "store: effective_repo_label disambiguates duplicate repo basenames with parent dir" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/repo_labels.db")?
+        defer bsqlite.Database.close(move db)
+
+        // No collision yet (and suffix-similar 'my-demo' must not collide with 'demo').
+        let _ = store_remember(mut db, t3_input(1, "repo:mydemo", "my-demo", .None, "Other project.", .None), 1000)?
+        let _ = store_remember(mut db, t3_input(2, "global", "global", .None, "Global rule.", .None), 1500)?
+        assert effective_repo_label(mut db, "repo:alpha", "demo", "/work/alpha/demo") == "demo"
+        assert effective_repo_label(mut db, "global", "global", "/work/alpha/demo") == "global"
+
+        // First 'demo' repo stores base label 'demo'; same repo still sees 'demo'.
+        let _ = store_remember(mut db, t3_input(3, "repo:alpha", "demo", .None, "Alpha note.", .None), 2000)?
+        assert effective_repo_label(mut db, "repo:alpha", "demo", "/work/alpha/demo") == "demo"
+
+        // Distinct repo with same base_label 'demo' gets 'beta/demo'.
+        let beta_lbl = effective_repo_label(mut db, "repo:beta", "demo", "/work/beta/demo")
+        assert beta_lbl == "beta/demo"
+        let _ = store_remember(mut db, t3_input(4, "repo:beta", beta_lbl, .None, "Beta note.", .None), 3000)?
+
+        // Now alpha also sees collision against 'beta/demo' via '%/demo' and gets 'alpha/demo'.
+        assert effective_repo_label(mut db, "repo:alpha", "demo", "/work/alpha/demo") == "alpha/demo"
+
+        // Root-level or parentless repo_root falls back cleanly to base_label.
+        assert effective_repo_label(mut db, "repo:root", "demo", "/demo") == "demo"
+        assert effective_repo_label(mut db, "repo:rel", "demo", "demo") == "demo"
+    }
 }
