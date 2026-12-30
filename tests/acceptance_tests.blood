@@ -1,0 +1,616 @@
+namespace membox
+
+// ---------------------------------------------------------------------------
+// End-to-end Blood-level integration & acceptance suite (PRD 14.1 - 14.4).
+//
+// Exercises integrated CLI (`cli_run`), MCP (`cli_run(["mcp", ...])` and
+// `mcp_handle_*`), `connect`, and worktree/duplicate-repo scope isolation on
+// isolated `MemFs` and `TempDir` filesystems. Strictly ASCII source.
+// ---------------------------------------------------------------------------
+
+priv struct AccRun {
+    code: u8
+    out: str
+    err: str
+    lines: Vec<str>
+}
+
+priv layer AccRandom(seed: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn acc_scalars_str(cps: [u32]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..cps.len() {
+        let _ = b.push_scalar(cps[i])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn acc_nonempty_lines(out: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if out.len() == 0 {
+        return lines
+    }
+    let raw = out.lines()
+    for i in 0..raw.len() {
+        let ln = raw.get_cloned(i) ?? ""
+        if ln.len() > 0 {
+            lines.push(ln)
+        }
+    }
+    lines
+}
+
+priv fn acc_seed_memfs_repo(name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(".git")?
+    let cfg = "[remote \"origin\"]\nurl = https://github.com/acme/${name}.git\n"
+    std.sys.Fs.write(".git/config", std.bytes.of_str(cfg))?
+}
+
+priv fn acc_run_cli(args: Vec<str>, seed: u64) -> AccRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture, AccRandom(seed) } {
+        let code = cli_run(args)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        let lines = acc_nonempty_lines(out)
+        AccRun { code, out, err, lines }
+    }
+}
+
+priv fn acc_run_mcp(args: Vec<str>, stdin_lines: Vec<str>, seed: u64) -> AccRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture, AccRandom(seed) } {
+        let feed = ""
+        for i in 0..stdin_lines.len() {
+            feed.push(stdin_lines[i])
+            feed.push("\n")
+        }
+        if feed.len() > 0 {
+            std.sys.Stdio.Capture.feed_text(feed)
+        }
+        let code = cli_run(args)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        let lines = acc_nonempty_lines(out)
+        AccRun { code, out, err, lines }
+    }
+}
+
+priv fn acc_mcp_init(id: i64, proto: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"initialize\",\"params\":{\"protocolVersion\":${json_quote(proto)},\"capabilities\":{},\"clientInfo\":{\"name\":\"acc-client\",\"version\":\"0.1.0\"}}}"
+}
+
+priv fn acc_mcp_inited() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+}
+
+priv fn acc_mcp_call(id: i64, tool: str, args_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":${json_quote(tool)},\"arguments\":${args_json}}}"
+}
+
+priv fn acc_parse_jsonrpc(line: str) -> std.json.Value fails { std.json.Bad } {
+    let v = std.json.Value.parse(line)?
+    assert (v.get_view("jsonrpc") is .Some(jv)) && (jv.as_str() == .Some("2.0"))
+    v
+}
+
+priv fn acc_has_internal_repo_hash(text: str) -> bool {
+    if text.len() < 21 {
+        return false
+    }
+    let limit = text.len() - 20
+    for i in 0..limit {
+        if text.byte(i) == 0x72
+            && text.byte(i + 1) == 0x65
+            && text.byte(i + 2) == 0x70
+            && text.byte(i + 3) == 0x6f
+            && text.byte(i + 4) == 0x3a
+        {
+            let all_hex = true
+            for k in 0..16 {
+                let b = text.byte(i + 5 + k)
+                let is_digit = b >= 0x30 && b <= 0x39
+                let is_hex = b >= 0x61 && b <= 0x66
+                if !is_digit && !is_hex {
+                    all_hex = false
+                }
+            }
+            if all_hex {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn acc_write_file_mode(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, mode)?
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd)?
+    match write_res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+test "acceptance: zero-config cold start auto-creates nested DB directory and exits 0" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        acc_seed_memfs_repo("membox")?
+        std.sys.Env.Test.set("HOME", "/home/cold-user")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        std.sys.Env.Test.unset("MEMBOX_DB")
+
+        let default_dir = "/home/cold-user/.local/share/membox"
+        let default_db = "/home/cold-user/.local/share/membox/membox.db"
+        assert !(std.sys.Fs.exists(default_dir)?)
+        assert !(std.sys.Fs.exists(default_db)?)
+
+        let bare = acc_run_cli([], 1)?
+        assert bare.code == 0
+        assert bare.err == ""
+        assert bare.out.contains("membox  repo: membox  +  global\n")
+        assert std.sys.Fs.exists(default_dir)?
+        assert std.sys.Fs.exists(default_db)?
+
+        let db = open_for_read(default_db)?
+        defer bsqlite.Database.close(move db)
+        assert schema_ready(mut db)
+    }
+
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("membox-acc-cold")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let nested_dir = "${root}/deep/nested/store"
+        let nested_db = "${nested_dir}/membox.db"
+        assert !(std.sys.Fs.exists(nested_dir)?)
+
+        std.sys.Env.Test.set("HOME", "${root}/fake-home")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        std.sys.Env.Test.set("MEMBOX_DB", nested_db)
+
+        let bare = acc_run_cli([], 2)?
+        assert bare.code == 0
+        assert bare.err == ""
+        assert std.sys.Fs.exists(nested_dir)?
+        assert std.sys.Fs.exists(nested_db)?
+
+        let dir_st = std.sys.Fs.lstat(nested_dir)?
+        let db_st = std.sys.Fs.lstat(nested_db)?
+        assert (dir_st.mode & 0o777) == 0o700
+        assert (db_st.mode & 0o777) == 0o600
+
+        let js_run = acc_run_cli(["--json"], 3)?
+        assert js_run.code == 0
+        let parsed = std.json.Value.parse(js_run.out)?
+        assert parsed.get("ok")?.as_bool() == .Some(true)
+        assert parsed.get("command")?.as_str() == .Some("membox")
+        assert parsed.get("data")?.get("items")?.len() == 0
+    }
+}
+
+test "acceptance: CLI and MCP cross-visibility, CJK recall, forget targets and history chains" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        acc_seed_memfs_repo("demo")?
+        std.sys.Env.Test.set("HOME", "/home/cross-tester")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        std.sys.Env.Test.unset("MEMBOX_DB")
+        std.sys.Env.Test.set("MEMBOX_AGENT", "opencode")
+
+        // "bu shu fen zhi liu cheng bi xu jian cha" (10 CJK chars)
+        let cjk_phrase = acc_scalars_str([
+            0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32, 0x6D41u32,
+            0x7A0Bu32, 0x5FC5u32, 0x987Bu32, 0x68C0u32, 0x67E5u32,
+        ])
+        let cjk_mid2 = acc_scalars_str([0x6D41u32, 0x7A0Bu32])
+
+        // 1. Seed repo + global memories via CLI remember (pinned, bilingual CJK, global pinned).
+        let c1 = acc_run_cli([
+            "remember", "Tag releases only from main after CI is green.",
+            "--topic", "release-process", "--pin", "--agent", "opencode", "--json",
+        ], 101)?
+        assert c1.code == 0
+        let id_release = std.json.Value.parse(c1.out)?.get("data")?.get("id")?.as_str() ?? ""
+        assert id_release.starts_with("mb_")
+
+        let c2 = acc_run_cli([
+            "remember", "Check ${cjk_phrase} on Postgres 5433.",
+            "--topic", "test-env", "--agent", "claude-code", "--json",
+        ], 102)?
+        assert c2.code == 0
+        let id_cjk = std.json.Value.parse(c2.out)?.get("data")?.get("id")?.as_str() ?? ""
+
+        let c3 = acc_run_cli([
+            "remember", "Write commit messages in English.",
+            "--topic", "commit-style", "--global", "--pin", "--agent", "codex", "--json",
+        ], 103)?
+        assert c3.code == 0
+        let id_global = std.json.Value.parse(c3.out)?.get("data")?.get("id")?.as_str() ?? ""
+
+        // 2. Verify immediate MCP visibility (`brief` and `recall`) and write back via MCP `remember`.
+        std.sys.Env.Test.set("MEMBOX_AGENT", "cursor")
+        let mcp_reqs: Vec<str> = [
+            acc_mcp_init(1, "2025-11-25"),
+            acc_mcp_inited(),
+            acc_mcp_call(2, "brief", "{}"),
+            acc_mcp_call(3, "recall", "{\"query\":\"\\u6d41\\u7a0b\"}"),
+            acc_mcp_call(4, "recall", "{\"query\":\"postgres\"}"),
+            acc_mcp_call(5, "recall", "{\"query\":\"english\",\"scope\":\"global\"}"),
+            acc_mcp_call(6, "remember", "{\"note\":\"Deploy from main.\",\"topic\":\"deploy-branch\"}"),
+            acc_mcp_call(7, "remember", "{\"note\":\"Deploy from the release branch only.\",\"topic\":\"deploy-branch\"}"),
+            acc_mcp_call(8, "remember", "{\"note\":\"Loose note written from MCP.\"}"),
+        ]
+        let m1 = acc_run_mcp(["mcp"], mcp_reqs, 201)?
+        assert m1.code == 0
+        assert m1.err == ""
+        assert m1.lines.len() == 8
+
+        let sc_brief = acc_parse_jsonrpc(m1.lines[1])?.get("result")?.get("structuredContent")?
+        assert sc_brief.get("repo")?.as_str() == .Some("demo")
+        let b_items = sc_brief.get("items")?
+        assert b_items.len() == 3
+        assert (b_items.at(0)?.get("id")?.as_str() ?? "") == id_release
+        assert (b_items.at(1)?.get("id")?.as_str() ?? "") == id_global
+        assert (b_items.at(2)?.get("id")?.as_str() ?? "") == id_cjk
+
+        let sc_rec_cjk = acc_parse_jsonrpc(m1.lines[2])?.get("result")?.get("structuredContent")?
+        assert sc_rec_cjk.get("results")?.len() == 1
+        assert (sc_rec_cjk.get("results")?.at(0)?.get("id")?.as_str() ?? "") == id_cjk
+
+        let sc_rec_pg = acc_parse_jsonrpc(m1.lines[3])?.get("result")?.get("structuredContent")?
+        assert sc_rec_pg.get("results")?.len() == 1
+        assert (sc_rec_pg.get("results")?.at(0)?.get("id")?.as_str() ?? "") == id_cjk
+
+        let sc_rec_gl = acc_parse_jsonrpc(m1.lines[4])?.get("result")?.get("structuredContent")?
+        assert sc_rec_gl.get("results")?.len() == 1
+        assert (sc_rec_gl.get("results")?.at(0)?.get("id")?.as_str() ?? "") == id_global
+
+        let id_dep_v1 = acc_parse_jsonrpc(m1.lines[5])?.get("result")?.get("structuredContent")?.get("id")?.as_str() ?? ""
+        let sc_dep_v2 = acc_parse_jsonrpc(m1.lines[6])?.get("result")?.get("structuredContent")?
+        let id_dep_v2 = sc_dep_v2.get("id")?.as_str() ?? ""
+        assert (sc_dep_v2.get("supersedes_id")?.as_str() ?? "") == id_dep_v1
+        let id_loose = acc_parse_jsonrpc(m1.lines[7])?.get("result")?.get("structuredContent")?.get("id")?.as_str() ?? ""
+
+        // 3. Verify immediate CLI visibility of MCP writes (human output clean of mb_ IDs and repo:<hash>).
+        let cli_brief_human = acc_run_cli([], 301)?
+        assert cli_brief_human.code == 0
+        assert cli_brief_human.out.contains("Deploy from the release branch only.")
+        assert !cli_brief_human.out.contains("Deploy from main.")
+        assert cli_brief_human.out.contains("Loose note written from MCP.")
+        assert !cli_brief_human.out.contains("mb_")
+        assert !acc_has_internal_repo_hash(cli_brief_human.out)
+
+        let cli_rec_human = acc_run_cli(["recall", "release"], 302)?
+        assert cli_rec_human.code == 0
+        assert cli_rec_human.out.contains("release-process")
+        assert cli_rec_human.out.contains("deploy-branch")
+        assert !cli_rec_human.out.contains("mb_")
+        assert !acc_has_internal_repo_hash(cli_rec_human.out)
+
+        let cli_rec_cjk = acc_run_cli(["recall", cjk_mid2, "--json"], 303)?
+        assert cli_rec_cjk.code == 0
+        let rec_cjk_arr = std.json.Value.parse(cli_rec_cjk.out)?.get("data")?.get("results")?
+        assert rec_cjk_arr.len() == 1
+        assert (rec_cjk_arr.at(0)?.get("id")?.as_str() ?? "") == id_cjk
+
+        // Evolve deploy-branch a 3rd time via CLI so chain has 3 versions across MCP + CLI.
+        let c_dep_v3 = acc_run_cli([
+            "remember", "Deploy from release after smoke checks.",
+            "--topic", "deploy-branch", "--agent", "opencode", "--json",
+        ], 304)?
+        assert c_dep_v3.code == 0
+        let id_dep_v3 = std.json.Value.parse(c_dep_v3.out)?.get("data")?.get("id")?.as_str() ?? ""
+
+        // Locate deploy-branch's 1-based list number in current brief and verify history by number, topic, and id.
+        let brief_js = acc_run_cli(["--json"], 305)?
+        assert brief_js.code == 0
+        let cur_items = std.json.Value.parse(brief_js.out)?.get("data")?.get("items")?
+        let dep_num: u64 = 0
+        for bi in 0..cur_items.len() {
+            if (cur_items.at(bi)?.get("id")?.as_str() ?? "") == id_dep_v3 {
+                dep_num = cur_items.at(bi)?.get("n")?.as_u64() ?? 0
+            }
+        }
+        assert dep_num > 0
+
+        let hist_num = acc_run_cli(["history", "${dep_num}", "--json"], 306)?
+        assert hist_num.code == 0
+        let hist_num_items = std.json.Value.parse(hist_num.out)?.get("data")?.get("items")?
+        assert hist_num_items.len() == 3
+        assert (hist_num_items.at(0)?.get("id")?.as_str() ?? "") == id_dep_v1
+        assert (hist_num_items.at(1)?.get("id")?.as_str() ?? "") == id_dep_v2
+        assert (hist_num_items.at(2)?.get("id")?.as_str() ?? "") == id_dep_v3
+
+        // 4. Cross-surface forget by topic (CLI then repeat in MCP), list number 1 (MCP), mb_ id (CLI + repeat), and missing targets.
+        let f_cli_topic = acc_run_cli(["forget", "deploy-branch", "--json"], 307)?
+        assert f_cli_topic.code == 0
+        let f_cli_topic_data = std.json.Value.parse(f_cli_topic.out)?.get("data")?
+        assert (f_cli_topic_data.get("id")?.as_str() ?? "") == id_dep_v3
+        assert f_cli_topic_data.get("unchanged")?.as_bool() == .Some(false)
+
+        let mcp_forget_reqs: Vec<str> = [
+            acc_mcp_init(1, "2025-11-25"),
+            acc_mcp_inited(),
+            acc_mcp_call(2, "forget", "{\"target\":\"deploy-branch\"}"),
+            acc_mcp_call(3, "forget", "{\"target\":\"1\"}"),
+            acc_mcp_call(4, "forget", "{\"target\":\"no-such-target\"}"),
+        ]
+        let m2 = acc_run_mcp(["mcp"], mcp_forget_reqs, 401)?
+        assert m2.code == 0
+        assert m2.lines.len() == 4
+        let mf_repeat = acc_parse_jsonrpc(m2.lines[1])?.get("result")?.get("structuredContent")?
+        assert (mf_repeat.get("id")?.as_str() ?? "") == id_dep_v3
+        assert mf_repeat.get("unchanged")?.as_bool() == .Some(true)
+
+        let mf_num1 = acc_parse_jsonrpc(m2.lines[2])?.get("result")?.get("structuredContent")?
+        assert (mf_num1.get("id")?.as_str() ?? "") == id_release
+        assert mf_num1.get("unchanged")?.as_bool() == .Some(false)
+
+        let mf_miss_res = acc_parse_jsonrpc(m2.lines[3])?.get("result")?
+        assert mf_miss_res.get("isError")?.as_bool() == .Some(true)
+
+        let f_cli_id = acc_run_cli(["forget", id_loose.clone(), "--json"], 308)?
+        assert f_cli_id.code == 0
+        assert std.json.Value.parse(f_cli_id.out)?.get("data")?.get("unchanged")?.as_bool() == .Some(false)
+        let f_cli_id2 = acc_run_cli(["forget", id_loose, "--json"], 309)?
+        assert f_cli_id2.code == 0
+        assert std.json.Value.parse(f_cli_id2.out)?.get("data")?.get("unchanged")?.as_bool() == .Some(true)
+
+        let f_cli_miss = acc_run_cli(["forget", "no-such-target", "--json"], 310)?
+        assert f_cli_miss.code == 3
+        assert std.json.Value.parse(f_cli_miss.out)?.get("error")?.get("code")?.as_str() == .Some("not_found")
+        let h_cli_miss = acc_run_cli(["history", "no-such-target"], 311)?
+        assert h_cli_miss.code == 3
+
+        // 5. History after soft-delete preserves the full superseded -> superseded -> forgotten chain.
+        let hist_topic = acc_run_cli(["history", "deploy-branch", "--json"], 312)?
+        assert hist_topic.code == 0
+        let chain = std.json.Value.parse(hist_topic.out)?.get("data")?.get("items")?
+        assert chain.len() == 3
+        assert (chain.at(0)?.get("id")?.as_str() ?? "") == id_dep_v1
+        assert chain.at(0)?.get("status")?.as_str() == .Some("superseded")
+        assert chain.at(0)?.get("supersedes_id")?.is_null() == true
+        assert (chain.at(1)?.get("id")?.as_str() ?? "") == id_dep_v2
+        assert chain.at(1)?.get("status")?.as_str() == .Some("superseded")
+        assert (chain.at(1)?.get("supersedes_id")?.as_str() ?? "") == id_dep_v1
+        assert (chain.at(2)?.get("id")?.as_str() ?? "") == id_dep_v3
+        assert chain.at(2)?.get("status")?.as_str() == .Some("forgotten")
+        assert (chain.at(2)?.get("supersedes_id")?.as_str() ?? "") == id_dep_v2
+
+        let hist_id = acc_run_cli(["history", id_dep_v3, "--json"], 313)?
+        assert hist_id.code == 0
+        assert std.json.Value.parse(hist_id.out)?.get("data")?.get("items")?.len() == 3
+    }
+}
+
+test "acceptance: early pinned rule survives 40 newer loose notes at #1 in CLI and MCP brief" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        acc_seed_memfs_repo("membox")?
+        std.sys.Env.Test.set("HOME", "/home/prio-tester")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        std.sys.Env.Test.unset("MEMBOX_DB")
+
+        let pinned_note = "Never use C FFI or touch holdout tests under any circumstance."
+        let r0 = acc_run_cli([
+            "remember", pinned_note.clone(), "--topic", "core-guardrail", "--pin", "--agent", "opencode", "--json",
+        ], 500)?
+        assert r0.code == 0
+        let pinned_id = std.json.Value.parse(r0.out)?.get("data")?.get("id")?.as_str() ?? ""
+
+        for i in 0..40 {
+            let note = "Recent loose session note number ${i} recording routine local build observation and scratch detail."
+            let ri = acc_run_cli(["remember", note, "--agent", "codex"], 501 + i)?
+            assert ri.code == 0
+        }
+
+        // Bare CLI human brief
+        let cli_human = acc_run_cli([], 600)?
+        assert cli_human.code == 0
+        assert cli_human.out.len() <= 4096
+        assert cli_human.out.contains("#1 * core-guardrail")
+        assert cli_human.out.contains(pinned_note)
+        assert cli_human.out.contains("more, use recall)")
+        assert cli_human.out.contains("Topics in use: core-guardrail")
+
+        // CLI JSON brief
+        let cli_js = acc_run_cli(["--json"], 601)?
+        assert cli_js.code == 0
+        let cdata = std.json.Value.parse(cli_js.out)?.get("data")?
+        assert (cdata.get("bytes")?.as_u64() ?? 9999) <= 4096
+        assert (cdata.get("omitted")?.as_u64() ?? 0) >= 11
+        let cfirst = cdata.get("items")?.at(0)?
+        assert cfirst.get("n")?.as_u64() == .Some(1)
+        assert (cfirst.get("id")?.as_str() ?? "") == pinned_id
+        assert cfirst.get("topic")?.as_str() == .Some("core-guardrail")
+        assert cfirst.get("pinned")?.as_bool() == .Some(true)
+
+        // MCP brief with default budget
+        let m = acc_run_mcp(["mcp"], [
+            acc_mcp_init(1, "2025-11-25"),
+            acc_mcp_inited(),
+            acc_mcp_call(2, "brief", "{}"),
+        ], 602)?
+        assert m.code == 0
+        assert m.lines.len() == 2
+        let mres = acc_parse_jsonrpc(m.lines[1])?.get("result")?
+        let mtxt = mres.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let msc = mres.get("structuredContent")?
+        assert mtxt.len() <= 4096
+        assert msc.get("bytes")?.as_u64() == .Some(mtxt.len())
+        assert mtxt == cli_human.out
+        let mfirst = msc.get("items")?.at(0)?
+        assert mfirst.get("n")?.as_u64() == .Some(1)
+        assert (mfirst.get("id")?.as_str() ?? "") == pinned_id
+        assert mfirst.get("pinned")?.as_bool() == .Some(true)
+    }
+}
+
+test "acceptance: TempDir worktree shares repo scope while duplicate-named repo stays isolated" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        let tmp = std.r#test.TempDir.with_prefix("membox-acc-wt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // Main repo alpha/demo + linked worktree alpha/demo-wt (.git file + commondir) + nested subdir
+        let main_repo = "${root}/alpha/demo"
+        let wt_repo = "${root}/alpha/demo-wt"
+        let wt_subdir = "${wt_repo}/src/nested"
+        std.sys.Fs.make_dir_all("${main_repo}/.git/worktrees/demo-wt")?
+        std.sys.Fs.make_dir_all(wt_subdir)?
+        std.sys.Fs.write(
+            "${main_repo}/.git/config",
+            std.bytes.of_str("[remote \"origin\"]\nurl = https://github.com/alpha/demo.git\n"),
+        )?
+        std.sys.Fs.write("${main_repo}/.git/worktrees/demo-wt/commondir", std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write("${wt_repo}/.git", std.bytes.of_str("gitdir: ${main_repo}/.git/worktrees/demo-wt\n"))?
+
+        // Separate distinct repo with the exact same basename and origin repo name "demo"
+        let dup_repo = "${root}/beta/demo"
+        std.sys.Fs.make_dir_all("${dup_repo}/.git")?
+        std.sys.Fs.write(
+            "${dup_repo}/.git/config",
+            std.bytes.of_str("[remote \"origin\"]\nurl = https://github.com/beta/demo.git\n"),
+        )?
+
+        let main_info = detect_scope_at(main_repo)?
+        let wt_info = detect_scope_at(wt_repo)?
+        let wt_sub_info = detect_scope_at(wt_subdir)?
+        let dup_info = detect_scope_at(dup_repo)?
+
+        assert !main_info.is_worktree
+        assert wt_info.is_worktree
+        assert wt_sub_info.is_worktree
+        assert main_info.scope == wt_info.scope
+        assert main_info.scope == wt_sub_info.scope
+        assert main_info.scope_label == "demo"
+        assert wt_info.scope_label == "demo"
+        assert wt_sub_info.scope_label == "demo"
+        assert dup_info.scope_label == "demo"
+        assert dup_info.scope != main_info.scope
+
+        let db_path = "${root}/shared/membox.db"
+        std.sys.Env.Test.set("HOME", "${root}/home")
+        std.sys.Env.Test.set("MEMBOX_AGENT", "opencode")
+
+        provide { AccRandom(701) } {
+            let r_main = mcp_handle_remember(
+                "{\"note\":\"Alpha architecture uses event sourcing.\",\"topic\":\"arch-style\",\"pin\":true}",
+                db_path,
+                main_info,
+            )
+            assert !r_main.is_error()
+        }
+        provide { AccRandom(702) } {
+            let r_glob = mcp_handle_remember(
+                "{\"note\":\"Global English commit rule.\",\"topic\":\"commit-lang\",\"scope\":\"global\"}",
+                db_path,
+                main_info,
+            )
+            assert !r_glob.is_error()
+        }
+        provide { AccRandom(703) } {
+            let r_dup = mcp_handle_remember(
+                "{\"note\":\"Beta architecture uses monolith CRUD.\",\"topic\":\"arch-style\",\"pin\":true}",
+                db_path,
+                dup_info,
+            )
+            assert !r_dup.is_error()
+        }
+
+        // Worktree sees Alpha's repo memory + global memory, never Beta's duplicate-named repo memory.
+        let wt_brief = mcp_handle_brief("{}", db_path, wt_sub_info)
+        assert !wt_brief.is_error()
+        let wt_rec = mcp_handle_recall("{\"query\":\"architecture\"}", db_path, wt_info)
+        assert !wt_rec.is_error()
+        let db = open_for_read(db_path)?
+        defer bsqlite.Database.close(move db)
+        let wt_rows = brief_rows(mut db, wt_info.scope)?
+        assert wt_rows.len() == 2
+        assert wt_rows[0].note == "Alpha architecture uses event sourcing."
+        assert wt_rows[1].note == "Global English commit rule."
+
+        let dup_rows = brief_rows(mut db, dup_info.scope)?
+        assert dup_rows.len() == 2
+        assert dup_rows[0].note == "Beta architecture uses monolith CRUD."
+        assert dup_rows[1].note == "Global English commit rule."
+
+        // Evolving topic from linked worktree updates main repo's active view while Beta stays untouched.
+        provide { AccRandom(704) } {
+            let r_evolve = mcp_handle_remember(
+                "{\"note\":\"Alpha architecture evolved in linked worktree.\",\"topic\":\"arch-style\"}",
+                db_path,
+                wt_info,
+            )
+            assert !r_evolve.is_error()
+        }
+        let main_rows_after = brief_rows(mut db, main_info.scope)?
+        assert main_rows_after.len() == 2
+        assert main_rows_after[0].note == "Alpha architecture evolved in linked worktree."
+        assert main_rows_after[0].depth == 1
+        assert main_rows_after[0].pinned
+        let dup_rows_after = brief_rows(mut db, dup_info.scope)?
+        assert dup_rows_after[0].note == "Beta architecture uses monolith CRUD."
+    }
+}
+
+test "acceptance: cli connect dry-run and idempotent --yes setup coexist with store workflow" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("membox-acc-connect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let home = "${root}/home"
+        let bin = "${root}/empty-bin"
+        let db_path = "${root}/data/membox.db"
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.make_dir_all("${home}/.cursor")?
+
+        let claude_cfg = "${home}/.claude.json"
+        let claude_md = "${home}/.claude/CLAUDE.md"
+        let codex_cfg = "${home}/.codex/config.toml"
+        let claude_init = "{\n  \"userID\": \"keep-123\",\n  \"mcpServers\": {}\n}\n"
+        let magpie_md = "<!-- magpie:begin -->\nmanaged rules\n<!-- magpie:end -->\n"
+        let codex_init = "# codex comment\nmodel = \"o3\"\n"
+        acc_write_file_mode(claude_cfg, claude_init, 0o600)?
+        acc_write_file_mode(claude_md, magpie_md, 0o644)?
+        acc_write_file_mode(codex_cfg, codex_init, 0o644)?
+
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("PATH", bin)
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.unset("OPENCODE_CONFIG")
+        std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
+        std.sys.Env.Test.unset("CLAUDE_CONFIG_DIR")
+        std.sys.Env.Test.unset("CODEX_HOME")
+        std.sys.Env.Test.set("MEMBOX_DB", db_path)
+
+        let dry = acc_run_cli(["connect", "--dry-run"], 801)?
+        assert dry.code == 0
+        assert std.sys.Fs.read_text(claude_cfg)? == claude_init
+        assert std.sys.Fs.read_text(codex_cfg)? == codex_init
+        assert !(std.sys.Fs.exists("${home}/.cursor/mcp.json")?)
+
+        let yes1 = acc_run_cli(["connect", "--yes"], 802)?
+        assert yes1.code == 0
+        assert yes1.out.contains("magpie")
+        assert std.sys.Fs.read_text(claude_md)? == magpie_md
+        let claude_st = std.sys.Fs.lstat(claude_cfg)?
+        let bak_st = std.sys.Fs.lstat("${claude_cfg}${BACKUP_TAG}19700101-000000")?
+        assert (claude_st.mode & 0o777) == 0o600
+        assert (bak_st.mode & 0o777) == 0o600
+        assert std.sys.Fs.read_text(codex_cfg)?.contains("# codex comment")
+        assert std.sys.Fs.read_text("${home}/.cursor/rules/membox.mdc")?.contains(INSTRUCTION_LINE)
+
+        let yes2 = acc_run_cli(["connect", "--yes"], 803)?
+        assert yes2.code == 0
+        assert yes2.out.contains("already connected")
+    }
+}
