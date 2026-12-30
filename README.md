@@ -4,7 +4,7 @@ One brain for all your coding agents — zero setup, zero bloat, zero stale junk
 
 `membox` is a single-binary local shared memory CLI and stdio MCP server for coding agents, written in Blood. OpenCode, Pi, Claude Code, Codex and Cursor read and write the same local memory.
 
-Status: v0.1 specification. See [PRD.md](PRD.md) for the full product definition.
+Status: v0.1. See [PRD.md](PRD.md) for the full product definition.
 
 ## The first 60 seconds
 
@@ -74,6 +74,45 @@ blood build
 ```
 
 Requires Blood v0.0.27.
+
+## Acceptance & 10k Performance Baselines (v0.1)
+
+Reproduce the full check, lint, formal model proof, property-based suite, multi-process concurrency stress, binary E2E verification, and 10,000-memory benchmark:
+
+```sh
+blood check && blood lint && blood test --release --timeout 300
+blood build
+python3 scripts/verify_e2e.py
+python3 scripts/bench_10k.py
+```
+
+### 10,000-memory latency baselines (`omarchy-dev`, release binary, `N = 25` after 3 warmups)
+
+Fixture seeded by `scripts/bench_10k.py`: 10,000 rows in `memories` (7,000 `active` = 3,000 two-row topic chains + 4,000 loose notes across current repository + `global`, plus 3,000 `superseded` rows; 7,000 `memories_fts` rows with CJK bigrams; 4.17 MiB WAL database).
+
+| Gate / Workload | p50 | p95 | max | PRD §14.2 Target | Result |
+| --- | ---: | ---: | ---: | --- | --- |
+| Bare `membox` (opening brief, E2E process) | 30.04 ms | 35.39 ms | 38.16 ms | p95 < 50 ms | PASS |
+| `membox recall` (1-term English + `recall_count` write) | 6.40 ms | 7.53 ms | 7.55 ms | p95 < 50 ms | PASS |
+| `membox recall` (2-term English OR-merge + `recall_count` write) | 6.54 ms | 7.78 ms | 8.24 ms | p95 < 50 ms | PASS |
+| `membox recall` (CJK 3-bigram query + `recall_count` write) | 4.87 ms | 5.94 ms | 5.95 ms | p95 < 50 ms | PASS |
+| `membox mcp` startup to `initialize` response | 2.00 ms | 2.58 ms | 2.61 ms | p95 < 100 ms | PASS |
+| `membox mcp` startup + first `brief` response (10k DB) | 29.24 ms | 37.16 ms | 39.60 ms | p95 < 100 ms | PASS |
+| `remember` topic-drift similarity extra cost (MCP in-session) | 0.54 ms | 3.67 ms | 4.06 ms | extra < 10 ms | PASS |
+| `remember` topic-drift similarity extra cost (CLI E2E delta) | 0.59 ms | 3.38 ms | 4.27 ms | extra < 10 ms | PASS |
+
+Reference 10k `remember` baselines (`SIM_PROBE_CAP = 2`, `SIM_CANDIDATE_K = 16`): in-session MCP `remember` existing-topic evolution p50 2.44 ms / p95 2.93 ms, minimal new-topic insert p50 10.12 ms / p95 11.76 ms, full new-topic insert with similarity hints p50 11.38 ms / p95 13.69 ms (CLI full new-topic `remember` p50 14.70 ms / p95 18.36 ms).
+
+### Concurrency stress, formal verification & test totals
+
+- **Concurrent first-run initialization (`scripts/verify_e2e.py`)**: 5 rounds x 8 concurrent OS processes (`40/40` exit `0`) on missing nested directories; verified directory mode `0700`, DB mode `0600`, `PRAGMA journal_mode=wal`, `meta.schema_version='1'`, and `PRAGMA integrity_check=ok`.
+- **8 writers x 100 `remember` stress (`PRD §14.2`, `scripts/verify_e2e.py`)**: `800/800` concurrent OS writes succeeded (`0` lost writes, ~2.85 s wall time) across a hot 8-way shared topic (200 evolutions), 2 squad topics (100 evolutions each), 8 per-worker topics (25 evolutions each), and 200 unique topicless notes; verified `memories` count = `800`, `active` count = `memories_fts` count = `211`, `<= 1` active row per `(scope, topic)`, all 11 `membox history <topic> --json` chains linear/acyclic/complete, and `PRAGMA integrity_check=ok`.
+- **WAL write-lock contention (`scripts/verify_e2e.py`)**: ~400 ms external `BEGIN IMMEDIATE` write lock absorbed cleanly via `busy_timeout` + retry (`0` partial writes); external lock held past timeout + 5 backoff retries (~31.6 s) exits `4` (`database busy, retry`) with `0` partial writes.
+- **Binary-level E2E contracts (`scripts/verify_e2e.py`)**: `10/10` end-to-end flows passing (CJK interior bigram & bilingual recall with ID/hash-free human output, topic evolution & idempotent retry, topic-drift hints, 1 pinned + 40 loose brief prioritization, 512-byte CJK UTF-8 truncation, target resolution, zero-config auto-creation, isolated `membox connect`, real `git init` + `git worktree add` shared scope, and live `membox mcp` stdio across `2025-06-18` / `2025-11-25` / `2026-07-28` + clean EOF & broken stdout pipe).
+- **Blood test suite (`69/69` passing)**:
+  - `13` `verify.Model` tests (`tests/model_tests.blood`), including exhaustive 4-memory state-space proof (`4,258,449` states / `89,169,494` edges -> `Proved`), pruned-alphabet equivalence, 3 invariant mutation checks (`Violated`), and 1 vacuity control (`Survived`).
+  - `10` `std.Tape` property-based tests (`tests/property_tests.blood`, `716` deterministic trials across all 8 `PRD §14.3` invariants).
+  - `5` integrated Blood acceptance tests (`tests/acceptance_tests.blood`) + `41` unit/component tests across `search`, `paths`, `store`, `brief`, `cli`, `mcp_server`, and `connect`.
 
 ## Verified on Blood 0.0.27
 
