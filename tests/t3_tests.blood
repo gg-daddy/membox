@@ -1,0 +1,185 @@
+namespace membox
+
+priv fn t3_input(seq: u64, scope: str, label: str, topic: Option<str>, note: str, pin: Option<bool>) -> RememberInput {
+    RememberInput {
+        id: make_memory_id(seq),
+        scope: scope.clone(),
+        scope_label: label.clone(),
+        topic: topic.clone(),
+        note: note.clone(),
+        pin,
+        source_agent: "test",
+    }
+}
+
+priv fn t3_open(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.sys.IoError } {
+    prepare_db_path(path)?
+    open_for_write(path)?
+}
+
+test "store: recall search across CJK, bilingual, LIKE fallback, scopes and hostile inputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/recall.db")?
+        defer bsqlite.Database.close(move db)
+        let repo = "repo:r"
+        let _ = store_remember(mut db, t3_input(1, repo, "r", .Some("release-flow"), "部署分支流程必须检查测试环境", .Some(true)), 1000)?
+        let _ = store_remember(mut db, t3_input(2, repo, "r", .None, "Local tests need Postgres on port 5433.", .None), 2000)?
+        let _ = store_remember(mut db, t3_input(3, "global", "global", .Some("commit-style"), "部署分支提交信息必须是英文", .None), 3000)?
+
+        let two = store_recall(mut db, "部署", repo, "all", 8)?
+        assert two.len() == 2
+        let single = store_recall(mut db, "署", repo, "all", 8)?
+        assert single.len() == 2
+        let en = store_recall(mut db, "postgres", repo, "all", 8)?
+        assert en.len() == 1
+        assert en[0].topic is .None
+        let repo_only = store_recall(mut db, "部署", repo, "repo", 8)?
+        assert repo_only.len() == 1
+        assert repo_only[0].scope == repo
+        let global_only = store_recall(mut db, "部署", repo, "global", 8)?
+        assert global_only.len() == 1
+        assert global_only[0].scope == "global"
+
+        let inputs: Vec<str> = ["\"", "AND", "OR", "NOT", "*", "(", ")", ":", "^", "foo\"bar", "部署（分支）", "{x}", "a:b", "OR AND NOT", "   "]
+        for i in 0..inputs.len() {
+            let r = try { store_recall(mut db, inputs[i], repo, "all", 8)? }
+            let _ = r
+        }
+
+        // recall_count bumps only returned rows.
+        let before = db.query_params("SELECT recall_count FROM memories WHERE id = ?", [bsqlite.OwnedVal.text(make_memory_id(2))])?
+        let b0 = st_cell_i64(before, 0, 0)
+        let _ = store_recall(mut db, "postgres", repo, "all", 8)?
+        let after = db.query_params("SELECT recall_count FROM memories WHERE id = ?", [bsqlite.OwnedVal.text(make_memory_id(2))])?
+        assert st_cell_i64(after, 0, 0) == b0 + 1
+    }
+}
+
+test "store: recall truncates over-long notes to 400 bytes with flag" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/trunc.db")?
+        defer bsqlite.Database.close(move db)
+        let long_note = ""
+        for _ in 0..500 { long_note.push("a") }
+        let repo = "repo:r"
+        let _ = store_remember(mut db, t3_input(1, repo, "r", .Some("big"), long_note, .None), 1000)?
+        let rows = store_recall(mut db, "big", repo, "all", 5)?
+        assert rows.len() == 1
+        assert rows[0].truncated == true
+        assert rows[0].note.ends_with("...")
+        assert rows[0].note.len() <= 400
+    }
+}
+
+test "store: forget by topic/id, repeat forget unchanged, history keeps chain" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/forget.db")?
+        defer bsqlite.Database.close(move db)
+        let repo = "repo:r"
+        let _ = store_remember(mut db, t3_input(1, repo, "r", .Some("deploy-branch"), "Deploy from main.", .None), 1000)?
+        let _ = store_remember(mut db, t3_input(2, repo, "r", .Some("deploy-branch"), "Deploy from release.", .None), 2000)?
+        let _ = store_remember(mut db, t3_input(3, repo, "r", .Some("release-flow"), "Check tests before release.", .Some(true)), 3000)?
+        let _ = store_remember(mut db, t3_input(4, repo, "r", .None, "Loose note.", .None), 4000)?
+
+        // Forget by topic twice.
+        let f1 = store_forget(mut db, "deploy-branch", repo, "r", 5000)?
+        assert f1 is .Some
+        let f1o = match f1 { .Some(o) => o, .None => ForgetResult { id: "", status: "forgotten", unchanged: false } }
+        assert f1o.id == make_memory_id(2)
+        assert f1o.unchanged == false
+        let f2 = store_forget(mut db, "deploy-branch", repo, "r", 6000)?
+        let f2o = match f2 { .Some(o) => o, .None => ForgetResult { id: "", status: "forgotten", unchanged: false } }
+        assert f2o.unchanged == true
+
+        // Recall/brief no longer surface forgotten active.
+        let gone = store_recall(mut db, "release", repo, "all", 8)?
+        let has_deploy = false
+        for i in 0..gone.len() {
+            if gone[i].topic is .Some(t) && t == "deploy-branch" { has_deploy = true }
+        }
+        assert !has_deploy
+
+        // History shows chronological chain with statuses.
+        let hist = store_history(mut db, "deploy-branch", repo, "r", 7000)
+        assert hist is .Some
+        let chain = match hist { .Some(v) => v, .None => [] }
+        assert chain.len() == 2
+        assert chain[0].status == "superseded"
+        assert chain[1].status == "forgotten"
+        assert chain[1].supersedes_id == .Some(chain[0].id.clone())
+
+        // Forget by internal id; repeat returns unchanged.
+        let fi = store_forget(mut db, make_memory_id(4), repo, "r", 8000)?
+        assert (match fi { .Some(o) => o.id, .None => "" }) == make_memory_id(4)
+        let fi2 = store_forget(mut db, make_memory_id(4), repo, "r", 9000)?
+        assert (match fi2 { .Some(o) => o.unchanged, .None => false }) == true
+
+        // Missing target.
+        let miss = store_forget(mut db, "no-such", repo, "r", 10_000)?
+        assert miss is .None
+    }
+}
+
+test "store: numeric forget target resolves the current brief display list" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/numeric.db")?
+        defer bsqlite.Database.close(move db)
+        let repo = "repo:r"
+        let _ = store_remember(mut db, t3_input(1, repo, "r", .Some("loose"), "A later loose note.", .None), 2000)?
+        let _ = store_remember(mut db, t3_input(2, repo, "r", .Some("core-rule"), "Pinned core rule.", .Some(true)), 1000)?
+        let rows = brief_rows(mut db, repo)?
+        let rendered = render_brief(rows, "r", DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, 3000)
+        assert rendered.items.len() == 2
+        assert rendered.items[0].topic == .Some("core-rule")
+        let f = store_forget(mut db, "1", repo, "r", 4000)?
+        assert (match f { .Some(o) => o.id, .None => "" }) == "mb_0000000000000002"
+    }
+}
+
+test "store: similarity hints find nearby topic and respect scope" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/sim.db")?
+        defer bsqlite.Database.close(move db)
+        let repo_a = "repo:a"
+        let repo_b = "repo:b"
+        let _ = store_remember(mut db, t3_input(1, repo_a, "a", .Some("deploy-branch"), "Deploy from the release branch only.", .None), 1000)?
+        // Same seed content in another scope must not match repo:a.
+        let _ = store_remember(mut db, t3_input(2, repo_b, "b", .Some("deploy-branch"), "Deploy from the release branch only.", .None), 1000)?
+        let r = store_remember(mut db, t3_input(3, repo_a, "a", .Some("deployment-branch"), "Deploy from the release branch now.", .None), 2000)?
+        assert r.similar_topics.len() >= 1
+        let hits_deploy = false
+        let hits_other_scope = false
+        for i in 0..r.similar_topics.len() {
+            let s = r.similar_topics[i]
+            match s.topic {
+                .Some(t) => {
+                    if t == "deploy-branch" { hits_deploy = true }
+                }
+                .None => (),
+            }
+            if s.scope_label == "b" { hits_other_scope = true }
+            assert s.similarity >= 0.5
+        }
+        assert hits_deploy
+        assert !hits_other_scope
+    }
+}
+
+test "cli: recall and target argument parsing" {
+    let rec = parse_recall_args(["deploy", "--limit", "10", "--repo-only", "--json"])?
+    assert rec.query == "deploy"
+    assert rec.limit == 10
+    assert rec.mode == "repo"
+    assert rec.json == true
+    let rec_bad = try parse_recall_args(["deploy", "--limit", "0"])
+    assert rec_bad is .Err(_)
+    let rec_bad2 = try parse_recall_args(["deploy", "--global-only", "--repo-only"])
+    assert rec_bad2 is .Err(_)
+    let rec_bad3 = try parse_recall_args([""])
+    assert rec_bad3 is .Err(_)
+    let tgt = parse_target_args(["deploy-branch", "--json"])?
+    assert tgt.target == "deploy-branch"
+    assert tgt.json == true
+    let tgt_bad = try parse_target_args([])
+    assert tgt_bad is .Err(_)
+}

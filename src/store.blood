@@ -46,6 +46,54 @@ priv struct BriefRow {
     depth: i64
 }
 
+priv struct RecallRow {
+    id: str
+    scope: str
+    scope_label: str
+    topic: Option<str>
+    note: str
+    pinned: bool
+    recall_count: Option<i64>
+    created_at: i64
+    rank: f64
+    truncated: bool
+}
+
+priv struct MemoryRow {
+    rowid: i64
+    id: str
+    scope: str
+    scope_label: str
+    topic: Option<str>
+    note: str
+    pinned: bool
+    recall_count: i64
+    status: str
+    supersedes_id: Option<str>
+    source_agent: str
+    created_at: i64
+}
+
+priv struct ForgetResult {
+    id: str
+    status: str
+    unchanged: bool
+}
+
+priv struct FtsHit {
+    rowid: i64
+    rank: f64
+}
+
+/// Tuning constants for ADR-0001 recall and ADR-0003 topic-drift hints.
+priv const RECALL_NOTE_MAX: u64 = 400
+priv const RECALL_FTS_CAP_PER_TERM: u64 = 64
+priv const RECALL_CANDIDATE_CAP: u64 = 128
+priv const SIM_PROBE_CAP: u64 = 2
+priv const SIM_CANDIDATE_K: u64 = 16
+priv const SIM_THRESHOLD: f64 = 0.5
+priv const SIM_MAX_RESULTS: u64 = 5
+
 priv fn st_cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
     match rs.cell(row, col) {
         .Some(v) => v.as_str(),
@@ -74,6 +122,61 @@ priv fn st_cell_opt_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
         }
         .None => .None,
     }
+}
+
+priv fn memory_row_from_rs(rs: bsqlite.RowSet, r: u64) -> MemoryRow {
+    MemoryRow {
+        rowid: st_cell_i64(rs, r, 0),
+        id: st_cell_str(rs, r, 1) ?? "",
+        scope: st_cell_str(rs, r, 2) ?? "",
+        scope_label: st_cell_str(rs, r, 3) ?? "",
+        topic: st_cell_opt_str(rs, r, 4),
+        note: st_cell_str(rs, r, 5) ?? "",
+        pinned: st_cell_i64(rs, r, 6) != 0,
+        recall_count: st_cell_i64(rs, r, 7),
+        status: st_cell_str(rs, r, 8) ?? "",
+        supersedes_id: st_cell_opt_str(rs, r, 9),
+        source_agent: st_cell_str(rs, r, 10) ?? "",
+        created_at: st_cell_i64(rs, r, 11),
+    }
+}
+
+const MEMORY_COLS: str = "rowid, id, scope, scope_label, topic, note, pinned, recall_count, status, supersedes_id, source_agent, created_at"
+
+priv fn load_row_by_id(mut db: bsqlite.Database, id: str) -> Option<MemoryRow> needs { std.sys.Fs } {
+    let sql = "SELECT ${MEMORY_COLS} FROM memories WHERE id = ?"
+    let res = try db.query_params(sql, [bsqlite.OwnedVal.text(id)])
+    match res {
+        .Ok(rs) => {
+            if rs.is_empty() { .None } else { .Some(memory_row_from_rs(rs, 0)) }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Parameterized FTS-only probe returning top rowids by bm25 rank (ADR-0001/0003).
+priv fn fts_probe(mut db: bsqlite.Database, expr: str, cap: u64) -> Vec<FtsHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT memories_fts.rowid, bm25(memories_fts) AS rank FROM memories_fts WHERE memories_fts MATCH ? ORDER BY rank ASC LIMIT ?",
+        [bsqlite.OwnedVal.text(expr), bsqlite.OwnedVal.Int(cap.to_i64())],
+    )?
+    let hits: Vec<FtsHit> = []
+    for r in 0..rs.len() {
+        hits.push(FtsHit { rowid: st_cell_i64(rs, r, 0), rank: st_cell_f64(rs, r, 1) })
+    }
+    hits
+}
+
+/// Builds a `?, ?, ...` placeholder list and bound integer params for rowid hydration.
+priv fn rowid_placeholders(rowids: [i64]) -> (str, Vec<bsqlite.OwnedVal>) {
+    let ph = ""
+    let params: Vec<bsqlite.OwnedVal> = []
+    for i in 0..rowids.len() {
+        if i > 0 { ph.push(", ") }
+        ph.push("?")
+        params.push(bsqlite.OwnedVal.Int(rowids[i]))
+    }
+    (ph, params)
 }
 
 priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -244,6 +347,89 @@ priv fn insert_active_row(
     rowid
 }
 
+/// ADR-0003: non-blocking topic-drift hints for a newly inserted topic or topicless memory.
+/// Probes at most 2 priority terms with FTS-only queries, hydrates by primary key,
+/// and scores over the full distinct term set. Never fails the caller.
+priv fn discover_similar_topics(mut db: bsqlite.Database, scope: str, exclude_id: str, topic: Option<str>, note: str) -> Vec<SimilarTopic> needs { std.sys.Fs } {
+    let terms = distinct_terms(note, topic)
+    if terms.len() == 0 { return [] }
+    let ordered = similarity_probe_order(terms, topic)
+    let ranks: Map<i64, f64> = Map.new<i64, f64>()
+    let rowids: Vec<i64> = []
+    let probes: u64 = if ordered.len() < SIM_PROBE_CAP { ordered.len() } else { SIM_PROBE_CAP }
+    for i in 0..probes {
+        let expr = fts_quote(ordered[i].text)
+        let res = try fts_probe(mut db, expr, SIM_CANDIDATE_K)
+        match res {
+            .Ok(hits) => {
+                for j in 0..hits.len() {
+                    let h = hits[j]
+                    match ranks.lookup(h.rowid) {
+                        .Some(prev) => {
+                            if h.rank < prev {
+                                let _ = ranks.insert(h.rowid, h.rank)
+                            }
+                        }
+                        .None => {
+                            let _ = ranks.insert(h.rowid, h.rank)
+                            rowids.push(h.rowid)
+                        }
+                    }
+                }
+            }
+            .Err(_) => (),
+        }
+    }
+    if rowids.len() == 0 { return [] }
+    let (ph, params) = rowid_placeholders(rowids.view_of())
+    params.push(bsqlite.OwnedVal.text(scope.clone()))
+    params.push(bsqlite.OwnedVal.text(exclude_id.clone()))
+    let sql = "SELECT ${MEMORY_COLS} FROM memories WHERE rowid IN (${ph}) AND status = 'active' AND scope = ? AND id != ?"
+    let rs_res = try db.query_params(sql, params.view_of())
+    let rows: Vec<MemoryRow> = match rs_res {
+        .Ok(rs) => {
+            let v: Vec<MemoryRow> = []
+            for r in 0..rs.len() { v.push(memory_row_from_rs(rs, r)) }
+            v
+        }
+        .Err(_) => [],
+    }
+    let out: Vec<SimilarTopic> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let hay = match row.topic {
+            .Some(t) => "${t} ${row.note}",
+            .None => row.note.clone(),
+        }
+        let ratio = similarity_ratio(terms.view_of(), hay)
+        if ratio >= SIM_THRESHOLD {
+            let topic_copy: Option<str> = match row.topic {
+                .Some(t) => .Some(t.clone()),
+                .None => .None,
+            }
+            out.push(SimilarTopic {
+                topic: topic_copy,
+                note: row.note.clone(),
+                scope_label: row.scope_label.clone(),
+                similarity: ratio,
+            })
+        }
+    }
+    out.sort_by(|a: SimilarTopic, b: SimilarTopic| -> Ordering {
+        let a_has = match a.topic { .Some(_) => true, .None => false }
+        let b_has = match b.topic { .Some(_) => true, .None => false }
+        if a_has && !b_has { return Ordering.Less }
+        if !a_has && b_has { return Ordering.Greater }
+        if a.similarity > b.similarity { return Ordering.Less }
+        if a.similarity < b.similarity { return Ordering.Greater }
+        if a.note < b.note { return Ordering.Less }
+        if a.note > b.note { return Ordering.Greater }
+        Ordering.Equal
+    })
+    if out.len() > SIM_MAX_RESULTS { out.truncate(SIM_MAX_RESULTS) }
+    out
+}
+
 priv fn store_remember_tx(mut tx: bsqlite.Database, input: RememberInput, now_ms: i64) -> RememberResult needs { std.sys.Fs } fails { bsqlite.Error } {
     match input.topic {
         .Some(t) => {
@@ -384,6 +570,7 @@ priv fn store_remember_tx(mut tx: bsqlite.Database, input: RememberInput, now_ms
                     input.source_agent.clone(),
                     now_ms,
                 )?
+                let sim = discover_similar_topics(mut tx, input.scope.clone(), input.id.clone(), .Some(t.clone()), input.note.clone())
                 RememberResult {
                     id: input.id.clone(),
                     scope: input.scope.clone(),
@@ -397,7 +584,7 @@ priv fn store_remember_tx(mut tx: bsqlite.Database, input: RememberInput, now_ms
                     unchanged: false,
                     source_agent: input.source_agent.clone(),
                     created_at: now_ms,
-                    similar_topics: [],
+                    similar_topics: sim,
                 }
             }
         }
@@ -490,6 +677,7 @@ priv fn store_remember_tx(mut tx: bsqlite.Database, input: RememberInput, now_ms
                     input.source_agent.clone(),
                     now_ms,
                 )?
+                let sim = discover_similar_topics(mut tx, input.scope.clone(), input.id.clone(), .None, input.note.clone())
                 RememberResult {
                     id: input.id.clone(),
                     scope: input.scope.clone(),
@@ -503,7 +691,7 @@ priv fn store_remember_tx(mut tx: bsqlite.Database, input: RememberInput, now_ms
                     unchanged: false,
                     source_agent: input.source_agent.clone(),
                     created_at: now_ms,
-                    similar_topics: [],
+                    similar_topics: sim,
                 }
             }
         }
@@ -607,4 +795,294 @@ priv fn brief_rows(mut db: bsqlite.Database, repo_scope: str) -> Vec<BriefRow> n
         Ordering.Equal
     })
     rows
+}
+
+// ---------------------------------------------------------------------------
+// Recall (ADR-0001)
+// ---------------------------------------------------------------------------
+
+priv fn scope_clause(mode: str, alias: str) -> str {
+    if mode == "repo" { "${alias}.scope = ?" }
+    else if mode == "global" { "${alias}.scope = 'global'" }
+    else { "${alias}.scope IN (?, 'global')" }
+}
+
+priv fn scope_params(mode: str, repo_scope: str) -> Vec<bsqlite.OwnedVal> {
+    if mode == "global" { [] } else { [bsqlite.OwnedVal.text(repo_scope.clone())] }
+}
+
+/// Parameterized LIKE fallback for single-character CJK query terms.
+priv fn recall_like_candidates(mut db: bsqlite.Database, term: str, repo_scope: str, mode: str, cap: u64) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clause = scope_clause(mode, "m")
+    let params = scope_params(mode, repo_scope)
+    let pat = "%${term}%"
+    params.push(bsqlite.OwnedVal.text(pat.clone()))
+    params.push(bsqlite.OwnedVal.text(pat.clone()))
+    params.push(bsqlite.OwnedVal.Int(cap.to_i64()))
+    let sql = "SELECT m.rowid FROM memories m WHERE m.status = 'active' AND ${clause} AND (m.topic LIKE ? OR m.note LIKE ?) ORDER BY m.rowid LIMIT ?"
+    let rs = db.query_params(sql, params.view_of())?
+    let out: Vec<i64> = []
+    for r in 0..rs.len() { out.push(st_cell_i64(rs, r, 0)) }
+    out
+}
+
+/// Two-phase per-term FTS search: probe rowid/rank, merge by minimum rank,
+/// then hydrate top candidates by primary key with status/scope filters.
+priv fn recall_rows(mut db: bsqlite.Database, query: str, repo_scope: str, mode: str, limit: u64) -> Vec<RecallRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let terms = query_terms(query)
+    if terms.len() == 0 { return [] }
+    let ranks: Map<i64, f64> = Map.new<i64, f64>()
+    for i in 0..terms.len() {
+        let hits = fts_probe(mut db, term_expr(terms[i]), RECALL_FTS_CAP_PER_TERM)?
+        for j in 0..hits.len() {
+            let h = hits[j]
+            match ranks.lookup(h.rowid) {
+                .Some(prev) => {
+                    if h.rank < prev { let _ = ranks.insert(h.rowid, h.rank) }
+                }
+                .None => { let _ = ranks.insert(h.rowid, h.rank) }
+            }
+        }
+    }
+    let candidates: Vec<FtsHit> = []
+    let keys = ranks.keys_view()
+    for i in 0..keys.len() {
+        candidates.push(FtsHit { rowid: keys[i], rank: ranks.lookup(keys[i]) ?? 0.0 })
+    }
+    candidates.sort_by(|a: FtsHit, b: FtsHit| -> Ordering {
+        if a.rank < b.rank { return Ordering.Less }
+        if a.rank > b.rank { return Ordering.Greater }
+        if a.rowid < b.rowid { return Ordering.Less }
+        if a.rowid > b.rowid { return Ordering.Greater }
+        Ordering.Equal
+    })
+    for i in 0..terms.len() {
+        if is_single_cjk_term(terms[i]) {
+            let hits = recall_like_candidates(mut db, terms[i].text, repo_scope, mode, RECALL_FTS_CAP_PER_TERM)?
+            for j in 0..hits.len() {
+                let rid = hits[j]
+                if ranks.lookup(rid).is_none() {
+                    let _ = ranks.insert(rid, 0.0)
+                    candidates.push(FtsHit { rowid: rid, rank: 0.0 })
+                }
+            }
+        }
+    }
+    if candidates.len() > RECALL_CANDIDATE_CAP { candidates.truncate(RECALL_CANDIDATE_CAP) }
+    if candidates.len() == 0 { return [] }
+    let rowids: Vec<i64> = []
+    for i in 0..candidates.len() { rowids.push(candidates[i].rowid) }
+    let (ph, params) = rowid_placeholders(rowids.view_of())
+    params.append_cloned(scope_params(mode, repo_scope))
+    let clause = scope_clause(mode, "m")
+    let sql = "SELECT ${MEMORY_COLS} FROM memories m WHERE m.rowid IN (${ph}) AND m.status = 'active' AND ${clause} ORDER BY m.created_at DESC, m.id ASC"
+    let rs = db.query_params(sql, params.view_of())?
+    let out: Vec<RecallRow> = []
+    for r in 0..rs.len() {
+        let row = memory_row_from_rs(rs, r)
+        let rank = ranks.lookup(row.rowid) ?? 0.0
+        let was_truncated = row.note.len() > RECALL_NOTE_MAX
+        let note = utf8_truncate_ellipsis(row.note, RECALL_NOTE_MAX)
+        out.push(RecallRow {
+            id: row.id,
+            scope: row.scope,
+            scope_label: row.scope_label,
+            topic: row.topic,
+            note,
+            pinned: row.pinned,
+            recall_count: .Some(row.recall_count),
+            created_at: row.created_at,
+            rank,
+            truncated: was_truncated,
+        })
+    }
+    out.sort_by(|a: RecallRow, b: RecallRow| -> Ordering {
+        if a.rank < b.rank { return Ordering.Less }
+        if a.rank > b.rank { return Ordering.Greater }
+        if a.created_at > b.created_at { return Ordering.Less }
+        if a.created_at < b.created_at { return Ordering.Greater }
+        if a.id < b.id { return Ordering.Less }
+        if a.id > b.id { return Ordering.Greater }
+        Ordering.Equal
+    })
+    if out.len() > limit { out.truncate(limit) }
+    out
+}
+
+/// Increments recall_count for returned rows inside a write transaction,
+/// retrying Busy up to 5 times with exponential backoff.
+priv fn bump_recall_counts(mut db: bsqlite.Database, ids: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt: u64 = 0
+    while attempt <= 5 {
+        let res = try db.transaction_immediate(|mut tx: bsqlite.Database| {
+            for i in 0..ids.len() {
+                let _ = tx.exec_params(
+                    "UPDATE memories SET recall_count = recall_count + 1 WHERE id = ? AND status = 'active'",
+                    [bsqlite.OwnedVal.text(ids[i].clone())],
+                )?
+            }
+            ()
+        })
+        match move res {
+            .Ok(_) => return (),
+            .Err(.Busy) => {
+                attempt += 1
+                if attempt > 5 { fail .Busy }
+                let factor: u64 = 1 << (attempt - 1)
+                std.time.sleep(std.time.millis((50 * factor).to_i64()))
+            }
+            .Err(e) => fail e,
+        }
+    }
+    fail .Busy
+}
+
+/// Recall over a write handle (open_for_write fast path) with recall_count updates.
+priv fn store_recall(mut db: bsqlite.Database, query: str, repo_scope: str, mode: str, limit: u64) -> Vec<RecallRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = recall_rows(mut db, query, repo_scope, mode, limit)?
+    if rows.len() > 0 {
+        let ids: Vec<str> = []
+        for i in 0..rows.len() { ids.push(rows[i].id.clone()) }
+        bump_recall_counts(mut db, ids)?
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Target resolution, forget and history (ADR-0004, PRD 7.3)
+// ---------------------------------------------------------------------------
+
+priv fn is_numeric_target(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x30 || c > 0x39 { return false }
+    }
+    true
+}
+
+priv fn load_topic_row(mut db: bsqlite.Database, scope: str, topic: str, active_only: bool) -> Option<MemoryRow> needs { std.sys.Fs } {
+    let sql = if active_only {
+        "SELECT ${MEMORY_COLS} FROM memories WHERE status = 'active' AND scope = ? AND topic = ? ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    } else {
+        "SELECT ${MEMORY_COLS} FROM memories WHERE scope = ? AND topic = ? ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(scope),
+        bsqlite.OwnedVal.text(topic),
+    ]
+    let res = try db.query_params(sql, params.view_of())
+    match res {
+        .Ok(rs) => {
+            if rs.is_empty() { .None } else { .Some(memory_row_from_rs(rs, 0)) }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn load_active_by_topic(mut db: bsqlite.Database, repo_scope: str, topic: str) -> Option<MemoryRow> needs { std.sys.Fs } {
+    match load_topic_row(mut db, repo_scope.clone(), topic.clone(), true) {
+        .Some(row) => .Some(row),
+        .None => load_topic_row(mut db, "global", topic, true),
+    }
+}
+
+priv fn load_latest_by_topic(mut db: bsqlite.Database, repo_scope: str, topic: str) -> Option<MemoryRow> needs { std.sys.Fs } {
+    match load_topic_row(mut db, repo_scope.clone(), topic.clone(), false) {
+        .Some(row) => .Some(row),
+        .None => load_topic_row(mut db, "global", topic, false),
+    }
+}
+
+/// Resolves a target to one row: brief list number, existing mb_ id, or topic
+/// (active repo then active global; history also falls back to the latest chain).
+priv fn resolve_target(mut db: bsqlite.Database, target: str, repo_scope: str, repo_label: str, now_ms: i64, allow_history_chain: bool) -> Option<MemoryRow> needs { std.sys.Fs } {
+    if is_numeric_target(target) {
+        let n: Option<u64> = try std.num.parse_u64(target)
+        let n = match n {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if n == 0 { return .None }
+        let rows_res = try brief_rows(mut db, repo_scope)
+        let rows = match rows_res {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        let rendered = render_brief(rows, repo_label, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, now_ms)
+        if n > rendered.items.len() { return .None }
+        let id = rendered.items[(n - 1)].id.clone()
+        return load_row_by_id(mut db, id)
+    }
+    if target.starts_with("mb_") {
+        return load_row_by_id(mut db, target)
+    }
+    match load_active_by_topic(mut db, repo_scope.clone(), target.clone()) {
+        .Some(row) => return .Some(row),
+        .None => (),
+    }
+    if !allow_history_chain { return .None }
+    load_latest_by_topic(mut db, repo_scope, target)
+}
+
+/// Soft-deletes a resolved memory and removes its FTS row; repeat forget is unchanged.
+priv fn store_forget(mut db: bsqlite.Database, target: str, repo_scope: str, repo_label: str, now_ms: i64) -> Option<ForgetResult> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let row = match resolve_target(mut db, target, repo_scope, repo_label, now_ms, true) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if row.status == "forgotten" {
+        return .Some(ForgetResult { id: row.id.clone(), status: "forgotten", unchanged: true })
+    }
+    let rowid = row.rowid
+    let id = row.id.clone()
+    let attempt: u64 = 0
+    while attempt <= 5 {
+        let res = try db.transaction_immediate(|mut tx: bsqlite.Database| -> ForgetResult {
+            let cur_rs = tx.query_params("SELECT status FROM memories WHERE rowid = ?", [bsqlite.OwnedVal.Int(rowid)])?
+            if !cur_rs.is_empty() && (st_cell_str(cur_rs, 0, 0) ?? "") == "forgotten" {
+                return ForgetResult { id: id.clone(), status: "forgotten", unchanged: true }
+            }
+            let _ = tx.exec_params("UPDATE memories SET status = 'forgotten' WHERE rowid = ?", [bsqlite.OwnedVal.Int(rowid)])?
+            delete_fts(mut tx, rowid)?
+            ForgetResult { id: id.clone(), status: "forgotten", unchanged: false }
+        })
+        match move res {
+            .Ok(out) => return .Some(out.clone()),
+            .Err(.Busy) => {
+                attempt += 1
+                if attempt > 5 { fail .Busy }
+                let factor: u64 = 1 << (attempt - 1)
+                std.time.sleep(std.time.millis((50 * factor).to_i64()))
+            }
+            .Err(e) => fail e,
+        }
+    }
+    fail .Busy
+}
+
+/// Walks supersedes_id backwards in application code and returns chronological versions.
+priv fn store_history(mut db: bsqlite.Database, target: str, repo_scope: str, repo_label: str, now_ms: i64) -> Option<Vec<MemoryRow>> needs { std.sys.Fs } {
+    let node = match resolve_target(mut db, target, repo_scope, repo_label, now_ms, true) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let chain: Vec<MemoryRow> = []
+    let seen: Vec<str> = []
+    let guard: u64 = 0
+    while guard <= 512 {
+        guard += 1
+        if seen.contains(node.id.clone()) { break }
+        seen.push(node.id.clone())
+        chain.push(node.clone())
+        match node.supersedes_id {
+            .Some(prev_id) => match load_row_by_id(mut db, prev_id) {
+                .Some(prev) => node = prev,
+                .None => break,
+            },
+            .None => break,
+        }
+    }
+    chain.reverse()
+    .Some(chain)
 }
