@@ -1,0 +1,1397 @@
+namespace membox
+
+// ---------------------------------------------------------------------------
+// Deterministic property-based test suite for PRD 14.3 invariants.
+//
+// All source text and comments in this file are strictly ASCII. Multi-byte
+// UTF-8 and CJK strings (Han BMP/Ext-A/Ext-B, Hiragana, Katakana, Hangul,
+// 2/3/4-byte scalars) are constructed from Unicode scalar values via
+// `std.bytes.Bytes.push_scalar`.
+// ---------------------------------------------------------------------------
+
+priv fn pbt_scalar_to_str(cp: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_scalar(cp)
+    b.to_str() ?? ""
+}
+
+priv fn pbt_scalars_to_str(cps: [u32]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..cps.len() {
+        let _ = b.push_scalar(cps[i])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn pbt_scalars_slice_str(cps: [u32], from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in from..to {
+        let _ = b.push_scalar(cps[i])
+    }
+    b.to_str() ?? ""
+}
+
+/// Draws one CJK letter scalar across Han (BMP, Ext-A, 4-byte Ext-B),
+/// Hiragana, Katakana, and Hangul syllables. Every returned scalar satisfies
+/// `is_cjk(cp)` and is a non-separator letter in SQLite FTS5 `unicode61`.
+priv fn pbt_draw_cjk_cp(mut t: std.Tape) -> u32 {
+    let family = t.pick(6)
+    if family == 0 {
+        // Han BMP: U+4E00..=U+9FA5 (3-byte UTF-8)
+        t.uint_span(0x4E00, 0x9FA5).to_u32()
+    } else if family == 1 {
+        // Han Extension A: U+3400..=U+4DB5 (3-byte UTF-8)
+        t.uint_span(0x3400, 0x4DB5).to_u32()
+    } else if family == 2 {
+        // Han Extension B: U+20000..=U+2A6D6 (4-byte UTF-8)
+        t.uint_span(0x20000, 0x2A6D6).to_u32()
+    } else if family == 3 {
+        // Hiragana letters: U+3041..=U+3096 (3-byte UTF-8)
+        t.uint_span(0x3041, 0x3096).to_u32()
+    } else if family == 4 {
+        // Katakana letters: U+30A1..=U+30FA (3-byte UTF-8)
+        t.uint_span(0x30A1, 0x30FA).to_u32()
+    } else {
+        // Hangul syllables: U+AC00..=U+D7A3 (3-byte UTF-8)
+        t.uint_span(0xAC00, 0xD7A3).to_u32()
+    }
+}
+
+priv fn pbt_draw_cjk_cps(mut t: std.Tape, min_len: u64, max_len: u64) -> Vec<u32> {
+    let n = t.uint_span(min_len, max_len)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(pbt_draw_cjk_cp(mut t))
+    }
+    out
+}
+
+/// Draws a valid UTF-8 scalar spanning 1-byte ASCII, 2-byte Latin/Greek/Cyrillic,
+/// 3-byte BMP CJK/symbols, and 4-byte supplementary emoji / CJK Ext-B.
+priv fn pbt_draw_utf8_cp(mut t: std.Tape, allow_newline: bool) -> u32 {
+    let width = t.pick(4)
+    if width == 0 {
+        if allow_newline && t.pick(12) == 0 {
+            0x0Au32
+        } else {
+            t.uint_span(0x20, 0x7E).to_u32()
+        }
+    } else if width == 1 {
+        // 2-byte UTF-8: U+00A1..=U+07FF
+        t.uint_span(0x00A1, 0x07FF).to_u32()
+    } else if width == 2 {
+        // 3-byte UTF-8: CJK or general BMP symbols below surrogates
+        if t.bool() {
+            t.uint_span(0x4E00, 0x9FA5).to_u32()
+        } else {
+            t.uint_span(0x0800, 0xD7FF).to_u32()
+        }
+    } else {
+        // 4-byte UTF-8: emoji or CJK Extension B
+        if t.bool() {
+            t.uint_span(0x1F300, 0x1F64F).to_u32()
+        } else {
+            t.uint_span(0x20000, 0x2A6D6).to_u32()
+        }
+    }
+}
+
+priv fn pbt_draw_multibyte_str(mut t: std.Tape, min_chars: u64, max_chars: u64, allow_newline: bool) -> str {
+    let n = t.uint_span(min_chars, max_chars)
+    let b = std.bytes.Bytes.new()
+    for _ in 0..n {
+        let _ = b.push_scalar(pbt_draw_utf8_cp(mut t, allow_newline))
+    }
+    b.to_str() ?? ""
+}
+
+priv fn pbt_open_db(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
+    let prep = try prepare_db_path(path)
+    if prep.is_err() { return .None }
+    match try open_for_write(path) {
+        .Ok(db) => .Some(db),
+        .Err(_) => .None,
+    }
+}
+
+priv fn pbt_draw_pin_opt(mut t: std.Tape) -> Option<bool> {
+    let k = t.pick(3)
+    if k == 0 { .None }
+    else if k == 1 { .Some(true) }
+    else { .Some(false) }
+}
+
+priv fn pbt_draw_scope(mut t: std.Tape) -> (str, str) {
+    if t.bool() {
+        ("repo:a", "a")
+    } else {
+        ("global", "global")
+    }
+}
+
+priv fn pbt_cjk_topic_name() -> str {
+    // "bu shu" (U+90E8 U+7F72) -- valid CJK topic anchor
+    pbt_scalars_to_str([0x90E8u32, 0x7F72u32])
+}
+
+priv fn pbt_draw_topic_opt(mut t: std.Tape) -> Option<str> {
+    let k = t.pick(5)
+    if k == 0 { .None }
+    else if k == 1 { .Some("deploy-branch") }
+    else if k == 2 { .Some("test-db") }
+    else if k == 3 { .Some("commit-style") }
+    else { .Some(pbt_cjk_topic_name()) }
+}
+
+priv fn pbt_note_pool() -> Vec<str> {
+    // Fixed vocabulary mixing English and CJK scalars so evolutions,
+    // idempotent collisions, FTS bigrams, and 1-char LIKE probes all occur.
+    let cjk_a = pbt_scalars_to_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
+    let cjk_b = pbt_scalars_to_str([0x6D4Bu32, 0x8BD5u32, 0x73AFu32, 0x5883u32])
+    let hira = pbt_scalars_to_str([0x3066u32, 0x3059u32, 0x3068u32])
+    let hangul = pbt_scalars_to_str([0xBC30u32, 0xD3ECu32, 0xADDCu32, 0xCE59u32])
+    [
+        "Deploy from the release branch only.",
+        "Local tests need Postgres on port 5433.",
+        "Write commit messages in English ${cjk_a}.",
+        "Check ${cjk_b} and ${hira} before tagging.",
+        "Follow ${hangul} in CI pipelines.",
+        "Keep loose notes concise and deterministic.",
+    ]
+}
+
+priv fn pbt_make_input(
+    seq: u64,
+    scope: str,
+    label: str,
+    topic: Option<str>,
+    note: str,
+    pin: Option<bool>,
+) -> RememberInput {
+    RememberInput {
+        id: make_memory_id(seq),
+        scope: scope.clone(),
+        scope_label: label.clone(),
+        topic: topic.clone(),
+        note: note.clone(),
+        pin,
+        source_agent: "pbt",
+    }
+}
+
+priv fn pbt_count_sql(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    if rs.is_empty() { 0 } else { st_cell_i64(rs, 0, 0) }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unique active per `(scope, topic)` and FTS active-row equivalence
+// ---------------------------------------------------------------------------
+
+priv fn pbt_check_unique_active_and_fts(mut db: bsqlite.Database, mut t: std.Tape) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dup_rs = db.query(
+        "SELECT scope, topic, count(*) FROM memories WHERE topic IS NOT NULL AND status = 'active' GROUP BY scope, topic HAVING count(*) > 1",
+    )?
+    if !dup_rs.is_empty() {
+        let sc = st_cell_str(dup_rs, 0, 0) ?? ""
+        let tp = st_cell_str(dup_rs, 0, 1) ?? ""
+        let cnt = st_cell_i64(dup_rs, 0, 2)
+        t.show("duplicate_active", "${sc}/${tp} count=${cnt}")
+        return false
+    }
+    let active_rs = db.query("SELECT rowid FROM memories WHERE status = 'active' ORDER BY rowid ASC")?
+    let fts_rs = db.query("SELECT rowid FROM memories_fts ORDER BY rowid ASC")?
+    if active_rs.len() != fts_rs.len() {
+        t.show("fts_count_mismatch", "active=${active_rs.len()} fts=${fts_rs.len()}")
+        return false
+    }
+    for r in 0..active_rs.len() {
+        let a_rid = st_cell_i64(active_rs, r, 0)
+        let f_rid = st_cell_i64(fts_rs, r, 0)
+        if a_rid != f_rid {
+            t.show("fts_rowid_mismatch", "active_rowid=${a_rid} fts_rowid=${f_rid}")
+            return false
+        }
+    }
+    true
+}
+
+priv fn pbt_run_unique_active_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(db) = pbt_open_db("/db/pbt_unique.db") else { return false }
+    defer bsqlite.Database.close(move db)
+
+    let notes = pbt_note_pool()
+    let known_ids: Vec<str> = []
+    let steps = t.uint_span(10, 22)
+    let mid_step = steps / 2
+    let now_ms: i64 = 1_000_000
+    let seq: u64 = 1
+
+    for step_i in 0..steps {
+        now_ms += t.int_span(0, 2000)
+        let act = t.pick(10)
+        if act < 7 {
+            let (scope, label) = pbt_draw_scope(mut t)
+            let topic = pbt_draw_topic_opt(mut t)
+            let note = notes[t.pick(notes.len())].clone()
+            let pin = pbt_draw_pin_opt(mut t)
+            let inp = pbt_make_input(seq, scope, label, topic, note, pin)
+            seq += 1
+            let res = store_remember(mut db, inp, now_ms)?
+            if !known_ids.contains(res.id) {
+                known_ids.push(res.id)
+            }
+        } else if act == 7 {
+            // Forget by topic name (or missing topic).
+            let target = match pbt_draw_topic_opt(mut t) {
+                .Some(tp) => tp,
+                .None => "no-such-topic",
+            }
+            let _ = store_forget(mut db, target, "repo:a", "a", now_ms)?
+        } else if act == 8 {
+            // Forget by internal id (known or synthetic missing).
+            let target = if known_ids.len() > 0 && t.pick(4) > 0 {
+                known_ids[t.pick(known_ids.len())].clone()
+            } else {
+                "mb_ffffffffffffffff"
+            }
+            let _ = store_forget(mut db, target, "repo:a", "a", now_ms)?
+        } else {
+            // Forget by 1-based brief list number (including out-of-range).
+            let num = t.uint_span(1, 8)
+            let _ = store_forget(mut db, "${num}", "repo:a", "a", now_ms)?
+        }
+        if act >= 7 || step_i == mid_step || step_i + 1 == steps {
+            if !pbt_check_unique_active_and_fts(mut db, mut t)? {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "pbt 14.3.1: unique active per (scope, topic) and FTS row parity" {
+    verify.property(
+        verify.TrialOptions { name: "pbt-unique-active", seed: 0x1430_0001u64, trials: 16 },
+        |mut t: std.Tape| -> bool {
+            let res = try {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    pbt_run_unique_active_trial(mut t)?
+                }
+            }
+            match res {
+                .Ok(ok) => ok,
+                .Err(e) => {
+                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    false
+                }
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 2. Version-chain acyclicity & `store_history` consistency
+// ---------------------------------------------------------------------------
+
+priv fn pbt_scope_topic_key(scope: str, topic: str) -> str {
+    "${scope}\t${topic}"
+}
+
+priv fn pbt_verify_history_chains(mut db: bsqlite.Database, now_ms: i64, mut t: std.Tape) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all_rs = db.query("SELECT ${MEMORY_COLS} FROM memories ORDER BY rowid ASC")?
+    let all_rows: Vec<MemoryRow> = []
+    let by_id: Map<str, MemoryRow> = Map.new<str, MemoryRow>()
+    let grouped: Map<str, Vec<MemoryRow>> = Map.new<str, Vec<MemoryRow>>()
+    let topics: Vec<str> = []
+
+    for r in 0..all_rs.len() {
+        let row = memory_row_from_rs(all_rs, r)
+        all_rows.push(row.clone())
+        let _ = by_id.insert(row.id.clone(), row.clone())
+        if row.topic is .Some(tp) {
+            if !topics.contains(tp) { topics.push(tp.clone()) }
+            let key = pbt_scope_topic_key(row.scope, tp)
+            let bucket = match grouped.lookup(key) {
+                .Some(existing) => existing,
+                .None => [],
+            }
+            bucket.push(row)
+            let _ = grouped.insert(key, bucket)
+        }
+    }
+
+    // Walk supersedes_id from every row and verify store_history(id).
+    for i in 0..all_rows.len() {
+        let start = all_rows[i]
+        match start.topic {
+            .None => {
+                if start.supersedes_id.is_some() {
+                    t.show("topicless_has_supersedes", start.id)
+                    return false
+                }
+                let .Some(hist) = store_history(mut db, start.id, "repo:a", "a", now_ms) else {
+                    t.show("missing_topicless_history", start.id)
+                    return false
+                }
+                if hist.len() != 1 || hist[0].id != start.id {
+                    t.show("bad_topicless_history_len", "${hist.len()}")
+                    return false
+                }
+            }
+            .Some(tp) => {
+                let key = pbt_scope_topic_key(start.scope, tp)
+                let group_rows = grouped.lookup(key) ?? []
+                let visited: Vec<str> = []
+                let expected_rev: Vec<str> = []
+                let cur = start.clone()
+                while true {
+                    if visited.contains(cur.id) {
+                        t.show("cycle_detected", cur.id)
+                        return false
+                    }
+                    visited.push(cur.id.clone())
+                    expected_rev.push(cur.id.clone())
+                    if visited.len() > group_rows.len() {
+                        t.show("chain_exceeds_group", "${visited.len()} > ${group_rows.len()}")
+                        return false
+                    }
+                    match cur.supersedes_id {
+                        .None => break,
+                        .Some(prev_id) => {
+                            let .Some(prev) = by_id.lookup(prev_id) else {
+                                t.show("dangling_supersedes", prev_id)
+                                return false
+                            }
+                            if prev.scope != start.scope || prev.topic != .Some(tp.clone()) {
+                                t.show("cross_scope_or_topic_supersedes", "${cur.id} -> ${prev.id}")
+                                return false
+                            }
+                            if prev.rowid >= cur.rowid || prev.created_at >= cur.created_at {
+                                t.show("non_monotonic_chain", "${prev.rowid}@${prev.created_at} -> ${cur.rowid}@${cur.created_at}")
+                                return false
+                            }
+                            cur = prev
+                        }
+                    }
+                }
+                expected_rev.reverse()
+                let .Some(hist_by_id) = store_history(mut db, start.id, "repo:a", "a", now_ms) else {
+                    t.show("missing_id_history", start.id)
+                    return false
+                }
+                if hist_by_id.len() != expected_rev.len() {
+                    t.show("id_history_len_mismatch", "${hist_by_id.len()} != ${expected_rev.len()}")
+                    return false
+                }
+                for k in 0..hist_by_id.len() {
+                    if hist_by_id[k].id != expected_rev[k] {
+                        t.show("id_history_order_mismatch", "${hist_by_id[k].id} != ${expected_rev[k]}")
+                        return false
+                    }
+                    if k > 0 {
+                        if hist_by_id[k - 1].rowid >= hist_by_id[k].rowid || hist_by_id[k - 1].created_at >= hist_by_id[k].created_at {
+                            t.show("history_not_chronological", hist_by_id[k].id)
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify every (scope, topic) bucket forms one complete chronological chain
+    // ending in its latest row, and verify store_history(topic) resolution.
+    for ti in 0..topics.len() {
+        let tp = topics[ti].clone()
+        let scopes: Vec<str> = ["repo:a", "global"]
+        for si in 0..scopes.len() {
+            let sc = scopes[si].clone()
+            let key = pbt_scope_topic_key(sc, tp)
+            let group_rows = grouped.lookup(key) ?? []
+            if group_rows.len() > 0 {
+                let latest = group_rows[group_rows.len() - 1]
+                let .Some(full_chain) = store_history(mut db, latest.id, "repo:a", "a", now_ms) else {
+                    t.show("missing_latest_history", latest.id)
+                    return false
+                }
+                if full_chain.len() != group_rows.len() {
+                    t.show("incomplete_topic_chain", "${full_chain.len()} != ${group_rows.len()}")
+                    return false
+                }
+                for k in 0..group_rows.len() {
+                    if full_chain[k].id != group_rows[k].id {
+                        t.show("topic_chain_id_mismatch", "${full_chain[k].id} != ${group_rows[k].id}")
+                        return false
+                    }
+                }
+            }
+        }
+
+        // ADR-0004 target resolution for topic: active repo -> active global -> latest repo -> latest global.
+        let repo_rows = grouped.lookup(pbt_scope_topic_key("repo:a", tp)) ?? []
+        let global_rows = grouped.lookup(pbt_scope_topic_key("global", tp)) ?? []
+        let repo_active = repo_rows.len() > 0 && repo_rows[repo_rows.len() - 1].status == "active"
+        let global_active = global_rows.len() > 0 && global_rows[global_rows.len() - 1].status == "active"
+        let expected_group: Vec<MemoryRow> = if repo_active {
+            repo_rows
+        } else if global_active {
+            global_rows
+        } else if repo_rows.len() > 0 {
+            repo_rows
+        } else {
+            global_rows
+        }
+        let .Some(topic_hist) = store_history(mut db, tp, "repo:a", "a", now_ms) else {
+            t.show("missing_topic_history", tp)
+            return false
+        }
+        if topic_hist.len() != expected_group.len() {
+            t.show("topic_hist_len_mismatch", "${topic_hist.len()} != ${expected_group.len()}")
+            return false
+        }
+        for k in 0..expected_group.len() {
+            if topic_hist[k].id != expected_group[k].id {
+                t.show("topic_hist_item_mismatch", "${topic_hist[k].id} != ${expected_group[k].id}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn pbt_run_version_chain_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(db) = pbt_open_db("/db/pbt_chains.db") else { return false }
+    defer bsqlite.Database.close(move db)
+
+    let notes = pbt_note_pool()
+    let active_or_forgotten_ids: Vec<str> = []
+    let steps = t.uint_span(10, 22)
+    let now_ms: i64 = 2_000_000
+    let seq: u64 = 1
+
+    for _ in 0..steps {
+        // Strictly advance timestamp so creation and rowid order increase together.
+        now_ms += t.int_span(1, 1500)
+        let act = t.pick(10)
+        if act < 7 {
+            let (scope, label) = pbt_draw_scope(mut t)
+            let topic = pbt_draw_topic_opt(mut t)
+            let note = notes[t.pick(notes.len())].clone()
+            let pin = pbt_draw_pin_opt(mut t)
+            let inp = pbt_make_input(seq, scope, label, topic, note, pin)
+            seq += 1
+            let res = store_remember(mut db, inp, now_ms)?
+            if !active_or_forgotten_ids.contains(res.id) {
+                active_or_forgotten_ids.push(res.id)
+            }
+        } else if act < 9 {
+            let target = match pbt_draw_topic_opt(mut t) {
+                .Some(tp) => tp,
+                .None => "1",
+            }
+            let _ = store_forget(mut db, target, "repo:a", "a", now_ms)?
+        } else if active_or_forgotten_ids.len() > 0 {
+            let target = active_or_forgotten_ids[t.pick(active_or_forgotten_ids.len())].clone()
+            let _ = store_forget(mut db, target, "repo:a", "a", now_ms)?
+        }
+    }
+    now_ms += 100
+    pbt_verify_history_chains(mut db, now_ms, mut t)?
+}
+
+test "pbt 14.3.2: version-chain acyclicity and store_history consistency" {
+    verify.property(
+        verify.TrialOptions { name: "pbt-version-chains", seed: 0x1430_0002u64, trials: 16 },
+        |mut t: std.Tape| -> bool {
+            let res = try {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    pbt_run_version_chain_trial(mut t)?
+                }
+            }
+            match res {
+                .Ok(ok) => ok,
+                .Err(e) => {
+                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    false
+                }
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3. Active-only visibility in `brief` and `recall`
+// ---------------------------------------------------------------------------
+
+priv fn pbt_run_active_visibility_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(db) = pbt_open_db("/db/pbt_visibility.db") else { return false }
+    defer bsqlite.Database.close(move db)
+
+    let cjk_1 = pbt_scalars_to_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
+    let cjk_2 = pbt_scalars_to_str([0x6570u32, 0x636Eu32, 0x5E93u32, 0x7D22u32, 0x5F15u32])
+    let cjk_sub2_1 = pbt_scalars_to_str([0x7F72u32, 0x5206u32])
+    let cjk_sub1_1 = pbt_scalar_to_str(0x7F72u32)
+    let cjk_sub2_2 = pbt_scalars_to_str([0x636Eu32, 0x5E93u32])
+    let cjk_sub1_2 = pbt_scalar_to_str(0x7D22u32)
+
+    let vocab_notes: Vec<str> = [
+        "Alpha release gate requires green CI ${cjk_1}.",
+        "Beta migration checks ${cjk_2} schema.",
+        "Gamma rollback uses immutable tags.",
+        "Delta service runs Postgres locally.",
+        "Epsilon ${cjk_1} ${cjk_2} bilingual rule.",
+    ]
+
+    let steps = t.uint_span(12, 22)
+    let now_ms: i64 = 3_000_000
+    let seq: u64 = 1
+
+    for _ in 0..steps {
+        now_ms += t.int_span(10, 1000)
+        let act = t.pick(10)
+        if act < 7 {
+            let sc_pick = t.pick(5)
+            let (scope, label) = if sc_pick < 2 {
+                ("repo:a", "a")
+            } else if sc_pick < 4 {
+                ("global", "global")
+            } else {
+                ("repo:other", "other")
+            }
+            let topic = pbt_draw_topic_opt(mut t)
+            let note = vocab_notes[t.pick(vocab_notes.len())].clone()
+            let pin = pbt_draw_pin_opt(mut t)
+            let _ = store_remember(mut db, pbt_make_input(seq, scope, label, topic, note, pin), now_ms)?
+            seq += 1
+        } else {
+            let target = match pbt_draw_topic_opt(mut t) {
+                .Some(tp) => tp,
+                .None => "${t.uint_span(1, 6)}",
+            }
+            let _ = store_forget(mut db, target, "repo:a", "a", now_ms)?
+        }
+    }
+
+    let status_rs = db.query("SELECT id, status, scope FROM memories")?
+    let status_by_id: Map<str, str> = Map.new<str, str>()
+    let scope_by_id: Map<str, str> = Map.new<str, str>()
+    let terminal_ids: Vec<str> = []
+    for r in 0..status_rs.len() {
+        let id = st_cell_str(status_rs, r, 0) ?? ""
+        let st = st_cell_str(status_rs, r, 1) ?? ""
+        let sc = st_cell_str(status_rs, r, 2) ?? ""
+        let _ = status_by_id.insert(id.clone(), st.clone())
+        let _ = scope_by_id.insert(id.clone(), sc)
+        if st != "active" {
+            terminal_ids.push(id)
+        }
+    }
+
+    // Check brief_rows and render_brief.
+    let b_rows = brief_rows(mut db, "repo:a")?
+    for i in 0..b_rows.len() {
+        let id = b_rows[i].id.clone()
+        if (status_by_id.lookup(id.clone()) ?? "") != "active" || terminal_ids.contains(id.clone()) {
+            t.show("brief_rows_leaked_inactive", id)
+            return false
+        }
+        let sc = scope_by_id.lookup(id.clone()) ?? ""
+        if sc != "repo:a" && sc != "global" {
+            t.show("brief_rows_leaked_scope", "${id}:${sc}")
+            return false
+        }
+    }
+    let rendered = render_brief(b_rows, "a", DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, now_ms + 500)
+    for i in 0..rendered.items.len() {
+        let id = rendered.items[i].id.clone()
+        if (status_by_id.lookup(id.clone()) ?? "") != "active" || terminal_ids.contains(id) {
+            t.show("render_brief_leaked_inactive", rendered.items[i].id)
+            return false
+        }
+    }
+
+    // Check store_recall across all modes and sampled bilingual/LIKE queries.
+    let en_queries: Vec<str> = ["Alpha", "Beta", "Gamma", "Postgres", "deploy"]
+    let cjk_queries: Vec<str> = [cjk_sub2_1, cjk_sub1_1, cjk_sub2_2, cjk_sub1_2]
+    let queries: Vec<str> = [
+        en_queries[t.pick(en_queries.len())].clone(),
+        en_queries[t.pick(en_queries.len())].clone(),
+        cjk_queries[t.pick(2)].clone(),
+        cjk_queries[2 + t.pick(2)].clone(),
+    ]
+    let modes: Vec<str> = ["all", "repo", "global"]
+    for mi in 0..modes.len() {
+        let mode = modes[mi].clone()
+        for qi in 0..queries.len() {
+            let hits = store_recall(mut db, queries[qi], "repo:a", mode, 20)?
+            for hi in 0..hits.len() {
+                let hid = hits[hi].id.clone()
+                let st = status_by_id.lookup(hid.clone()) ?? ""
+                if st != "active" || terminal_ids.contains(hid.clone()) {
+                    t.show("recall_leaked_inactive", "${mode}:${queries[qi]} -> ${hid} (${st})")
+                    return false
+                }
+                let sc = scope_by_id.lookup(hid.clone()) ?? ""
+                if mode == "repo" && sc != "repo:a" {
+                    t.show("recall_repo_scope_leak", "${hid}:${sc}")
+                    return false
+                }
+                if mode == "global" && sc != "global" {
+                    t.show("recall_global_scope_leak", "${hid}:${sc}")
+                    return false
+                }
+                if mode == "all" && sc != "repo:a" && sc != "global" {
+                    t.show("recall_all_scope_leak", "${hid}:${sc}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+test "pbt 14.3.3: active-only visibility in brief and recall across scopes" {
+    verify.property(
+        verify.TrialOptions { name: "pbt-active-only-visibility", seed: 0x1430_0003u64, trials: 16 },
+        |mut t: std.Tape| -> bool {
+            let res = try {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    pbt_run_active_visibility_trial(mut t)?
+                }
+            }
+            match res {
+                .Ok(ok) => ok,
+                .Err(e) => {
+                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    false
+                }
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 4. Idempotent retries (1..=5 repeats) & in-place pin updates
+// ---------------------------------------------------------------------------
+
+priv fn pbt_run_idempotent_retries_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(db) = pbt_open_db("/db/pbt_idempotent.db") else { return false }
+    defer bsqlite.Database.close(move db)
+
+    let notes = pbt_note_pool()
+    let steps = t.uint_span(5, 8)
+    let now_ms: i64 = 4_000_000
+    let seq: u64 = 1
+
+    for _ in 0..steps {
+        let (scope, label) = pbt_draw_scope(mut t)
+        let topic = pbt_draw_topic_opt(mut t)
+        let note = notes[t.pick(notes.len())].clone()
+        let pin = pbt_draw_pin_opt(mut t)
+
+        now_ms += t.int_span(10, 1000)
+        let first_inp = pbt_make_input(seq, scope, label, topic, note, pin)
+        seq += 1
+        let first = store_remember(mut db, first_inp, now_ms)?
+        let count_after_first = pbt_count_sql(mut db, "SELECT count(*) FROM memories")?
+        let fts_after_first = pbt_count_sql(mut db, "SELECT count(*) FROM memories_fts")?
+        let .Some(row_before) = load_row_by_id(mut db, first.id) else {
+            t.show("missing_stored_row", first.id)
+            return false
+        }
+
+        // Repeat the identical request k times (k in 1..=5).
+        let repeats = t.uint_span(1, 5)
+        for rep_i in 0..repeats {
+            now_ms += t.int_span(1, 500)
+            let retry_id = if rep_i % 2 == 0 { first.id.clone() } else { make_memory_id(seq) }
+            seq += 1
+            let retry_inp = RememberInput {
+                id: retry_id,
+                scope: scope.clone(),
+                scope_label: label.clone(),
+                topic: topic.clone(),
+                note: note.clone(),
+                pin,
+                source_agent: "pbt",
+            }
+            let retry_res = store_remember(mut db, retry_inp, now_ms)?
+            if !retry_res.unchanged {
+                t.show("retry_not_unchanged", "rep=${rep_i} id=${retry_res.id}")
+                return false
+            }
+            if retry_res.id != first.id || retry_res.created_at != first.created_at || retry_res.pinned != first.pinned {
+                t.show("retry_metadata_changed", "${retry_res.id}@${retry_res.created_at} vs ${first.id}@${first.created_at}")
+                return false
+            }
+            let count_now = pbt_count_sql(mut db, "SELECT count(*) FROM memories")?
+            let fts_now = pbt_count_sql(mut db, "SELECT count(*) FROM memories_fts")?
+            if count_now != count_after_first || fts_now != fts_after_first {
+                t.show("retry_added_rows", "mem=${count_now}/${count_after_first} fts=${fts_now}/${fts_after_first}")
+                return false
+            }
+        }
+
+        // Same-note different-pin must update `pinned` in place without adding rows or changing supersedes_id.
+        let flipped_pin = !first.pinned
+        now_ms += t.int_span(1, 500)
+        let pin_inp = pbt_make_input(seq, scope, label, topic, note, .Some(flipped_pin))
+        seq += 1
+        let pin_res = store_remember(mut db, pin_inp, now_ms)?
+        if pin_res.unchanged || pin_res.pinned != flipped_pin || pin_res.id != first.id || pin_res.created_at != first.created_at {
+            t.show("pin_update_result_bad", "unchanged=${pin_res.unchanged} pinned=${pin_res.pinned} id=${pin_res.id}")
+            return false
+        }
+        let count_after_pin = pbt_count_sql(mut db, "SELECT count(*) FROM memories")?
+        let fts_after_pin = pbt_count_sql(mut db, "SELECT count(*) FROM memories_fts")?
+        if count_after_pin != count_after_first || fts_after_pin != fts_after_first {
+            t.show("pin_update_row_delta", "mem=${count_after_pin}/${count_after_first}")
+            return false
+        }
+        let .Some(row_after) = load_row_by_id(mut db, first.id) else {
+            t.show("missing_row_after_pin", first.id)
+            return false
+        }
+        if row_after.pinned != flipped_pin || row_after.supersedes_id != row_before.supersedes_id || row_after.created_at != row_before.created_at {
+            t.show("pin_update_mutated_chain", "${row_after.id} pinned=${row_after.pinned}")
+            return false
+        }
+    }
+    true
+}
+
+test "pbt 14.3.4: idempotent retries (1..=5 repeats) and in-place pin updates" {
+    verify.property(
+        verify.TrialOptions { name: "pbt-idempotent-retries", seed: 0x1430_0004u64, trials: 16 },
+        |mut t: std.Tape| -> bool {
+            let res = try {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    pbt_run_idempotent_retries_trial(mut t)?
+                }
+            }
+            match res {
+                .Ok(ok) => ok,
+                .Err(e) => {
+                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    false
+                }
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 5. Arbitrary byte-budget & UTF-8 safety (`render_brief`, `utf8_prefix`, `utf8_truncate_ellipsis`)
+// ---------------------------------------------------------------------------
+
+priv fn pbt_draw_brief_note(mut t: std.Tape) -> str {
+    let mode = t.pick(4)
+    if mode == 0 {
+        // Long CJK run (up to ~600 bytes) to exercise mid-scalar truncation under small budgets.
+        let cps = pbt_draw_cjk_cps(mut t, 24, 160)
+        pbt_scalars_to_str(cps.view_of())
+    } else if mode == 1 {
+        // Mixed 1/2/3/4-byte UTF-8 note without embedded newlines.
+        pbt_draw_multibyte_str(mut t, 1, 96, false)
+    } else if mode == 2 {
+        // Very short multi-byte note (1..=6 scalars).
+        pbt_draw_multibyte_str(mut t, 1, 6, false)
+    } else {
+        // Long mixed 1/2/3/4-byte note.
+        pbt_draw_multibyte_str(mut t, 40, 220, false)
+    }
+}
+
+priv fn pbt_draw_brief_topic(mut t: std.Tape, idx: u64) -> Option<str> {
+    let k = t.pick(4)
+    if k == 0 {
+        .None
+    } else if k == 1 {
+        .Some("topic-${idx % 7}")
+    } else if k == 2 {
+        let cps = pbt_draw_cjk_cps(mut t, 1, 6)
+        .Some(pbt_scalars_to_str(cps.view_of()))
+    } else {
+        let cjk = pbt_scalars_to_str(pbt_draw_cjk_cps(mut t, 1, 3).view_of())
+        .Some("rule-${cjk}-${idx % 5}")
+    }
+}
+
+priv fn pbt_run_brief_budget_trial(mut t: std.Tape) -> bool {
+    let row_count = t.uint_span(0, 36)
+    let repo_label = if t.pick(3) == 0 {
+        let cjk = pbt_scalars_to_str(pbt_draw_cjk_cps(mut t, 1, 3).view_of())
+        "repo-${cjk}"
+    } else {
+        "membox"
+    }
+    let rows: Vec<BriefRow> = Vec.with_capacity(row_count)
+    for i in 0..row_count {
+        let is_repo = t.bool()
+        let scope = if is_repo { "repo:a" } else { "global" }
+        let scope_label = if is_repo { repo_label.clone() } else { "global" }
+        rows.push(BriefRow {
+            id: make_memory_id(i + 1),
+            scope,
+            scope_label,
+            topic: pbt_draw_brief_topic(mut t, i),
+            note: pbt_draw_brief_note(mut t),
+            pinned: t.bool(),
+            recall_count: t.int_span(0, 10),
+            source_agent: "opencode",
+            created_at: 1_000_000 + (i.to_i64() * 1000),
+            depth: t.int_span(0, 4),
+        })
+    }
+
+    let max_bytes = if t.bool() {
+        t.uint_span(48, 1024)
+    } else {
+        t.uint_span(512, 8192)
+    }
+    let max_items = t.uint_span(1, 50)
+    let now_ms: i64 = 5_000_000
+
+    let rendered = render_brief(rows, repo_label, max_bytes, max_items, now_ms)
+    if rendered.bytes != rendered.text.len() {
+        t.show("bytes_len_mismatch", "${rendered.bytes} != ${rendered.text.len()}")
+        return false
+    }
+    if rendered.bytes > max_bytes {
+        t.show("exceeded_max_bytes", "${rendered.bytes} > ${max_bytes}")
+        return false
+    }
+    if (try std.bytes.validate_utf8(std.bytes.of_str(rendered.text).view_of())).is_err() {
+        t.show("invalid_utf8_brief", "max_bytes=${max_bytes}")
+        return false
+    }
+    if rendered.items.len() > max_items || rendered.items.len() > rows.len() {
+        t.show("items_exceeded", "items=${rendered.items.len()} max_items=${max_items} rows=${rows.len()}")
+        return false
+    }
+    if rendered.omitted != rows.len() - rendered.items.len() {
+        t.show("omitted_mismatch", "${rendered.omitted} != ${rows.len() - rendered.items.len()}")
+        return false
+    }
+    for k in 0..rendered.items.len() {
+        if rendered.items[k].id != rows[k].id || rendered.items[k].note != rows[k].note {
+            t.show("structured_item_corrupted", "idx=${k}")
+            return false
+        }
+    }
+    if rendered.omitted > 0 {
+        let header = "membox  repo: ${repo_label}  +  global\n"
+        let footer_core = "(+${rendered.omitted} more, use recall)"
+        let footer_line = "${footer_core}\n"
+        if header.len() + footer_line.len() <= max_bytes && !rendered.text.contains(footer_core) {
+            t.show("missing_omission_footer", "max_bytes=${max_bytes} omitted=${rendered.omitted}")
+            return false
+        }
+    }
+    true
+}
+
+test "pbt 14.3.5a: render_brief respects arbitrary byte budgets and UTF-8 boundaries" {
+    verify.property(
+        verify.TrialOptions { name: "pbt-brief-budget-utf8", seed: 0x1430_0005u64, trials: 160 },
+        |mut t: std.Tape| -> bool {
+            pbt_run_brief_budget_trial(mut t)
+        },
+    )
+}
+
+test "pbt 14.3.5b: utf8_prefix and utf8_truncate_ellipsis preserve UTF-8 across 0..=len+8" {
+    verify.property(
+        verify.TrialOptions { name: "pbt-utf8-truncation-helpers", seed: 0x1430_0055u64, trials: 200 },
+        |mut t: std.Tape| -> bool {
+            let s = pbt_draw_multibyte_str(mut t, 0, 28, true)
+            let slen = s.len()
+            let hi = slen + 8
+            for lim in 0..=hi {
+                let p = utf8_prefix(s, lim)
+                if p.len() > lim || p.len() > slen {
+                    t.show("prefix_too_long", "lim=${lim} plen=${p.len()} slen=${slen}")
+                    return false
+                }
+                if (try std.bytes.validate_utf8(std.bytes.of_str(p).view_of())).is_err() {
+                    t.show("prefix_invalid_utf8", "lim=${lim}")
+                    return false
+                }
+                if !s.is_char_boundary(p.len()) || !s.starts_with(p) {
+                    t.show("prefix_not_boundary", "lim=${lim} plen=${p.len()}")
+                    return false
+                }
+                if lim >= slen {
+                    if p != s {
+                        t.show("prefix_not_full", "lim=${lim}")
+                        return false
+                    }
+                } else {
+                    let next_char = std.text.decode_char(s, p.len())
+                    if p.len() + next_char.len <= lim {
+                        t.show("prefix_not_maximal", "lim=${lim} plen=${p.len()} next=${next_char.len}")
+                        return false
+                    }
+                }
+
+                let e = utf8_truncate_ellipsis(s, lim)
+                if e.len() > lim {
+                    t.show("ellipsis_too_long", "lim=${lim} elen=${e.len()}")
+                    return false
+                }
+                if (try std.bytes.validate_utf8(std.bytes.of_str(e).view_of())).is_err() {
+                    t.show("ellipsis_invalid_utf8", "lim=${lim}")
+                    return false
+                }
+                if lim >= slen {
+                    if e != s {
+                        t.show("ellipsis_changed_untruncated", "lim=${lim}")
+                        return false
+                    }
+                } else if lim <= 3 {
+                    if e != p {
+                        t.show("ellipsis_tiny_budget_mismatch", "lim=${lim}")
+                        return false
+                    }
+                } else {
+                    if !e.ends_with("...") || !s.starts_with(e[0..e.len() - 3]) {
+                        t.show("ellipsis_bad_suffix", "lim=${lim} e=${e}")
+                        return false
+                    }
+                }
+            }
+            true
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 6. CJK bigram reconstruction & substring recall hits
+// ---------------------------------------------------------------------------
+
+test "pbt 14.3.6a: CJK bigram tokenization and exact run reconstruction (1..=32 scalars)" {
+    verify.property(
+        verify.TrialOptions { name: "pbt-cjk-bigram-reconstruct", seed: 0x1430_0006u64, trials: 240 },
+        |mut t: std.Tape| -> bool {
+            let cps = pbt_draw_cjk_cps(mut t, 1, 32)
+            let s = pbt_scalars_to_str(cps.view_of())
+            let toks = cjk_bigram_list(s)
+            let expected_len: u64 = if cps.len() == 1 { 1 } else { cps.len() - 1 }
+            if toks.len() != expected_len {
+                t.show("bigram_count_mismatch", "${toks.len()} != ${expected_len}")
+                return false
+            }
+            let rebuilt = reconstruct_cjk_run(toks.view_of())
+            if rebuilt != s {
+                t.show("reconstruct_mismatch", "len=${cps.len()}")
+                return false
+            }
+            let joined = cjk_bigrams(s)
+            if joined != std.text.join(toks, " ") {
+                t.show("joined_bigrams_mismatch", "len=${cps.len()}")
+                return false
+            }
+            if cps.len() >= 2 {
+                let idx = t.pick(cps.len() - 1)
+                let sub2 = pbt_scalars_slice_str(cps.view_of(), idx, idx + 2)
+                if toks[idx] != sub2 || !joined.contains(sub2) {
+                    t.show("missing_2char_bigram", "idx=${idx}")
+                    return false
+                }
+            }
+            true
+        },
+    )
+}
+
+priv fn pbt_run_cjk_recall_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(db) = pbt_open_db("/db/pbt_cjk_recall.db") else { return false }
+    defer bsqlite.Database.close(move db)
+
+    let cps = pbt_draw_cjk_cps(mut t, 1, 32)
+    let s = pbt_scalars_to_str(cps.view_of())
+    let toks = cjk_bigram_list(s)
+    if reconstruct_cjk_run(toks.view_of()) != s {
+        t.show("reconstruct_failed", "len=${cps.len()}")
+        return false
+    }
+
+    let wrap_mode = t.pick(3)
+    let note = if wrap_mode == 0 {
+        s.clone()
+    } else if wrap_mode == 1 {
+        "rule ${s} end"
+    } else {
+        "prefix-${s}-suffix"
+    }
+    let (target_scope, target_label) = pbt_draw_scope(mut t)
+
+    // Populate distractors before and after the target memory.
+    let d1 = pbt_scalars_to_str(pbt_draw_cjk_cps(mut t, 2, 8).view_of())
+    let d2 = pbt_scalars_to_str(pbt_draw_cjk_cps(mut t, 2, 8).view_of())
+    let _ = store_remember(mut db, pbt_make_input(1, "repo:a", "a", .Some("distractor-a"), "Other note ${d1}.", .None), 1000)?
+    let target_res = store_remember(mut db, pbt_make_input(2, target_scope, target_label, .Some("cjk-target"), note, .None), 2000)?
+    let _ = store_remember(mut db, pbt_make_input(3, "global", "global", .None, "Global distractor ${d2}.", .None), 3000)?
+
+    if cps.len() >= 2 {
+        let i = t.pick(cps.len() - 1)
+        let sub2 = pbt_scalars_slice_str(cps.view_of(), i, i + 2)
+        if !cjk_bigrams(s).contains(sub2) {
+            t.show("sub2_not_in_cjk_bigrams", "i=${i}")
+            return false
+        }
+        let hits2 = store_recall(mut db, sub2, "repo:a", "all", 20)?
+        let found2 = false
+        for k in 0..hits2.len() {
+            if hits2[k].id == target_res.id { found2 = true }
+        }
+        if !found2 {
+            t.show("sub2_recall_missed", "i=${i} len=${cps.len()}")
+            return false
+        }
+    }
+
+    // 1-char CJK substring recall (exercises ADR-0001 LIKE fallback, especially interior chars).
+    let j = if cps.len() >= 3 && t.bool() {
+        t.uint_span(1, cps.len() - 2)
+    } else {
+        t.pick(cps.len())
+    }
+    let sub1 = pbt_scalars_slice_str(cps.view_of(), j, j + 1)
+    let hits1 = store_recall(mut db, sub1, "repo:a", "all", 20)?
+    let found1 = false
+    for k in 0..hits1.len() {
+        if hits1[k].id == target_res.id { found1 = true }
+    }
+    if !found1 {
+        t.show("sub1_recall_missed", "j=${j} len=${cps.len()}")
+        return false
+    }
+    true
+}
+
+test "pbt 14.3.6b: CJK 2-char bigram and 1-char LIKE substring recall hits" {
+    verify.property(
+        verify.TrialOptions { name: "pbt-cjk-substring-recall", seed: 0x1430_0066u64, trials: 20 },
+        |mut t: std.Tape| -> bool {
+            let res = try {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    pbt_run_cjk_recall_trial(mut t)?
+                }
+            }
+            match res {
+                .Ok(ok) => ok,
+                .Err(e) => {
+                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    false
+                }
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 7. Hostile FTS5 query safety
+// ---------------------------------------------------------------------------
+
+priv fn pbt_draw_hostile_fragment(mut t: std.Tape) -> str {
+    let ideographic_space = pbt_scalar_to_str(0x3000u32)
+    let fixed: Vec<str> = [
+        "\"",
+        "\"\"",
+        "\"\"\"",
+        "*",
+        "**",
+        "AND",
+        "OR",
+        "NOT",
+        "NEAR",
+        "NEAR/3",
+        "(",
+        ")",
+        "{",
+        "}",
+        "[",
+        "]",
+        ":",
+        "^",
+        "+",
+        "-",
+        "\\",
+        "%",
+        "_",
+        "'",
+        ";",
+        "=",
+        " ",
+        "\t",
+        "\n",
+        "\r",
+        ideographic_space,
+        "deploy",
+        "topic",
+        "note",
+        "cjk",
+        "mb_0001",
+    ]
+    let pick = t.pick(fixed.len() + 4)
+    if pick < fixed.len() {
+        fixed[pick].clone()
+    } else {
+        // Random 1..=3 CJK characters mixed directly into hostile punctuation.
+        let cps = pbt_draw_cjk_cps(mut t, 1, 3)
+        pbt_scalars_to_str(cps.view_of())
+    }
+}
+
+priv fn pbt_draw_hostile_query(mut t: std.Tape) -> str {
+    let pieces = t.uint_span(1, 14)
+    let out = ""
+    for _ in 0..pieces {
+        out.push(pbt_draw_hostile_fragment(mut t))
+    }
+    if out.len() == 0 {
+        "\""
+    } else {
+        out
+    }
+}
+
+priv fn pbt_run_hostile_fts_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(db) = pbt_open_db("/db/pbt_hostile.db") else { return false }
+    defer bsqlite.Database.close(move db)
+
+    let cjk_phrase = pbt_scalars_to_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
+    let _ = store_remember(mut db, pbt_make_input(1, "repo:a", "a", .Some("deploy-branch"), "Deploy \"quoted\" branch * ${cjk_phrase}.", .Some(true)), 1000)?
+    let _ = store_remember(mut db, pbt_make_input(2, "repo:a", "a", .Some("sql-like"), "Handle 100% _underscore_ AND/OR/NOT tokens.", .None), 2000)?
+    let _ = store_remember(mut db, pbt_make_input(3, "global", "global", .None, "Global note with (parens) [brackets] {braces} : ^ + - \\.", .None), 3000)?
+    // Also exercise superseded and forgotten rows in the same DB.
+    let _ = store_remember(mut db, pbt_make_input(4, "repo:a", "a", .Some("deploy-branch"), "Updated deploy note ${cjk_phrase}.", .None), 4000)?
+    let _ = store_forget(mut db, "sql-like", "repo:a", "a", 5000)?
+
+    let modes: Vec<str> = ["all", "repo", "global"]
+    for _ in 0..8 {
+        let q = pbt_draw_hostile_query(mut t)
+        let mode = modes[t.pick(modes.len())].clone()
+        let limit = t.uint_span(1, 20)
+        let recall_res = try store_recall(mut db, q, "repo:a", mode, limit)
+        match recall_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                t.show("hostile_query", q)
+                t.show("store_recall_error", bsqlite.error_text(e))
+                return false
+            }
+        }
+        let terms = query_terms(q)
+        for i in 0..terms.len() {
+            let expr = term_expr(terms[i])
+            let probe_res = try fts_probe(mut db, expr, 16)
+            match probe_res {
+                .Ok(_) => (),
+                .Err(e) => {
+                    t.show("hostile_query", q)
+                    t.show("term_expr", expr)
+                    t.show("fts_probe_error", bsqlite.error_text(e))
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+test "pbt 14.3.7: hostile FTS5 operators and punctuation never cause SQL errors" {
+    verify.property(
+        verify.TrialOptions { name: "pbt-hostile-fts5-queries", seed: 0x1430_0007u64, trials: 16 },
+        |mut t: std.Tape| -> bool {
+            let res = try {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    pbt_run_hostile_fts_trial(mut t)?
+                }
+            }
+            match res {
+                .Ok(ok) => ok,
+                .Err(e) => {
+                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    false
+                }
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 8. `brief` tier ordering (pinned always before unpinned)
+// ---------------------------------------------------------------------------
+
+priv fn pbt_brief_row_tier(r: BriefRow) -> u64 {
+    if r.pinned {
+        0
+    } else if r.topic.is_some() {
+        1
+    } else {
+        2
+    }
+}
+
+priv fn pbt_brief_item_tier(it: BriefItem) -> u64 {
+    if it.pinned {
+        0
+    } else if it.topic.is_some() {
+        1
+    } else {
+        2
+    }
+}
+
+priv fn pbt_run_brief_ordering_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(db) = pbt_open_db("/db/pbt_brief_order.db") else { return false }
+    defer bsqlite.Database.close(move db)
+
+    let topics: Vec<str> = [
+        "alpha-rule",
+        "beta-rule",
+        "gamma-rule",
+        "delta-rule",
+        "epsilon-rule",
+        "zeta-rule",
+    ]
+    let recall_words: Vec<str> = ["kwone", "kwtwo", "kwthree", "kwfour"]
+
+    let ops = t.uint_span(10, 20)
+    let seq: u64 = 1
+    for _ in 0..ops {
+        let (scope, label) = pbt_draw_scope(mut t)
+        let topic: Option<str> = if t.pick(3) == 0 {
+            .None
+        } else {
+            .Some(topics[t.pick(topics.len())].clone())
+        }
+        let kw = recall_words[t.pick(recall_words.len())].clone()
+        let note = "Memory ${seq} with ${kw} payload."
+        let pin = pbt_draw_pin_opt(mut t)
+        // Out-of-order and tied timestamps from a discrete grid to test tie-breaks.
+        let created_at: i64 = 1000 + (t.pick(8).to_i64() * 500)
+        let _ = store_remember(mut db, pbt_make_input(seq, scope, label, topic, note, pin), created_at)?
+        seq += 1
+    }
+
+    // Drive varied recall_count values across active rows.
+    let recall_rounds = t.uint_span(0, 3)
+    for _ in 0..recall_rounds {
+        let kw = recall_words[t.pick(recall_words.len())].clone()
+        let _ = store_recall(mut db, kw, "repo:a", "all", 10)?
+    }
+
+    let rows = brief_rows(mut db, "repo:a")?
+
+    // Check pairwise ordering laws on brief_rows.
+    if rows.len() >= 2 {
+        for i in 0..(rows.len() - 1) {
+            let a = rows[i]
+            let b = rows[i + 1]
+            if !a.pinned && b.pinned {
+                t.show("unpinned_before_pinned", "${a.id} before ${b.id}")
+                return false
+            }
+            let ta = pbt_brief_row_tier(a)
+            let tb = pbt_brief_row_tier(b)
+            if ta > tb {
+                t.show("tier_order_violation", "tier ${ta} before ${tb}")
+                return false
+            }
+            if ta == tb {
+                let a_repo = a.scope != "global"
+                let b_repo = b.scope != "global"
+                if !a_repo && b_repo {
+                    t.show("global_before_repo_in_tier", "tier=${ta} ${a.id} before ${b.id}")
+                    return false
+                }
+                if a_repo == b_repo {
+                    if ta == 1 {
+                        let a_sig = a.recall_count + a.depth
+                        let b_sig = b.recall_count + b.depth
+                        if a_sig < b_sig {
+                            t.show("signal_order_violation", "${a_sig} < ${b_sig}")
+                            return false
+                        }
+                        if a_sig == b_sig {
+                            if a.created_at < b.created_at || (a.created_at == b.created_at && a.id >= b.id) {
+                                t.show("tier1_tiebreak_violation", "${a.id}@${a.created_at} vs ${b.id}@${b.created_at}")
+                                return false
+                            }
+                        }
+                    } else {
+                        if a.created_at < b.created_at || (a.created_at == b.created_at && a.id >= b.id) {
+                            t.show("created_tiebreak_violation", "tier=${ta} ${a.id}@${a.created_at} vs ${b.id}@${b.created_at}")
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check render_brief.items preserves exact prefix and tier/scope invariants.
+    let max_bytes = t.uint_span(512, 8192)
+    let max_items = t.uint_span(1, 50)
+    let rendered = render_brief(rows, "a", max_bytes, max_items, 50_000)
+    if rendered.items.len() > rows.len() {
+        t.show("render_items_gt_rows", "${rendered.items.len()} > ${rows.len()}")
+        return false
+    }
+    for k in 0..rendered.items.len() {
+        let it = rendered.items[k]
+        if it.n != k + 1 || it.id != rows[k].id || it.pinned != rows[k].pinned {
+            t.show("render_item_prefix_mismatch", "k=${k} id=${it.id} want=${rows[k].id}")
+            return false
+        }
+    }
+    if rendered.items.len() >= 2 {
+        for k in 0..(rendered.items.len() - 1) {
+            let ia = rendered.items[k]
+            let ib = rendered.items[k + 1]
+            if !ia.pinned && ib.pinned {
+                t.show("render_unpinned_before_pinned", "${ia.id} before ${ib.id}")
+                return false
+            }
+            let ita = pbt_brief_item_tier(ia)
+            let itb = pbt_brief_item_tier(ib)
+            if ita > itb {
+                t.show("render_tier_violation", "${ita} > ${itb}")
+                return false
+            }
+            if ita == itb {
+                let ia_repo = ia.scope != "global"
+                let ib_repo = ib.scope != "global"
+                if !ia_repo && ib_repo {
+                    t.show("render_global_before_repo", "tier=${ita}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+test "pbt 14.3.8: brief tier ordering places pinned first, topic rules by signal, repo before global" {
+    verify.property(
+        verify.TrialOptions { name: "pbt-brief-tier-ordering", seed: 0x1430_0008u64, trials: 16 },
+        |mut t: std.Tape| -> bool {
+            let res = try {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    pbt_run_brief_ordering_trial(mut t)?
+                }
+            }
+            match res {
+                .Ok(ok) => ok,
+                .Err(e) => {
+                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    false
+                }
+            }
+        },
+    )
+}
