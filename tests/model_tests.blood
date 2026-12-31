@@ -631,74 +631,75 @@ test "pure lifecycle planners cover status, remember branches, pin inheritance, 
 }
 
 test "store and formal model agree on post-forgotten chain continuation, pin inheritance, and forget rejection" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        prepare_db_path("/db/lifecycle_parity.db")?
-        let db = open_for_write("/db/lifecycle_parity.db")?
-        defer bsqlite.Database.close(move db)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        let db_path = "/db/lifecycle_parity.db"
+        let info = ScopeInfo {
+            scope: "repo:p",
+            scope_label: "p",
+            anchor_dir: "/work/p",
+        }
 
         // 1. Insert pinned v1, evolve to v2 with pin = .None (inherits pinned = true, recall_count = 1).
         let v1 = store_remember(
-            mut db,
+            db_path,
+            info,
             RememberInput {
-                id: make_memory_id(1),
-                scope: "repo:p",
-                scope_label: "p",
                 topic: .Some("deploy"),
                 note: "v1",
+                global: false,
                 pin: .Some(true),
                 source_agent: "test",
+                id_override: .Some(make_memory_id(1)),
             },
-            1000,
         )?
         assert v1.pinned == true
         assert v1.supersedes_id is .None
 
         let v2 = store_remember(
-            mut db,
+            db_path,
+            info,
             RememberInput {
-                id: make_memory_id(2),
-                scope: "repo:p",
-                scope_label: "p",
                 topic: .Some("deploy"),
                 note: "v2",
+                global: false,
                 pin: .None,
                 source_agent: "test",
+                id_override: .Some(make_memory_id(2)),
             },
-            2000,
         )?
         assert v2.pinned == true
         assert v2.supersedes_id == .Some(v1.id.clone())
         assert v2.superseded_id == .Some(v1.id.clone())
 
         // Superseded v1 cannot be forgotten by internal id.
-        let reject_sup = store_forget(mut db, v1.id, "repo:p", "p", 2500)?
+        let reject_sup = store_forget(db_path, info, v1.id)?
         assert reject_sup is .None
 
         // Forget active v2, then repeat forget idempotently.
-        let f1 = store_forget(mut db, "deploy", "repo:p", "p", 3000)?
+        let f1 = store_forget(db_path, info, "deploy")?
         assert f1 is .Some(fo1) && fo1.id == v2.id && fo1.status == "forgotten" && !fo1.unchanged
-        let f2 = store_forget(mut db, v2.id, "repo:p", "p", 3500)?
+        let f2 = store_forget(db_path, info, v2.id)?
         assert f2 is .Some(fo2) && fo2.id == v2.id && fo2.status == "forgotten" && fo2.unchanged
 
         // Re-remembering the forgotten topic with pin = .None links supersedes_id to v2 and starts unpinned.
         let v3 = store_remember(
-            mut db,
+            db_path,
+            info,
             RememberInput {
-                id: make_memory_id(3),
-                scope: "repo:p",
-                scope_label: "p",
                 topic: .Some("deploy"),
                 note: "v3",
+                global: false,
                 pin: .None,
                 source_agent: "test",
+                id_override: .Some(make_memory_id(3)),
             },
-            4000,
         )?
         assert v3.pinned == false
         assert v3.supersedes_id == .Some(v2.id.clone())
         assert v3.superseded_id is .None
 
-        let hist = store_history(mut db, "deploy", "repo:p", "p", 5000)
+        let hist = store_history(db_path, info, "deploy")?
         assert hist is .Some
         let chain = match hist { .Some(c) => c, .None => [] }
         assert chain.len() == 3

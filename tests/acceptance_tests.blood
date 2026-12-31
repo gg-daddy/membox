@@ -528,17 +528,15 @@ test "acceptance: TempDir worktree shares repo scope while duplicate-named repo 
         assert !wt_brief.is_error()
         let wt_rec = mcp_handle_recall("{\"query\":\"architecture\"}", db_path, wt_info)
         assert !wt_rec.is_error()
-        let db = open_for_read(db_path)?
-        defer bsqlite.Database.close(move db)
-        let wt_rows = brief_rows(mut db, wt_info.scope)?
-        assert wt_rows.len() == 2
-        assert wt_rows[0].note == "Alpha architecture uses event sourcing."
-        assert wt_rows[1].note == "Global English commit rule."
+        let wt_b = store_brief(db_path, wt_info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
+        assert wt_b.items.len() == 2
+        assert wt_b.items[0].note == "Alpha architecture uses event sourcing."
+        assert wt_b.items[1].note == "Global English commit rule."
 
-        let dup_rows = brief_rows(mut db, dup_info.scope)?
-        assert dup_rows.len() == 2
-        assert dup_rows[0].note == "Beta architecture uses monolith CRUD."
-        assert dup_rows[1].note == "Global English commit rule."
+        let dup_b = store_brief(db_path, dup_info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
+        assert dup_b.items.len() == 2
+        assert dup_b.items[0].note == "Beta architecture uses monolith CRUD."
+        assert dup_b.items[1].note == "Global English commit rule."
 
         // Evolving topic from linked worktree updates main repo's active view while Beta stays untouched.
         provide { AccRandom(704) } {
@@ -549,13 +547,14 @@ test "acceptance: TempDir worktree shares repo scope while duplicate-named repo 
             )
             assert !r_evolve.is_error()
         }
-        let main_rows_after = brief_rows(mut db, main_info.scope)?
-        assert main_rows_after.len() == 2
-        assert main_rows_after[0].note == "Alpha architecture evolved in linked worktree."
-        assert main_rows_after[0].depth == 1
-        assert main_rows_after[0].pinned
-        let dup_rows_after = brief_rows(mut db, dup_info.scope)?
-        assert dup_rows_after[0].note == "Beta architecture uses monolith CRUD."
+        let main_b_after = store_brief(db_path, main_info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
+        assert main_b_after.items.len() == 2
+        assert main_b_after.items[0].note == "Alpha architecture evolved in linked worktree."
+        assert main_b_after.items[0].pinned
+        let main_hist = store_history(db_path, main_info, "arch-style")?
+        assert (match main_hist { .Some(c) => c.len(), .None => 0 }) == 2
+        let dup_b_after = store_brief(db_path, dup_info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
+        assert dup_b_after.items[0].note == "Beta architecture uses monolith CRUD."
     }
 }
 

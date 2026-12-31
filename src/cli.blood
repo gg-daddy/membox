@@ -77,10 +77,12 @@ priv fn emit_error(command: str, json_mode: bool, code: str, message: str, exit_
     exit_code
 }
 
-priv fn db_error_exit(command: str, json_mode: bool, e: bsqlite.Error) -> u8 needs { std.sys.Stdio } {
+priv fn store_error_exit(command: str, json_mode: bool, e: StoreError) -> u8 needs { std.sys.Stdio } {
     match e {
-        .Busy => emit_error(command, json_mode, "busy", "database busy, retry", 4),
-        _ => emit_error(command, json_mode, "database", bsqlite.error_text(e), 1),
+        StoreError.PrepareDb(_) => emit_error(command, json_mode, "io", "cannot prepare database directory", 1),
+        StoreError.IdGen(msg) => emit_error(command, json_mode, "io", msg, 1),
+        StoreError.Sqlite(.Busy) => emit_error(command, json_mode, "busy", "database busy, retry", 4),
+        StoreError.Sqlite(se) => emit_error(command, json_mode, "database", bsqlite.error_text(se), 1),
     }
 }
 
@@ -228,35 +230,18 @@ priv fn run_brief(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         print_help()
         return 0
     }
-    let db_path_res = try resolve_db_path(parsed.db)
-    let db_path = match db_path_res {
+    let db_path = match try resolve_db_path(parsed.db) {
         .Ok(v) => v,
         .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
-    }
-    let prep_res = try prepare_db_path(db_path)
-    match prep_res {
-        .Ok(_) => (),
-        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot prepare database directory", 1),
     }
     let info = match detect_scope_opt() {
         .Some(v) => v,
         .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
     }
-    let db_res = try open_for_read(db_path)
-    let db = match db_res {
-        .Ok(d) => d,
-        .Err(e) => return db_error_exit(cmd, json_mode, e),
-    }
-    defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
-    let rows_res = try brief_rows(mut db, info.scope)
-    let raw_rows = match rows_res {
+    let rendered = match try store_brief(db_path, info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS) {
         .Ok(v) => v,
-        .Err(e) => return db_error_exit(cmd, json_mode, e),
+        .Err(e) => return store_error_exit(cmd, json_mode, e),
     }
-    let rows = apply_repo_label_brief(move raw_rows, info.scope, repo_label)
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let rendered = render_brief(rows, repo_label, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, now_ms)
     if !json_mode {
         emit_out(rendered.text)
         return 0
@@ -274,7 +259,7 @@ priv fn run_brief(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         topics_json.push(json_quote(rendered.topics_in_use[i]))
     }
     topics_json.push("]")
-    let js = "{\"ok\":true,\"command\":\"membox\",\"data\":{\"repo\":${json_quote(repo_label)},\"items\":${items_json},\"topics_in_use\":${topics_json},\"omitted\":${rendered.omitted},\"bytes\":${rendered.bytes}}}\n"
+    let js = "{\"ok\":true,\"command\":\"membox\",\"data\":{\"repo\":${json_quote(rendered.repo)},\"items\":${items_json},\"topics_in_use\":${topics_json},\"omitted\":${rendered.omitted},\"bytes\":${rendered.bytes}}}\n"
     emit_out(js)
     0
 }
@@ -288,29 +273,15 @@ priv fn run_remember(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         .Err(e) => return emit_error(cmd, json_mode, "usage", e.msg, 2),
     }
     json_mode = parsed.json
-    let db_path_res = try resolve_db_path(parsed.db)
-    let db_path = match db_path_res {
+    let db_path = match try resolve_db_path(parsed.db) {
         .Ok(v) => v,
         .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
     }
-    let prep_res = try prepare_db_path(db_path)
-    match prep_res {
-        .Ok(_) => (),
-        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot prepare database directory", 1),
-    }
-    let scope: str = ""
-    let base_label: str = ""
-    let anchor_dir: str = ""
-    if parsed.global {
-        scope = "global"
-        base_label = "global"
+    let info = if parsed.global {
+        global_scope_info()
     } else {
         match detect_scope_opt() {
-            .Some(info) => {
-                scope = info.scope.clone()
-                base_label = info.scope_label.clone()
-                anchor_dir = info.anchor_dir.clone()
-            }
+            .Some(v) => v,
             .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
         }
     }
@@ -320,36 +291,17 @@ priv fn run_remember(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     }
     if agent.len() == 0 { return emit_error(cmd, json_mode, "usage", "empty value for --agent", 2) }
     if agent.len() > 64 { return emit_error(cmd, json_mode, "usage", "agent must be at most 64 bytes", 2) }
-    let id_res = try random_memory_id()
-    let id = match id_res {
-        .Ok(v) => v,
-        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot generate memory id", 1),
-    }
-    let db_res = try open_for_write(db_path)
-    let db = match db_res {
-        .Ok(d) => d,
-        .Err(e) => return db_error_exit(cmd, json_mode, e),
-    }
-    defer bsqlite.Database.close(move db)
-    let scope_label = if parsed.global {
-        "global"
-    } else {
-        effective_repo_label(mut db, scope, base_label, anchor_dir)
-    }
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000
     let input = RememberInput {
-        id: id.clone(),
-        scope: scope.clone(),
-        scope_label,
         topic: parsed.topic,
         note: parsed.note,
+        global: parsed.global,
         pin: parsed.pin,
-        source_agent: agent.clone(),
+        source_agent: agent,
+        id_override: .None,
     }
-    let res_try = try store_remember(mut db, input, now_ms)
-    let res = match res_try {
+    let res = match try store_remember(db_path, info, input) {
         .Ok(v) => v,
-        .Err(e) => return db_error_exit(cmd, json_mode, e),
+        .Err(e) => return store_error_exit(cmd, json_mode, e),
     }
     if json_mode {
         let sim = similar_topics_json(res.similar_topics)
@@ -497,33 +449,18 @@ priv fn run_recall(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         .Err(e) => return emit_error(cmd, json_mode, "usage", e.msg, 2),
     }
     json_mode = parsed.json
-    let db_path_res = try resolve_db_path(parsed.db)
-    let db_path = match db_path_res {
+    let db_path = match try resolve_db_path(parsed.db) {
         .Ok(v) => v,
         .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
-    }
-    let prep_res = try prepare_db_path(db_path)
-    match prep_res {
-        .Ok(_) => (),
-        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot prepare database directory", 1),
     }
     let info = match detect_scope_opt() {
         .Some(v) => v,
         .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
     }
-    let db_res = try open_for_write(db_path)
-    let db = match db_res {
-        .Ok(d) => d,
-        .Err(e) => return db_error_exit(cmd, json_mode, e),
-    }
-    defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
-    let rows_res = try store_recall(mut db, parsed.query, info.scope, parsed.mode, parsed.limit)
-    let raw_rows = match rows_res {
+    let rows = match try store_recall(db_path, info, parsed.query, parsed.mode, parsed.limit) {
         .Ok(v) => v,
-        .Err(e) => return db_error_exit(cmd, json_mode, e),
+        .Err(e) => return store_error_exit(cmd, json_mode, e),
     }
-    let rows = apply_repo_label_recall(move raw_rows, info.scope, repo_label)
     let truncated = false
     for i in 0..rows.len() {
         if rows[i].truncated { truncated = true }
@@ -561,33 +498,18 @@ priv fn run_forget(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         .Err(e) => return emit_error(cmd, json_mode, "usage", e.msg, 2),
     }
     json_mode = parsed.json
-    let db_path_res = try resolve_db_path(parsed.db)
-    let db_path = match db_path_res {
+    let db_path = match try resolve_db_path(parsed.db) {
         .Ok(v) => v,
         .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
-    }
-    let prep_res = try prepare_db_path(db_path)
-    match prep_res {
-        .Ok(_) => (),
-        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot prepare database directory", 1),
     }
     let info = match detect_scope_opt() {
         .Some(v) => v,
         .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
     }
-    let db_res = try open_for_write(db_path)
-    let db = match db_res {
-        .Ok(d) => d,
-        .Err(e) => return db_error_exit(cmd, json_mode, e),
-    }
-    defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let res_try = try store_forget(mut db, parsed.target, info.scope, repo_label, now_ms)
-    let out = match res_try {
+    let out = match try store_forget(db_path, info, parsed.target) {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return emit_error(cmd, json_mode, "not_found", "no active memory matches target: ${parsed.target}", 3),
-        .Err(e) => return db_error_exit(cmd, json_mode, e),
+        .Err(e) => return store_error_exit(cmd, json_mode, e),
     }
     if json_mode {
         let js = "{\"ok\":true,\"command\":\"forget\",\"data\":{\"id\":${json_quote(out.id)},\"status\":\"forgotten\",\"unchanged\":${out.unchanged}}}\n"
@@ -611,33 +533,19 @@ priv fn run_history(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         .Err(e) => return emit_error(cmd, json_mode, "usage", e.msg, 2),
     }
     json_mode = parsed.json
-    let db_path_res = try resolve_db_path(parsed.db)
-    let db_path = match db_path_res {
+    let db_path = match try resolve_db_path(parsed.db) {
         .Ok(v) => v,
         .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
-    }
-    let prep_res = try prepare_db_path(db_path)
-    match prep_res {
-        .Ok(_) => (),
-        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot prepare database directory", 1),
     }
     let info = match detect_scope_opt() {
         .Some(v) => v,
         .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
     }
-    let db_res = try open_for_read(db_path)
-    let db = match db_res {
-        .Ok(d) => d,
-        .Err(e) => return db_error_exit(cmd, json_mode, e),
+    let rows = match try store_history(db_path, info, parsed.target) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return emit_error(cmd, json_mode, "not_found", "no history matches target: ${parsed.target}", 3),
+        .Err(e) => return store_error_exit(cmd, json_mode, e),
     }
-    defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let raw_rows = match store_history(mut db, parsed.target, info.scope, repo_label, now_ms) {
-        .Some(v) => v,
-        .None => return emit_error(cmd, json_mode, "not_found", "no history matches target: ${parsed.target}", 3),
-    }
-    let rows = apply_repo_label_memory(move raw_rows, info.scope, repo_label)
     if !json_mode {
         let out = "history  ${parsed.target}\n"
         for i in 0..rows.len() {

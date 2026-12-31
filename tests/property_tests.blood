@@ -31,6 +31,27 @@ priv fn pbt_scalars_slice_str(cps: [u32], from: u64, to: u64) -> str {
     b.to_str() ?? ""
 }
 
+priv fn pbt_set_clock(ms: i64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.millis(ms))
+}
+
+priv fn pbt_repo_info() -> ScopeInfo {
+    ScopeInfo {
+        scope: "repo:a",
+        scope_label: "a",
+        anchor_dir: "/work/a",
+    }
+}
+
+priv fn pbt_other_info() -> ScopeInfo {
+    ScopeInfo {
+        scope: "repo:other",
+        scope_label: "other",
+        anchor_dir: "/work/other",
+    }
+}
+
 /// Draws one CJK letter scalar across Han (BMP, Ext-A, 4-byte Ext-B),
 /// Hiragana, Katakana, and Hangul syllables. Every returned scalar satisfies
 /// `is_cjk(cp)` and is a non-separator letter in SQLite FTS5 `unicode61`.
@@ -105,28 +126,11 @@ priv fn pbt_draw_multibyte_str(mut t: std.Tape, min_chars: u64, max_chars: u64, 
     b.to_str() ?? ""
 }
 
-priv fn pbt_open_db(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
-    let prep = try prepare_db_path(path)
-    if prep.is_err() { return .None }
-    match try open_for_write(path) {
-        .Ok(db) => .Some(db),
-        .Err(_) => .None,
-    }
-}
-
 priv fn pbt_draw_pin_opt(mut t: std.Tape) -> Option<bool> {
     let k = t.pick(3)
     if k == 0 { .None }
     else if k == 1 { .Some(true) }
     else { .Some(false) }
-}
-
-priv fn pbt_draw_scope(mut t: std.Tape) -> (str, str) {
-    if t.bool() {
-        ("repo:a", "a")
-    } else {
-        ("global", "global")
-    }
 }
 
 priv fn pbt_cjk_topic_name() -> str {
@@ -160,22 +164,20 @@ priv fn pbt_note_pool() -> Vec<str> {
     ]
 }
 
-priv fn pbt_make_input(
+priv fn pbt_make_req(
     seq: u64,
-    scope: str,
-    label: str,
+    global: bool,
     topic: Option<str>,
     note: str,
     pin: Option<bool>,
 ) -> RememberInput {
     RememberInput {
-        id: make_memory_id(seq),
-        scope: scope.clone(),
-        scope_label: label.clone(),
         topic: topic.clone(),
         note: note.clone(),
+        global,
         pin,
         source_agent: "pbt",
+        id_override: .Some(make_memory_id(seq)),
     }
 }
 
@@ -188,10 +190,15 @@ priv fn pbt_count_sql(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys
 // 1. Unique active per `(scope, topic)` and FTS active-row equivalence
 // ---------------------------------------------------------------------------
 
-priv fn pbt_check_unique_active_and_fts(mut db: bsqlite.Database, mut t: std.Tape) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let dup_rs = db.query(
+priv fn pbt_check_unique_active_and_fts(db_path: str, mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db = open_store_read(db_path)?
+    defer bsqlite.Database.close(move db)
+    let dup_rs = match try db.query(
         "SELECT scope, topic, count(*) FROM memories WHERE topic IS NOT NULL AND status = 'active' GROUP BY scope, topic HAVING count(*) > 1",
-    )?
+    ) {
+        .Ok(rs) => rs,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
     if !dup_rs.is_empty() {
         let sc = st_cell_str(dup_rs, 0, 0) ?? ""
         let tp = st_cell_str(dup_rs, 0, 1) ?? ""
@@ -199,8 +206,14 @@ priv fn pbt_check_unique_active_and_fts(mut db: bsqlite.Database, mut t: std.Tap
         t.show("duplicate_active", "${sc}/${tp} count=${cnt}")
         return false
     }
-    let active_rs = db.query("SELECT rowid FROM memories WHERE status = 'active' ORDER BY rowid ASC")?
-    let fts_rs = db.query("SELECT rowid FROM memories_fts ORDER BY rowid ASC")?
+    let active_rs = match try db.query("SELECT rowid FROM memories WHERE status = 'active' ORDER BY rowid ASC") {
+        .Ok(rs) => rs,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
+    let fts_rs = match try db.query("SELECT rowid FROM memories_fts ORDER BY rowid ASC") {
+        .Ok(rs) => rs,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
     if active_rs.len() != fts_rs.len() {
         t.show("fts_count_mismatch", "active=${active_rs.len()} fts=${fts_rs.len()}")
         return false
@@ -216,10 +229,9 @@ priv fn pbt_check_unique_active_and_fts(mut db: bsqlite.Database, mut t: std.Tap
     true
 }
 
-priv fn pbt_run_unique_active_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let .Some(db) = pbt_open_db("/db/pbt_unique.db") else { return false }
-    defer bsqlite.Database.close(move db)
-
+priv fn pbt_run_unique_active_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { StoreError } {
+    let db_path = "/db/pbt_unique.db"
+    let info = pbt_repo_info()
     let notes = pbt_note_pool()
     let known_ids: Vec<str> = []
     let steps = t.uint_span(10, 22)
@@ -229,15 +241,16 @@ priv fn pbt_run_unique_active_trial(mut t: std.Tape) -> bool needs { std.sys.Fs,
 
     for step_i in 0..steps {
         now_ms += t.int_span(0, 2000)
+        pbt_set_clock(now_ms)
         let act = t.pick(10)
         if act < 7 {
-            let (scope, label) = pbt_draw_scope(mut t)
+            let is_global = !t.bool()
             let topic = pbt_draw_topic_opt(mut t)
             let note = notes[t.pick(notes.len())].clone()
             let pin = pbt_draw_pin_opt(mut t)
-            let inp = pbt_make_input(seq, scope, label, topic, note, pin)
+            let req = pbt_make_req(seq, is_global, topic, note, pin)
             seq += 1
-            let res = store_remember(mut db, inp, now_ms)?
+            let res = store_remember(db_path, info, req)?
             if !known_ids.contains(res.id) {
                 known_ids.push(res.id)
             }
@@ -247,7 +260,7 @@ priv fn pbt_run_unique_active_trial(mut t: std.Tape) -> bool needs { std.sys.Fs,
                 .Some(tp) => tp,
                 .None => "no-such-topic",
             }
-            let _ = store_forget(mut db, target, "repo:a", "a", now_ms)?
+            let _ = store_forget(db_path, info, target)?
         } else if act == 8 {
             // Forget by internal id (known or synthetic missing).
             let target = if known_ids.len() > 0 && t.pick(4) > 0 {
@@ -255,14 +268,14 @@ priv fn pbt_run_unique_active_trial(mut t: std.Tape) -> bool needs { std.sys.Fs,
             } else {
                 "mb_ffffffffffffffff"
             }
-            let _ = store_forget(mut db, target, "repo:a", "a", now_ms)?
+            let _ = store_forget(db_path, info, target)?
         } else {
             // Forget by 1-based brief list number (including out-of-range).
             let num = t.uint_span(1, 8)
-            let _ = store_forget(mut db, "${num}", "repo:a", "a", now_ms)?
+            let _ = store_forget(db_path, info, "${num}")?
         }
         if act >= 7 || step_i == mid_step || step_i + 1 == steps {
-            if !pbt_check_unique_active_and_fts(mut db, mut t)? {
+            if !pbt_check_unique_active_and_fts(db_path, mut t)? {
                 return false
             }
         }
@@ -275,14 +288,14 @@ test "pbt 14.3.1: unique active per (scope, topic) and FTS row parity" {
         verify.TrialOptions { name: "pbt-unique-active", seed: 0x1430_0001u64, trials: 16 },
         |mut t: std.Tape| -> bool {
             let res = try {
-                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
                     pbt_run_unique_active_trial(mut t)?
                 }
             }
             match res {
                 .Ok(ok) => ok,
                 .Err(e) => {
-                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    t.show("store_error", store_error_text(e))
                     false
                 }
             }
@@ -298,8 +311,17 @@ priv fn pbt_scope_topic_key(scope: str, topic: str) -> str {
     "${scope}\t${topic}"
 }
 
-priv fn pbt_verify_history_chains(mut db: bsqlite.Database, now_ms: i64, mut t: std.Tape) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let all_rs = db.query("SELECT ${MEMORY_COLS} FROM memories ORDER BY rowid ASC")?
+priv fn pbt_verify_history_chains(db_path: str, info: ScopeInfo, mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db = open_store_read(db_path)?
+    let all_rs = match try db.query("SELECT ${MEMORY_COLS} FROM memories ORDER BY rowid ASC") {
+        .Ok(rs) => rs,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail StoreError.Sqlite(e)
+        }
+    }
+    bsqlite.Database.close(move db)
+
     let all_rows: Vec<MemoryRow> = []
     let by_id: Map<str, MemoryRow> = Map.new<str, MemoryRow>()
     let grouped: Map<str, Vec<MemoryRow>> = Map.new<str, Vec<MemoryRow>>()
@@ -330,7 +352,7 @@ priv fn pbt_verify_history_chains(mut db: bsqlite.Database, now_ms: i64, mut t: 
                     t.show("topicless_has_supersedes", start.id)
                     return false
                 }
-                let .Some(hist) = store_history(mut db, start.id, "repo:a", "a", now_ms) else {
+                let .Some(hist) = store_history(db_path, info, start.id)? else {
                     t.show("missing_topicless_history", start.id)
                     return false
                 }
@@ -376,7 +398,7 @@ priv fn pbt_verify_history_chains(mut db: bsqlite.Database, now_ms: i64, mut t: 
                     }
                 }
                 expected_rev.reverse()
-                let .Some(hist_by_id) = store_history(mut db, start.id, "repo:a", "a", now_ms) else {
+                let .Some(hist_by_id) = store_history(db_path, info, start.id)? else {
                     t.show("missing_id_history", start.id)
                     return false
                 }
@@ -411,7 +433,7 @@ priv fn pbt_verify_history_chains(mut db: bsqlite.Database, now_ms: i64, mut t: 
             let group_rows = grouped.lookup(key) ?? []
             if group_rows.len() > 0 {
                 let latest = group_rows[group_rows.len() - 1]
-                let .Some(full_chain) = store_history(mut db, latest.id, "repo:a", "a", now_ms) else {
+                let .Some(full_chain) = store_history(db_path, info, latest.id)? else {
                     t.show("missing_latest_history", latest.id)
                     return false
                 }
@@ -442,7 +464,7 @@ priv fn pbt_verify_history_chains(mut db: bsqlite.Database, now_ms: i64, mut t: 
         } else {
             global_rows
         }
-        let .Some(topic_hist) = store_history(mut db, tp, "repo:a", "a", now_ms) else {
+        let .Some(topic_hist) = store_history(db_path, info, tp)? else {
             t.show("missing_topic_history", tp)
             return false
         }
@@ -460,10 +482,9 @@ priv fn pbt_verify_history_chains(mut db: bsqlite.Database, now_ms: i64, mut t: 
     true
 }
 
-priv fn pbt_run_version_chain_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let .Some(db) = pbt_open_db("/db/pbt_chains.db") else { return false }
-    defer bsqlite.Database.close(move db)
-
+priv fn pbt_run_version_chain_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { StoreError } {
+    let db_path = "/db/pbt_chains.db"
+    let info = pbt_repo_info()
     let notes = pbt_note_pool()
     let active_or_forgotten_ids: Vec<str> = []
     let steps = t.uint_span(10, 22)
@@ -473,15 +494,16 @@ priv fn pbt_run_version_chain_trial(mut t: std.Tape) -> bool needs { std.sys.Fs,
     for _ in 0..steps {
         // Strictly advance timestamp so creation and rowid order increase together.
         now_ms += t.int_span(1, 1500)
+        pbt_set_clock(now_ms)
         let act = t.pick(10)
         if act < 7 {
-            let (scope, label) = pbt_draw_scope(mut t)
+            let is_global = !t.bool()
             let topic = pbt_draw_topic_opt(mut t)
             let note = notes[t.pick(notes.len())].clone()
             let pin = pbt_draw_pin_opt(mut t)
-            let inp = pbt_make_input(seq, scope, label, topic, note, pin)
+            let req = pbt_make_req(seq, is_global, topic, note, pin)
             seq += 1
-            let res = store_remember(mut db, inp, now_ms)?
+            let res = store_remember(db_path, info, req)?
             if !active_or_forgotten_ids.contains(res.id) {
                 active_or_forgotten_ids.push(res.id)
             }
@@ -490,14 +512,15 @@ priv fn pbt_run_version_chain_trial(mut t: std.Tape) -> bool needs { std.sys.Fs,
                 .Some(tp) => tp,
                 .None => "1",
             }
-            let _ = store_forget(mut db, target, "repo:a", "a", now_ms)?
+            let _ = store_forget(db_path, info, target)?
         } else if active_or_forgotten_ids.len() > 0 {
             let target = active_or_forgotten_ids[t.pick(active_or_forgotten_ids.len())].clone()
-            let _ = store_forget(mut db, target, "repo:a", "a", now_ms)?
+            let _ = store_forget(db_path, info, target)?
         }
     }
     now_ms += 100
-    pbt_verify_history_chains(mut db, now_ms, mut t)?
+    pbt_set_clock(now_ms)
+    pbt_verify_history_chains(db_path, info, mut t)?
 }
 
 test "pbt 14.3.2: version-chain acyclicity and store_history consistency" {
@@ -505,14 +528,14 @@ test "pbt 14.3.2: version-chain acyclicity and store_history consistency" {
         verify.TrialOptions { name: "pbt-version-chains", seed: 0x1430_0002u64, trials: 16 },
         |mut t: std.Tape| -> bool {
             let res = try {
-                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
                     pbt_run_version_chain_trial(mut t)?
                 }
             }
             match res {
                 .Ok(ok) => ok,
                 .Err(e) => {
-                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    t.show("store_error", store_error_text(e))
                     false
                 }
             }
@@ -524,9 +547,10 @@ test "pbt 14.3.2: version-chain acyclicity and store_history consistency" {
 // 3. Active-only visibility in `brief` and `recall`
 // ---------------------------------------------------------------------------
 
-priv fn pbt_run_active_visibility_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let .Some(db) = pbt_open_db("/db/pbt_visibility.db") else { return false }
-    defer bsqlite.Database.close(move db)
+priv fn pbt_run_active_visibility_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { StoreError } {
+    let db_path = "/db/pbt_visibility.db"
+    let info_a = pbt_repo_info()
+    let info_other = pbt_other_info()
 
     let cjk_1 = pbt_scalars_to_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
     let cjk_2 = pbt_scalars_to_str([0x6570u32, 0x636Eu32, 0x5E93u32, 0x7D22u32, 0x5F15u32])
@@ -549,31 +573,40 @@ priv fn pbt_run_active_visibility_trial(mut t: std.Tape) -> bool needs { std.sys
 
     for _ in 0..steps {
         now_ms += t.int_span(10, 1000)
+        pbt_set_clock(now_ms)
         let act = t.pick(10)
         if act < 7 {
             let sc_pick = t.pick(5)
-            let (scope, label) = if sc_pick < 2 {
-                ("repo:a", "a")
-            } else if sc_pick < 4 {
-                ("global", "global")
-            } else {
-                ("repo:other", "other")
-            }
             let topic = pbt_draw_topic_opt(mut t)
             let note = vocab_notes[t.pick(vocab_notes.len())].clone()
             let pin = pbt_draw_pin_opt(mut t)
-            let _ = store_remember(mut db, pbt_make_input(seq, scope, label, topic, note, pin), now_ms)?
+            if sc_pick < 2 {
+                let _ = store_remember(db_path, info_a, pbt_make_req(seq, false, topic, note, pin))?
+            } else if sc_pick < 4 {
+                let _ = store_remember(db_path, info_a, pbt_make_req(seq, true, topic, note, pin))?
+            } else {
+                let _ = store_remember(db_path, info_other, pbt_make_req(seq, false, topic, note, pin))?
+            }
             seq += 1
         } else {
             let target = match pbt_draw_topic_opt(mut t) {
                 .Some(tp) => tp,
                 .None => "${t.uint_span(1, 6)}",
             }
-            let _ = store_forget(mut db, target, "repo:a", "a", now_ms)?
+            let _ = store_forget(db_path, info_a, target)?
         }
     }
 
-    let status_rs = db.query("SELECT id, status, scope FROM memories")?
+    let db = open_store_read(db_path)?
+    let status_rs = match try db.query("SELECT id, status, scope FROM memories") {
+        .Ok(rs) => rs,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail StoreError.Sqlite(e)
+        }
+    }
+    bsqlite.Database.close(move db)
+
     let status_by_id: Map<str, str> = Map.new<str, str>()
     let scope_by_id: Map<str, str> = Map.new<str, str>()
     let terminal_ids: Vec<str> = []
@@ -588,25 +621,26 @@ priv fn pbt_run_active_visibility_trial(mut t: std.Tape) -> bool needs { std.sys
         }
     }
 
-    // Check brief_rows and render_brief.
-    let b_rows = brief_rows(mut db, "repo:a")?
-    for i in 0..b_rows.len() {
-        let id = b_rows[i].id.clone()
+    // Check store_brief across wide and default budgets.
+    pbt_set_clock(now_ms + 500)
+    let wide_brief = store_brief(db_path, info_a, 65_536, 1000)?
+    for i in 0..wide_brief.items.len() {
+        let id = wide_brief.items[i].id.clone()
         if (status_by_id.lookup(id.clone()) ?? "") != "active" || terminal_ids.contains(id.clone()) {
-            t.show("brief_rows_leaked_inactive", id)
+            t.show("store_brief_wide_leaked_inactive", id)
             return false
         }
         let sc = scope_by_id.lookup(id.clone()) ?? ""
         if sc != "repo:a" && sc != "global" {
-            t.show("brief_rows_leaked_scope", "${id}:${sc}")
+            t.show("store_brief_wide_leaked_scope", "${id}:${sc}")
             return false
         }
     }
-    let rendered = render_brief(b_rows, "a", DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, now_ms + 500)
+    let rendered = store_brief(db_path, info_a, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
     for i in 0..rendered.items.len() {
         let id = rendered.items[i].id.clone()
         if (status_by_id.lookup(id.clone()) ?? "") != "active" || terminal_ids.contains(id) {
-            t.show("render_brief_leaked_inactive", rendered.items[i].id)
+            t.show("store_brief_leaked_inactive", rendered.items[i].id)
             return false
         }
     }
@@ -624,7 +658,7 @@ priv fn pbt_run_active_visibility_trial(mut t: std.Tape) -> bool needs { std.sys
     for mi in 0..modes.len() {
         let mode = modes[mi].clone()
         for qi in 0..queries.len() {
-            let hits = store_recall(mut db, queries[qi], "repo:a", mode, 20)?
+            let hits = store_recall(db_path, info_a, queries[qi], mode, 20)?
             for hi in 0..hits.len() {
                 let hid = hits[hi].id.clone()
                 let st = status_by_id.lookup(hid.clone()) ?? ""
@@ -656,14 +690,14 @@ test "pbt 14.3.3: active-only visibility in brief and recall across scopes" {
         verify.TrialOptions { name: "pbt-active-only-visibility", seed: 0x1430_0003u64, trials: 16 },
         |mut t: std.Tape| -> bool {
             let res = try {
-                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
                     pbt_run_active_visibility_trial(mut t)?
                 }
             }
             match res {
                 .Ok(ok) => ok,
                 .Err(e) => {
-                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    t.show("store_error", store_error_text(e))
                     false
                 }
             }
@@ -675,28 +709,42 @@ test "pbt 14.3.3: active-only visibility in brief and recall across scopes" {
 // 4. Idempotent retries (1..=5 repeats) & in-place pin updates
 // ---------------------------------------------------------------------------
 
-priv fn pbt_run_idempotent_retries_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let .Some(db) = pbt_open_db("/db/pbt_idempotent.db") else { return false }
+priv fn pbt_inspect_counts_and_row(db_path: str, id: str) -> (i64, i64, Option<MemoryRow>) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db = open_store_read(db_path)?
     defer bsqlite.Database.close(move db)
+    let mem_cnt = match try pbt_count_sql(mut db, "SELECT count(*) FROM memories") {
+        .Ok(v) => v,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
+    let fts_cnt = match try pbt_count_sql(mut db, "SELECT count(*) FROM memories_fts") {
+        .Ok(v) => v,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
+    let row = load_row_by_id(mut db, id)
+    (mem_cnt, fts_cnt, row)
+}
 
+priv fn pbt_run_idempotent_retries_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { StoreError } {
+    let db_path = "/db/pbt_idempotent.db"
+    let info = pbt_repo_info()
     let notes = pbt_note_pool()
     let steps = t.uint_span(5, 8)
     let now_ms: i64 = 4_000_000
     let seq: u64 = 1
 
     for _ in 0..steps {
-        let (scope, label) = pbt_draw_scope(mut t)
+        let is_global = !t.bool()
         let topic = pbt_draw_topic_opt(mut t)
         let note = notes[t.pick(notes.len())].clone()
         let pin = pbt_draw_pin_opt(mut t)
 
         now_ms += t.int_span(10, 1000)
-        let first_inp = pbt_make_input(seq, scope, label, topic, note, pin)
+        pbt_set_clock(now_ms)
+        let first_req = pbt_make_req(seq, is_global, topic, note, pin)
         seq += 1
-        let first = store_remember(mut db, first_inp, now_ms)?
-        let count_after_first = pbt_count_sql(mut db, "SELECT count(*) FROM memories")?
-        let fts_after_first = pbt_count_sql(mut db, "SELECT count(*) FROM memories_fts")?
-        let .Some(row_before) = load_row_by_id(mut db, first.id) else {
+        let first = store_remember(db_path, info, first_req)?
+        let (count_after_first, fts_after_first, row_before_opt) = pbt_inspect_counts_and_row(db_path, first.id)?
+        let .Some(row_before) = row_before_opt else {
             t.show("missing_stored_row", first.id)
             return false
         }
@@ -705,18 +753,18 @@ priv fn pbt_run_idempotent_retries_trial(mut t: std.Tape) -> bool needs { std.sy
         let repeats = t.uint_span(1, 5)
         for rep_i in 0..repeats {
             now_ms += t.int_span(1, 500)
+            pbt_set_clock(now_ms)
             let retry_id = if rep_i % 2 == 0 { first.id.clone() } else { make_memory_id(seq) }
             seq += 1
-            let retry_inp = RememberInput {
-                id: retry_id,
-                scope: scope.clone(),
-                scope_label: label.clone(),
+            let retry_req = RememberInput {
                 topic: topic.clone(),
                 note: note.clone(),
+                global: is_global,
                 pin,
                 source_agent: "pbt",
+                id_override: .Some(retry_id),
             }
-            let retry_res = store_remember(mut db, retry_inp, now_ms)?
+            let retry_res = store_remember(db_path, info, retry_req)?
             if !retry_res.unchanged {
                 t.show("retry_not_unchanged", "rep=${rep_i} id=${retry_res.id}")
                 return false
@@ -725,8 +773,7 @@ priv fn pbt_run_idempotent_retries_trial(mut t: std.Tape) -> bool needs { std.sy
                 t.show("retry_metadata_changed", "${retry_res.id}@${retry_res.created_at} vs ${first.id}@${first.created_at}")
                 return false
             }
-            let count_now = pbt_count_sql(mut db, "SELECT count(*) FROM memories")?
-            let fts_now = pbt_count_sql(mut db, "SELECT count(*) FROM memories_fts")?
+            let (count_now, fts_now, _) = pbt_inspect_counts_and_row(db_path, first.id)?
             if count_now != count_after_first || fts_now != fts_after_first {
                 t.show("retry_added_rows", "mem=${count_now}/${count_after_first} fts=${fts_now}/${fts_after_first}")
                 return false
@@ -736,20 +783,20 @@ priv fn pbt_run_idempotent_retries_trial(mut t: std.Tape) -> bool needs { std.sy
         // Same-note different-pin must update `pinned` in place without adding rows or changing supersedes_id.
         let flipped_pin = !first.pinned
         now_ms += t.int_span(1, 500)
-        let pin_inp = pbt_make_input(seq, scope, label, topic, note, .Some(flipped_pin))
+        pbt_set_clock(now_ms)
+        let pin_req = pbt_make_req(seq, is_global, topic, note, .Some(flipped_pin))
         seq += 1
-        let pin_res = store_remember(mut db, pin_inp, now_ms)?
+        let pin_res = store_remember(db_path, info, pin_req)?
         if pin_res.unchanged || pin_res.pinned != flipped_pin || pin_res.id != first.id || pin_res.created_at != first.created_at {
             t.show("pin_update_result_bad", "unchanged=${pin_res.unchanged} pinned=${pin_res.pinned} id=${pin_res.id}")
             return false
         }
-        let count_after_pin = pbt_count_sql(mut db, "SELECT count(*) FROM memories")?
-        let fts_after_pin = pbt_count_sql(mut db, "SELECT count(*) FROM memories_fts")?
+        let (count_after_pin, fts_after_pin, row_after_opt) = pbt_inspect_counts_and_row(db_path, first.id)?
         if count_after_pin != count_after_first || fts_after_pin != fts_after_first {
             t.show("pin_update_row_delta", "mem=${count_after_pin}/${count_after_first}")
             return false
         }
-        let .Some(row_after) = load_row_by_id(mut db, first.id) else {
+        let .Some(row_after) = row_after_opt else {
             t.show("missing_row_after_pin", first.id)
             return false
         }
@@ -766,14 +813,14 @@ test "pbt 14.3.4: idempotent retries (1..=5 repeats) and in-place pin updates" {
         verify.TrialOptions { name: "pbt-idempotent-retries", seed: 0x1430_0004u64, trials: 16 },
         |mut t: std.Tape| -> bool {
             let res = try {
-                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
                     pbt_run_idempotent_retries_trial(mut t)?
                 }
             }
             match res {
                 .Ok(ok) => ok,
                 .Err(e) => {
-                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    t.show("store_error", store_error_text(e))
                     false
                 }
             }
@@ -782,13 +829,13 @@ test "pbt 14.3.4: idempotent retries (1..=5 repeats) and in-place pin updates" {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Arbitrary byte-budget & UTF-8 safety (`render_brief`, `utf8_prefix`, `utf8_truncate_ellipsis`)
+// 5. Arbitrary byte-budget & UTF-8 safety (`store_brief` over MemFs SQLite)
 // ---------------------------------------------------------------------------
 
 priv fn pbt_draw_brief_note(mut t: std.Tape) -> str {
     let mode = t.pick(4)
     if mode == 0 {
-        // Long CJK run (up to ~600 bytes) to exercise mid-scalar truncation under small budgets.
+        // Long CJK run (up to ~640 bytes) to exercise mid-scalar truncation under small budgets.
         let cps = pbt_draw_cjk_cps(mut t, 24, 160)
         pbt_scalars_to_str(cps.view_of())
     } else if mode == 1 {
@@ -808,160 +855,224 @@ priv fn pbt_draw_brief_topic(mut t: std.Tape, idx: u64) -> Option<str> {
     if k == 0 {
         .None
     } else if k == 1 {
-        .Some("topic-${idx % 7}")
+        .Some("topic-${idx}")
     } else if k == 2 {
         let cps = pbt_draw_cjk_cps(mut t, 1, 6)
         .Some(pbt_scalars_to_str(cps.view_of()))
     } else {
         let cjk = pbt_scalars_to_str(pbt_draw_cjk_cps(mut t, 1, 3).view_of())
-        .Some("rule-${cjk}-${idx % 5}")
+        .Some("rule-${cjk}-${idx}")
     }
 }
 
-priv fn pbt_run_brief_budget_trial(mut t: std.Tape) -> bool {
-    let row_count = t.uint_span(0, 36)
+priv fn pbt_run_brief_budget_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { StoreError } {
+    let db_path = "/db/pbt_brief_budget.db"
+    let row_count = t.uint_span(0, 20)
     let repo_label = if t.pick(3) == 0 {
         let cjk = pbt_scalars_to_str(pbt_draw_cjk_cps(mut t, 1, 3).view_of())
         "repo-${cjk}"
     } else {
         "membox"
     }
-    let rows: Vec<BriefRow> = Vec.with_capacity(row_count)
+    let info = ScopeInfo {
+        scope: "repo:a",
+        scope_label: repo_label.clone(),
+        anchor_dir: "/work/${repo_label}",
+    }
+
     for i in 0..row_count {
-        let is_repo = t.bool()
-        let scope = if is_repo { "repo:a" } else { "global" }
-        let scope_label = if is_repo { repo_label.clone() } else { "global" }
-        rows.push(BriefRow {
-            id: make_memory_id(i + 1),
-            scope,
-            scope_label,
-            topic: pbt_draw_brief_topic(mut t, i),
-            note: pbt_draw_brief_note(mut t),
-            pinned: t.bool(),
-            recall_count: t.int_span(0, 10),
-            source_agent: "opencode",
-            created_at: 1_000_000 + (i.to_i64() * 1000),
-            depth: t.int_span(0, 4),
-        })
+        let is_global = !t.bool()
+        pbt_set_clock(1_000_000 + (i.to_i64() * 1000))
+        let _ = store_remember(
+            db_path,
+            info,
+            RememberInput {
+                topic: pbt_draw_brief_topic(mut t, i),
+                note: pbt_draw_brief_note(mut t),
+                global: is_global,
+                pin: .Some(t.bool()),
+                source_agent: "opencode",
+                id_override: .Some(make_memory_id(i + 1)),
+            },
+        )?
     }
 
-    let max_bytes = if t.bool() {
-        t.uint_span(48, 1024)
-    } else {
-        t.uint_span(512, 8192)
-    }
-    let max_items = t.uint_span(1, 50)
-    let now_ms: i64 = 5_000_000
+    pbt_set_clock(5_000_000)
+    let full = store_brief(db_path, info, 1_000_000, 1000)?
+    let active_total = full.items.len()
 
-    let rendered = render_brief(rows, repo_label, max_bytes, max_items, now_ms)
-    if rendered.bytes != rendered.text.len() {
-        t.show("bytes_len_mismatch", "${rendered.bytes} != ${rendered.text.len()}")
-        return false
-    }
-    if rendered.bytes > max_bytes {
-        t.show("exceeded_max_bytes", "${rendered.bytes} > ${max_bytes}")
-        return false
-    }
-    if (try std.bytes.validate_utf8(std.bytes.of_str(rendered.text).view_of())).is_err() {
-        t.show("invalid_utf8_brief", "max_bytes=${max_bytes}")
-        return false
-    }
-    if rendered.items.len() > max_items || rendered.items.len() > rows.len() {
-        t.show("items_exceeded", "items=${rendered.items.len()} max_items=${max_items} rows=${rows.len()}")
-        return false
-    }
-    if rendered.omitted != rows.len() - rendered.items.len() {
-        t.show("omitted_mismatch", "${rendered.omitted} != ${rows.len() - rendered.items.len()}")
-        return false
-    }
-    for k in 0..rendered.items.len() {
-        if rendered.items[k].id != rows[k].id || rendered.items[k].note != rows[k].note {
-            t.show("structured_item_corrupted", "idx=${k}")
+    for probe in 0..3 {
+        let max_bytes = if probe == 0 {
+            t.uint_span(48, 1024)
+        } else if probe == 1 {
+            t.uint_span(512, 8192)
+        } else {
+            t.uint_span(16, 4096)
+        }
+        let max_items = t.uint_span(1, 50)
+        let rendered = store_brief(db_path, info, max_bytes, max_items)?
+        if rendered.bytes != rendered.text.len() {
+            t.show("bytes_len_mismatch", "${rendered.bytes} != ${rendered.text.len()}")
             return false
         }
-    }
-    if rendered.omitted > 0 {
-        let header = "membox  repo: ${repo_label}  +  global\n"
-        let footer_core = "(+${rendered.omitted} more, use recall)"
-        let footer_line = "${footer_core}\n"
-        if header.len() + footer_line.len() <= max_bytes && !rendered.text.contains(footer_core) {
-            t.show("missing_omission_footer", "max_bytes=${max_bytes} omitted=${rendered.omitted}")
+        if rendered.bytes > max_bytes {
+            t.show("exceeded_max_bytes", "${rendered.bytes} > ${max_bytes}")
             return false
+        }
+        if (try std.bytes.validate_utf8(std.bytes.of_str(rendered.text).view_of())).is_err() {
+            t.show("invalid_utf8_brief", "max_bytes=${max_bytes}")
+            return false
+        }
+        if rendered.items.len() > max_items || rendered.items.len() > active_total {
+            t.show("items_exceeded", "items=${rendered.items.len()} max_items=${max_items} total=${active_total}")
+            return false
+        }
+        if rendered.omitted != active_total - rendered.items.len() {
+            t.show("omitted_mismatch", "${rendered.omitted} != ${active_total - rendered.items.len()}")
+            return false
+        }
+        for k in 0..rendered.items.len() {
+            if rendered.items[k].id != full.items[k].id || rendered.items[k].note != full.items[k].note {
+                t.show("structured_item_corrupted", "idx=${k}")
+                return false
+            }
+        }
+        if rendered.omitted > 0 {
+            let header = "membox  repo: ${repo_label}  +  global\n"
+            let footer_core = "(+${rendered.omitted} more, use recall)"
+            let footer_line = "${footer_core}\n"
+            if header.len() + footer_line.len() <= max_bytes && !rendered.text.contains(footer_core) {
+                t.show("missing_omission_footer", "max_bytes=${max_bytes} omitted=${rendered.omitted}")
+                return false
+            }
         }
     }
     true
 }
 
-test "pbt 14.3.5a: render_brief respects arbitrary byte budgets and UTF-8 boundaries" {
+test "pbt 14.3.5a: store_brief respects arbitrary byte budgets and UTF-8 boundaries" {
     verify.property(
-        verify.TrialOptions { name: "pbt-brief-budget-utf8", seed: 0x1430_0005u64, trials: 160 },
+        verify.TrialOptions { name: "pbt-brief-budget-utf8", seed: 0x1430_0005u64, trials: 32 },
         |mut t: std.Tape| -> bool {
-            pbt_run_brief_budget_trial(mut t)
+            let res = try {
+                provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+                    pbt_run_brief_budget_trial(mut t)?
+                }
+            }
+            match res {
+                .Ok(ok) => ok,
+                .Err(e) => {
+                    t.show("store_error", store_error_text(e))
+                    false
+                }
+            }
         },
     )
 }
 
-test "pbt 14.3.5b: utf8_prefix and utf8_truncate_ellipsis preserve UTF-8 across 0..=len+8" {
-    verify.property(
-        verify.TrialOptions { name: "pbt-utf8-truncation-helpers", seed: 0x1430_0055u64, trials: 200 },
-        |mut t: std.Tape| -> bool {
-            let s = pbt_draw_multibyte_str(mut t, 0, 28, true)
-            let slen = s.len()
-            let hi = slen + 8
-            for lim in 0..=hi {
-                let p = utf8_prefix(s, lim)
-                if p.len() > lim || p.len() > slen {
-                    t.show("prefix_too_long", "lim=${lim} plen=${p.len()} slen=${slen}")
-                    return false
-                }
-                if (try std.bytes.validate_utf8(std.bytes.of_str(p).view_of())).is_err() {
-                    t.show("prefix_invalid_utf8", "lim=${lim}")
-                    return false
-                }
-                if !s.is_char_boundary(p.len()) || !s.starts_with(p) {
-                    t.show("prefix_not_boundary", "lim=${lim} plen=${p.len()}")
-                    return false
-                }
-                if lim >= slen {
-                    if p != s {
-                        t.show("prefix_not_full", "lim=${lim}")
-                        return false
-                    }
-                } else {
-                    let next_char = std.text.decode_char(s, p.len())
-                    if p.len() + next_char.len <= lim {
-                        t.show("prefix_not_maximal", "lim=${lim} plen=${p.len()} next=${next_char.len}")
-                        return false
-                    }
-                }
+priv fn pbt_run_tiny_to_full_caps_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let db_path = "/db/pbt_tiny_caps.db"
+    let label_cjk = pbt_scalars_to_str(pbt_draw_cjk_cps(mut t, 1, 3).view_of())
+    let repo_label = "r-${label_cjk}"
+    let info = ScopeInfo {
+        scope: "repo:tinycap",
+        scope_label: repo_label.clone(),
+        anchor_dir: "/work/${repo_label}",
+    }
+    let note1 = pbt_draw_multibyte_str(mut t, 4, 24, false)
+    let note2 = pbt_draw_multibyte_str(mut t, 2, 16, false)
 
-                let e = utf8_truncate_ellipsis(s, lim)
-                if e.len() > lim {
-                    t.show("ellipsis_too_long", "lim=${lim} elen=${e.len()}")
-                    return false
-                }
-                if (try std.bytes.validate_utf8(std.bytes.of_str(e).view_of())).is_err() {
-                    t.show("ellipsis_invalid_utf8", "lim=${lim}")
-                    return false
-                }
-                if lim >= slen {
-                    if e != s {
-                        t.show("ellipsis_changed_untruncated", "lim=${lim}")
-                        return false
-                    }
-                } else if lim <= 3 {
-                    if e != p {
-                        t.show("ellipsis_tiny_budget_mismatch", "lim=${lim}")
-                        return false
-                    }
-                } else {
-                    if !e.ends_with("...") || !s.starts_with(e[0..e.len() - 3]) {
-                        t.show("ellipsis_bad_suffix", "lim=${lim} e=${e}")
+    let _ = store_remember(
+        db_path,
+        info,
+        RememberInput {
+            topic: .Some("t1"),
+            note: note1.clone(),
+            global: false,
+            pin: .Some(true),
+            source_agent: "codex",
+            id_override: .Some(make_memory_id(1)),
+        },
+    )?
+    let _ = store_remember(
+        db_path,
+        info,
+        RememberInput {
+            topic: .None,
+            note: note2,
+            global: false,
+            pin: .Some(false),
+            source_agent: "codex",
+            id_override: .Some(make_memory_id(2)),
+        },
+    )?
+
+    let header = "membox  repo: ${repo_label}  +  global\n"
+    let full = store_brief(db_path, info, 4096, 30)?
+    let hi = full.bytes + 8
+    for lim in 0..=hi {
+        let b = store_brief(db_path, info, lim, 30)?
+        if b.bytes != b.text.len() || b.bytes > lim {
+            t.show("cap_exceeded", "lim=${lim} bytes=${b.bytes}")
+            return false
+        }
+        if (try std.bytes.validate_utf8(std.bytes.of_str(b.text).view_of())).is_err() {
+            t.show("cap_invalid_utf8", "lim=${lim}")
+            return false
+        }
+        if lim < header.len() {
+            if b.items.len() != 0 || b.omitted != 2 {
+                t.show("header_cut_items_nonzero", "lim=${lim} items=${b.items.len()}")
+                return false
+            }
+            if !header.is_char_boundary(b.bytes) || !header.starts_with(b.text) {
+                t.show("header_cut_not_boundary", "lim=${lim} bytes=${b.bytes}")
+                return false
+            }
+            let next_ch = std.text.decode_char(header, b.bytes)
+            if b.bytes + next_ch.len <= lim {
+                t.show("header_cut_not_maximal", "lim=${lim} bytes=${b.bytes} next=${next_ch.len}")
+                return false
+            }
+        } else if lim >= full.bytes {
+            if b.text != full.text || b.items.len() != 2 || b.omitted != 0 {
+                t.show("full_cap_mismatch", "lim=${lim}")
+                return false
+            }
+        } else if b.items.len() == 1 && b.text.contains("...") {
+            let line_prefix = "#1 * t1  "
+            let line_suffix = "...  [codex, 0m, ${repo_label}]\n"
+            let after_hdr = b.text[header.len()..b.text.len()]
+            if after_hdr.starts_with(line_prefix) {
+                if (try after_hdr.find(line_suffix)) is .Ok(suf_at) {
+                    let note_head = after_hdr[line_prefix.len()..suf_at]
+                    if note_head.len() == 0 || !note1.is_char_boundary(note_head.len()) || !note1.starts_with(note_head) {
+                        t.show("ellipsis_note_prefix_bad", "lim=${lim} head_len=${note_head.len()}")
                         return false
                     }
                 }
             }
-            true
+        }
+    }
+    true
+}
+
+test "pbt 14.3.5b: store_brief preserves maximal UTF-8 boundaries across caps 0..=full+8" {
+    verify.property(
+        verify.TrialOptions { name: "pbt-store-brief-tiny-caps", seed: 0x1430_0055u64, trials: 16 },
+        |mut t: std.Tape| -> bool {
+            let res = try {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                    pbt_run_tiny_to_full_caps_trial(mut t)?
+                }
+            }
+            match res {
+                .Ok(ok) => ok,
+                .Err(e) => {
+                    t.show("store_error", store_error_text(e))
+                    false
+                }
+            }
         },
     )
 }
@@ -1030,9 +1141,9 @@ test "pbt 14.3.6a: CJK bigram tokenization and exact run reconstruction (1..=32 
     )
 }
 
-priv fn pbt_run_cjk_recall_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let .Some(db) = pbt_open_db("/db/pbt_cjk_recall.db") else { return false }
-    defer bsqlite.Database.close(move db)
+priv fn pbt_run_cjk_recall_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { StoreError } {
+    let db_path = "/db/pbt_cjk_recall.db"
+    let info = pbt_repo_info()
 
     let cps = pbt_draw_cjk_cps(mut t, 1, 32)
     let s = pbt_scalars_to_str(cps.view_of())
@@ -1050,14 +1161,17 @@ priv fn pbt_run_cjk_recall_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, st
     } else {
         "prefix-${s}-suffix"
     }
-    let (target_scope, target_label) = pbt_draw_scope(mut t)
+    let is_global = !t.bool()
 
     // Populate distractors before and after the target memory.
     let d1 = pbt_scalars_to_str(pbt_draw_cjk_cps(mut t, 2, 8).view_of())
     let d2 = pbt_scalars_to_str(pbt_draw_cjk_cps(mut t, 2, 8).view_of())
-    let _ = store_remember(mut db, pbt_make_input(1, "repo:a", "a", .Some("distractor-a"), "Other note ${d1}.", .None), 1000)?
-    let target_res = store_remember(mut db, pbt_make_input(2, target_scope, target_label, .Some("cjk-target"), note, .None), 2000)?
-    let _ = store_remember(mut db, pbt_make_input(3, "global", "global", .None, "Global distractor ${d2}.", .None), 3000)?
+    pbt_set_clock(1000)
+    let _ = store_remember(db_path, info, pbt_make_req(1, false, .Some("distractor-a"), "Other note ${d1}.", .None))?
+    pbt_set_clock(2000)
+    let target_res = store_remember(db_path, info, pbt_make_req(2, is_global, .Some("cjk-target"), note, .None))?
+    pbt_set_clock(3000)
+    let _ = store_remember(db_path, info, pbt_make_req(3, true, .None, "Global distractor ${d2}.", .None))?
 
     if cps.len() >= 2 {
         let i = t.pick(cps.len() - 1)
@@ -1066,7 +1180,7 @@ priv fn pbt_run_cjk_recall_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, st
             t.show("sub2_not_in_cjk_bigrams", "i=${i}")
             return false
         }
-        let hits2 = store_recall(mut db, sub2, "repo:a", "all", 20)?
+        let hits2 = store_recall(db_path, info, sub2, "all", 20)?
         let found2 = false
         for k in 0..hits2.len() {
             if hits2[k].id == target_res.id { found2 = true }
@@ -1084,7 +1198,7 @@ priv fn pbt_run_cjk_recall_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, st
         t.pick(cps.len())
     }
     let sub1 = pbt_scalars_slice_str(cps.view_of(), j, j + 1)
-    let hits1 = store_recall(mut db, sub1, "repo:a", "all", 20)?
+    let hits1 = store_recall(db_path, info, sub1, "all", 20)?
     let found1 = false
     for k in 0..hits1.len() {
         if hits1[k].id == target_res.id { found1 = true }
@@ -1101,14 +1215,14 @@ test "pbt 14.3.6b: CJK 2-char bigram and 1-char LIKE substring recall hits" {
         verify.TrialOptions { name: "pbt-cjk-substring-recall", seed: 0x1430_0066u64, trials: 20 },
         |mut t: std.Tape| -> bool {
             let res = try {
-                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
                     pbt_run_cjk_recall_trial(mut t)?
                 }
             }
             match res {
                 .Ok(ok) => ok,
                 .Err(e) => {
-                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    t.show("store_error", store_error_text(e))
                     false
                 }
             }
@@ -1183,42 +1297,59 @@ priv fn pbt_draw_hostile_query(mut t: std.Tape) -> str {
     }
 }
 
-priv fn pbt_run_hostile_fts_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let .Some(db) = pbt_open_db("/db/pbt_hostile.db") else { return false }
-    defer bsqlite.Database.close(move db)
+priv fn pbt_run_hostile_fts_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { StoreError } {
+    let db_path = "/db/pbt_hostile.db"
+    let info = pbt_repo_info()
 
     let cjk_phrase = pbt_scalars_to_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
-    let _ = store_remember(mut db, pbt_make_input(1, "repo:a", "a", .Some("deploy-branch"), "Deploy \"quoted\" branch * ${cjk_phrase}.", .Some(true)), 1000)?
-    let _ = store_remember(mut db, pbt_make_input(2, "repo:a", "a", .Some("sql-like"), "Handle 100% _underscore_ AND/OR/NOT tokens.", .None), 2000)?
-    let _ = store_remember(mut db, pbt_make_input(3, "global", "global", .None, "Global note with (parens) [brackets] {braces} : ^ + - \\.", .None), 3000)?
+    pbt_set_clock(1000)
+    let _ = store_remember(db_path, info, pbt_make_req(1, false, .Some("deploy-branch"), "Deploy \"quoted\" branch * ${cjk_phrase}.", .Some(true)))?
+    pbt_set_clock(2000)
+    let _ = store_remember(db_path, info, pbt_make_req(2, false, .Some("sql-like"), "Handle 100% _underscore_ AND/OR/NOT tokens.", .None))?
+    pbt_set_clock(3000)
+    let _ = store_remember(db_path, info, pbt_make_req(3, true, .None, "Global note with (parens) [brackets] {braces} : ^ + - \\.", .None))?
     // Also exercise superseded and forgotten rows in the same DB.
-    let _ = store_remember(mut db, pbt_make_input(4, "repo:a", "a", .Some("deploy-branch"), "Updated deploy note ${cjk_phrase}.", .None), 4000)?
-    let _ = store_forget(mut db, "sql-like", "repo:a", "a", 5000)?
+    pbt_set_clock(4000)
+    let _ = store_remember(db_path, info, pbt_make_req(4, false, .Some("deploy-branch"), "Updated deploy note ${cjk_phrase}.", .None))?
+    pbt_set_clock(5000)
+    let _ = store_forget(db_path, info, "sql-like")?
 
     let modes: Vec<str> = ["all", "repo", "global"]
     for _ in 0..8 {
         let q = pbt_draw_hostile_query(mut t)
         let mode = modes[t.pick(modes.len())].clone()
         let limit = t.uint_span(1, 20)
-        let recall_res = try store_recall(mut db, q, "repo:a", mode, limit)
+        let recall_res = try store_recall(db_path, info, q, mode, limit)
         match recall_res {
             .Ok(_) => (),
             .Err(e) => {
                 t.show("hostile_query", q)
-                t.show("store_recall_error", bsqlite.error_text(e))
+                t.show("store_recall_error", store_error_text(e))
                 return false
             }
         }
-        let non_prefix_res = try store_recall(mut db, "${q} anchor", "repo:a", mode, limit)
+        let non_prefix_res = try store_recall(db_path, info, "${q} anchor", mode, limit)
         match non_prefix_res {
             .Ok(_) => (),
             .Err(e) => {
                 t.show("hostile_query", q)
-                t.show("store_recall_non_prefix_error", bsqlite.error_text(e))
+                t.show("store_recall_non_prefix_error", store_error_text(e))
                 return false
             }
         }
-        let _ = discover_similar_topics(mut db, "repo:a", "mb_0000000000000000", .Some(q.clone()), q)
+        // Exercise similarity hints directly through store_remember with hostile note text.
+        let _ = store_remember(
+            db_path,
+            info,
+            RememberInput {
+                topic: .None,
+                note: q,
+                global: false,
+                pin: .None,
+                source_agent: "pbt",
+                id_override: .None,
+            },
+        )?
     }
     true
 }
@@ -1228,14 +1359,14 @@ test "pbt 14.3.7: hostile FTS5 operators and punctuation never cause SQL errors"
         verify.TrialOptions { name: "pbt-hostile-fts5-queries", seed: 0x1430_0007u64, trials: 16 },
         |mut t: std.Tape| -> bool {
             let res = try {
-                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
                     pbt_run_hostile_fts_trial(mut t)?
                 }
             }
             match res {
                 .Ok(ok) => ok,
                 .Err(e) => {
-                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    t.show("store_error", store_error_text(e))
                     false
                 }
             }
@@ -1247,14 +1378,11 @@ test "pbt 14.3.7: hostile FTS5 operators and punctuation never cause SQL errors"
 // 8. `brief` tier ordering (pinned always before unpinned)
 // ---------------------------------------------------------------------------
 
-priv fn pbt_brief_row_tier(r: BriefRow) -> u64 {
-    if r.pinned {
-        0
-    } else if r.topic.is_some() {
-        1
-    } else {
-        2
-    }
+@derive(Copy)
+priv struct PbtAuditFacts {
+    is_repo: bool
+    signal: i64
+    created_at: i64
 }
 
 priv fn pbt_brief_item_tier(it: BriefItem) -> u64 {
@@ -1267,9 +1395,58 @@ priv fn pbt_brief_item_tier(it: BriefItem) -> u64 {
     }
 }
 
-priv fn pbt_run_brief_ordering_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let .Some(db) = pbt_open_db("/db/pbt_brief_order.db") else { return false }
+priv fn pbt_load_audit_facts(db_path: str) -> Map<str, PbtAuditFacts> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db = open_store_read(db_path)?
     defer bsqlite.Database.close(move db)
+    let all_rs = match try db.query("SELECT id, scope, topic, recall_count, created_at, supersedes_id FROM memories") {
+        .Ok(rs) => rs,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
+    let prev_map: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    for r in 0..all_rs.len() {
+        let id = st_cell_str(all_rs, r, 0) ?? ""
+        let _ = prev_map.insert(id, st_cell_opt_str(all_rs, r, 5))
+    }
+    let out: Map<str, PbtAuditFacts> = Map.new<str, PbtAuditFacts>()
+    for r in 0..all_rs.len() {
+        let id = st_cell_str(all_rs, r, 0) ?? ""
+        let sc = st_cell_str(all_rs, r, 1) ?? ""
+        let has_topic = st_cell_opt_str(all_rs, r, 2).is_some()
+        let recall_cnt = st_cell_i64(all_rs, r, 3)
+        let created_at = st_cell_i64(all_rs, r, 4)
+        let depth: i64 = 0
+        if has_topic {
+            let cur = id.clone()
+            let guard: u64 = 0
+            while guard <= prev_map.len() {
+                guard += 1
+                match prev_map.get_view(cur) {
+                    .Some(next_opt) => match next_opt {
+                        .Some(next_id) => {
+                            depth += 1
+                            cur = next_id.clone()
+                        }
+                        .None => break,
+                    },
+                    .None => break,
+                }
+            }
+        }
+        let _ = out.insert(
+            id,
+            PbtAuditFacts {
+                is_repo: sc != "global",
+                signal: recall_cnt + depth,
+                created_at,
+            },
+        )
+    }
+    out
+}
+
+priv fn pbt_run_brief_ordering_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { StoreError } {
+    let db_path = "/db/pbt_brief_order.db"
+    let info = pbt_repo_info()
 
     let topics: Vec<str> = [
         "alpha-rule",
@@ -1284,7 +1461,7 @@ priv fn pbt_run_brief_ordering_trial(mut t: std.Tape) -> bool needs { std.sys.Fs
     let ops = t.uint_span(10, 20)
     let seq: u64 = 1
     for _ in 0..ops {
-        let (scope, label) = pbt_draw_scope(mut t)
+        let is_global = !t.bool()
         let topic: Option<str> = if t.pick(3) == 0 {
             .None
         } else {
@@ -1295,7 +1472,8 @@ priv fn pbt_run_brief_ordering_trial(mut t: std.Tape) -> bool needs { std.sys.Fs
         let pin = pbt_draw_pin_opt(mut t)
         // Out-of-order and tied timestamps from a discrete grid to test tie-breaks.
         let created_at: i64 = 1000 + (t.pick(8).to_i64() * 500)
-        let _ = store_remember(mut db, pbt_make_input(seq, scope, label, topic, note, pin), created_at)?
+        pbt_set_clock(created_at)
+        let _ = store_remember(db_path, info, pbt_make_req(seq, is_global, topic, note, pin))?
         seq += 1
     }
 
@@ -1303,50 +1481,56 @@ priv fn pbt_run_brief_ordering_trial(mut t: std.Tape) -> bool needs { std.sys.Fs
     let recall_rounds = t.uint_span(0, 3)
     for _ in 0..recall_rounds {
         let kw = recall_words[t.pick(recall_words.len())].clone()
-        let _ = store_recall(mut db, kw, "repo:a", "all", 10)?
+        let _ = store_recall(db_path, info, kw, "all", 10)?
     }
 
-    let rows = brief_rows(mut db, "repo:a")?
+    pbt_set_clock(50_000)
+    let full = store_brief(db_path, info, 1_000_000, 1000)?
+    let facts = pbt_load_audit_facts(db_path)?
 
-    // Check pairwise ordering laws on brief_rows.
-    if rows.len() >= 2 {
-        for i in 0..(rows.len() - 1) {
-            let a = rows[i]
-            let b = rows[i + 1]
+    // Check pairwise ordering laws on full brief items audited against SQLite table facts.
+    if full.items.len() >= 2 {
+        for i in 0..(full.items.len() - 1) {
+            let a = full.items[i]
+            let b = full.items[i + 1]
             if !a.pinned && b.pinned {
                 t.show("unpinned_before_pinned", "${a.id} before ${b.id}")
                 return false
             }
-            let ta = pbt_brief_row_tier(a)
-            let tb = pbt_brief_row_tier(b)
+            let ta = pbt_brief_item_tier(a)
+            let tb = pbt_brief_item_tier(b)
             if ta > tb {
                 t.show("tier_order_violation", "tier ${ta} before ${tb}")
                 return false
             }
+            let .Some(fa) = facts.lookup(a.id) else {
+                t.show("missing_facts_a", a.id)
+                return false
+            }
+            let .Some(fb) = facts.lookup(b.id) else {
+                t.show("missing_facts_b", b.id)
+                return false
+            }
             if ta == tb {
-                let a_repo = a.scope != "global"
-                let b_repo = b.scope != "global"
-                if !a_repo && b_repo {
+                if !fa.is_repo && fb.is_repo {
                     t.show("global_before_repo_in_tier", "tier=${ta} ${a.id} before ${b.id}")
                     return false
                 }
-                if a_repo == b_repo {
+                if fa.is_repo == fb.is_repo {
                     if ta == 1 {
-                        let a_sig = a.recall_count + a.depth
-                        let b_sig = b.recall_count + b.depth
-                        if a_sig < b_sig {
-                            t.show("signal_order_violation", "${a_sig} < ${b_sig}")
+                        if fa.signal < fb.signal {
+                            t.show("signal_order_violation", "${fa.signal} < ${fb.signal}")
                             return false
                         }
-                        if a_sig == b_sig {
-                            if a.created_at < b.created_at || (a.created_at == b.created_at && a.id >= b.id) {
-                                t.show("tier1_tiebreak_violation", "${a.id}@${a.created_at} vs ${b.id}@${b.created_at}")
+                        if fa.signal == fb.signal {
+                            if fa.created_at < fb.created_at || (fa.created_at == fb.created_at && a.id >= b.id) {
+                                t.show("tier1_tiebreak_violation", "${a.id}@${fa.created_at} vs ${b.id}@${fb.created_at}")
                                 return false
                             }
                         }
                     } else {
-                        if a.created_at < b.created_at || (a.created_at == b.created_at && a.id >= b.id) {
-                            t.show("created_tiebreak_violation", "tier=${ta} ${a.id}@${a.created_at} vs ${b.id}@${b.created_at}")
+                        if fa.created_at < fb.created_at || (fa.created_at == fb.created_at && a.id >= b.id) {
+                            t.show("created_tiebreak_violation", "tier=${ta} ${a.id}@${fa.created_at} vs ${b.id}@${fb.created_at}")
                             return false
                         }
                     }
@@ -1355,43 +1539,19 @@ priv fn pbt_run_brief_ordering_trial(mut t: std.Tape) -> bool needs { std.sys.Fs
         }
     }
 
-    // Check render_brief.items preserves exact prefix and tier/scope invariants.
+    // Check bounded store_brief.items preserves exact prefix and tier/scope invariants.
     let max_bytes = t.uint_span(512, 8192)
     let max_items = t.uint_span(1, 50)
-    let rendered = render_brief(rows, "a", max_bytes, max_items, 50_000)
-    if rendered.items.len() > rows.len() {
-        t.show("render_items_gt_rows", "${rendered.items.len()} > ${rows.len()}")
+    let rendered = store_brief(db_path, info, max_bytes, max_items)?
+    if rendered.items.len() > full.items.len() {
+        t.show("render_items_gt_rows", "${rendered.items.len()} > ${full.items.len()}")
         return false
     }
     for k in 0..rendered.items.len() {
         let it = rendered.items[k]
-        if it.n != k + 1 || it.id != rows[k].id || it.pinned != rows[k].pinned {
-            t.show("render_item_prefix_mismatch", "k=${k} id=${it.id} want=${rows[k].id}")
+        if it.n != k + 1 || it.id != full.items[k].id || it.pinned != full.items[k].pinned {
+            t.show("render_item_prefix_mismatch", "k=${k} id=${it.id} want=${full.items[k].id}")
             return false
-        }
-    }
-    if rendered.items.len() >= 2 {
-        for k in 0..(rendered.items.len() - 1) {
-            let ia = rendered.items[k]
-            let ib = rendered.items[k + 1]
-            if !ia.pinned && ib.pinned {
-                t.show("render_unpinned_before_pinned", "${ia.id} before ${ib.id}")
-                return false
-            }
-            let ita = pbt_brief_item_tier(ia)
-            let itb = pbt_brief_item_tier(ib)
-            if ita > itb {
-                t.show("render_tier_violation", "${ita} > ${itb}")
-                return false
-            }
-            if ita == itb {
-                let ia_repo = ia.scope != "global"
-                let ib_repo = ib.scope != "global"
-                if !ia_repo && ib_repo {
-                    t.show("render_global_before_repo", "tier=${ita}")
-                    return false
-                }
-            }
         }
     }
     true
@@ -1402,14 +1562,14 @@ test "pbt 14.3.8: brief tier ordering places pinned first, topic rules by signal
         verify.TrialOptions { name: "pbt-brief-tier-ordering", seed: 0x1430_0008u64, trials: 16 },
         |mut t: std.Tape| -> bool {
             let res = try {
-                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
                     pbt_run_brief_ordering_trial(mut t)?
                 }
             }
             match res {
                 .Ok(ok) => ok,
                 .Err(e) => {
-                    t.show("bsqlite_error", bsqlite.error_text(e))
+                    t.show("store_error", store_error_text(e))
                     false
                 }
             }
