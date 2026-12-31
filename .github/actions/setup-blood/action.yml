@@ -1,0 +1,91 @@
+name: Setup Blood 0.0.27
+description: Install Clang 18 on Ubuntu 22.04 and download a SHA-256 verified Blood 0.0.27 toolchain.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Clang 18 and configure Linux baseline
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get update
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl
+        sudo curl -fsSL -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+        printf 'deb https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main\n' | sudo tee /etc/apt/sources.list.d/llvm-18.list >/dev/null
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get update
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang-18
+        {
+          echo "BLOOD_CC=clang-18"
+          echo "BLOOD_CPU=generic"
+        } >> "$GITHUB_ENV"
+
+    - name: Download and verify Blood toolchain
+      shell: bash
+      env:
+        BLOOD_VERSION: "0.0.27"
+      run: |
+        set -euo pipefail
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "${os}:${arch}" in
+          Linux:x86_64)
+            target="linux-x86_64"
+            expected_sha256="cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a"
+            ;;
+          Linux:aarch64|Linux:arm64)
+            target="linux-arm64"
+            expected_sha256="ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8"
+            ;;
+          Darwin:arm64|Darwin:ARM64)
+            target="macos-arm64"
+            expected_sha256="cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a"
+            ;;
+          *)
+            echo "Unsupported runner platform: ${os} ${arch}" >&2
+            exit 1
+            ;;
+        esac
+
+        archive="${RUNNER_TEMP}/blood-${BLOOD_VERSION}-${target}.tar.gz"
+        url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${target}.tar.gz"
+        curl -fsSL -o "$archive" "$url"
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual_sha256="$(sha256sum "$archive" | awk '{print $1}' | LC_ALL=C tr 'A-F' 'a-f')"
+        elif command -v shasum >/dev/null 2>&1; then
+          actual_sha256="$(shasum -a 256 "$archive" | awk '{print $1}' | LC_ALL=C tr 'A-F' 'a-f')"
+        else
+          echo "Neither sha256sum nor shasum is available to verify Blood archive" >&2
+          exit 1
+        fi
+
+        if [ "$actual_sha256" != "$expected_sha256" ]; then
+          echo "SHA-256 mismatch for blood-${BLOOD_VERSION}-${target}.tar.gz: expected ${expected_sha256}, got ${actual_sha256}" >&2
+          exit 1
+        fi
+
+        install_root="${RUNNER_TEMP}/blood-${BLOOD_VERSION}"
+        rm -rf "$install_root"
+        mkdir -p "$install_root"
+        tar -xzf "$archive" -C "$install_root"
+        rm -f "$archive"
+
+        blood_bin="$(find "$install_root" -name blood -type f -perm -111 | LC_ALL=C sort | awk 'NR==1 { print }')"
+        if [ -z "$blood_bin" ]; then
+          echo "Could not locate executable 'blood' in ${install_root}" >&2
+          exit 1
+        fi
+
+        blood_dir="$(dirname "$blood_bin")"
+        echo "$blood_dir" >> "$GITHUB_PATH"
+        version_out="$("$blood_bin" --version)"
+        printf '%s\n' "$version_out"
+        case "$version_out" in
+          *"${BLOOD_VERSION}"*)
+            ;;
+          *)
+            echo "Unexpected Blood version output: ${version_out} (expected ${BLOOD_VERSION})" >&2
+            exit 1
+            ;;
+        esac
