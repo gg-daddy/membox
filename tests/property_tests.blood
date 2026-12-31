@@ -970,6 +970,31 @@ test "pbt 14.3.5b: utf8_prefix and utf8_truncate_ellipsis preserve UTF-8 across 
 // 6. CJK bigram reconstruction & substring recall hits
 // ---------------------------------------------------------------------------
 
+/// Extracts CJK bigram (and 1-character CJK run) tokens emitted by `scan_terms`.
+priv fn cjk_bigram_list(text: str) -> Vec<str> {
+    let terms = scan_terms(text)
+    let out: Vec<str> = []
+    for i in 0..terms.len() {
+        if !terms[i].latin {
+            out.push(terms[i].text.clone())
+        }
+    }
+    out
+}
+
+/// Reconstructs a pure-CJK run from its overlapping bigram tokens.
+priv fn reconstruct_cjk_run(tokens: [str]) -> str {
+    if tokens.len() == 0 { return "" }
+    let out = ""
+    out.push(tokens[0].clone())
+    for i in 1..tokens.len() {
+        let tok = tokens[i]
+        let d = std.text.decode_char(tok, 0)
+        out.push(tok[d.len..tok.len()].clone())
+    }
+    out
+}
+
 test "pbt 14.3.6a: CJK bigram tokenization and exact run reconstruction (1..=32 scalars)" {
     verify.property(
         verify.TrialOptions { name: "pbt-cjk-bigram-reconstruct", seed: 0x1430_0006u64, trials: 240 },
@@ -987,7 +1012,7 @@ test "pbt 14.3.6a: CJK bigram tokenization and exact run reconstruction (1..=32 
                 t.show("reconstruct_mismatch", "len=${cps.len()}")
                 return false
             }
-            let joined = cjk_bigrams(s)
+            let joined = fts_index_tokens(s)
             if joined != std.text.join(toks, " ") {
                 t.show("joined_bigrams_mismatch", "len=${cps.len()}")
                 return false
@@ -1037,7 +1062,7 @@ priv fn pbt_run_cjk_recall_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, st
     if cps.len() >= 2 {
         let i = t.pick(cps.len() - 1)
         let sub2 = pbt_scalars_slice_str(cps.view_of(), i, i + 2)
-        if !cjk_bigrams(s).contains(sub2) {
+        if !fts_index_tokens(s).contains(sub2) {
             t.show("sub2_not_in_cjk_bigrams", "i=${i}")
             return false
         }
@@ -1184,20 +1209,16 @@ priv fn pbt_run_hostile_fts_trial(mut t: std.Tape) -> bool needs { std.sys.Fs, s
                 return false
             }
         }
-        let terms = query_terms(q)
-        for i in 0..terms.len() {
-            let expr = term_expr(terms[i])
-            let probe_res = try fts_probe(mut db, expr, 16)
-            match probe_res {
-                .Ok(_) => (),
-                .Err(e) => {
-                    t.show("hostile_query", q)
-                    t.show("term_expr", expr)
-                    t.show("fts_probe_error", bsqlite.error_text(e))
-                    return false
-                }
+        let non_prefix_res = try store_recall(mut db, "${q} anchor", "repo:a", mode, limit)
+        match non_prefix_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                t.show("hostile_query", q)
+                t.show("store_recall_non_prefix_error", bsqlite.error_text(e))
+                return false
             }
         }
+        let _ = discover_similar_topics(mut db, "repo:a", "mb_0000000000000000", .Some(q.clone()), q)
     }
     true
 }
