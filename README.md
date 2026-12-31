@@ -129,6 +129,9 @@ Phase-0 capability spike run on `omarchy-dev` (Linux x86_64) with Blood 0.0.27 (
 - There is no `std.sys.data_dir()`; construct `$XDG_DATA_HOME/membox/membox.db` or `$HOME/.local/share/membox/membox.db` via `std.sys.Env`. `std.os.args()[0]` is the first user argument (the program path is omitted).
 - `std.hash.Xxh64` gives deterministic 16-hex repo ids. `std.sys.Random.bytes(n)` is the OS random service call.
 - Spike gate status: `blood check` passed, all 11 tests passed, release build succeeded. `blood lint` exited 1 with non-blocking warnings/advice in the throwaway spike (`needless_clone`, `clone_in_loop`, `unmarked_copy`); the real package must satisfy lint.
+- Parallel worktrees must set `BLOOD_DB` to a directory **outside** the git checkout (e.g., `/tmp/membox-bdb-<name>`); placing `BLOOD_DB` inside a checkout (even `.blood/`) fails with `cache directory ... is inside checkout`, while sharing `~/.cache/blood` across concurrent worktrees races.
+- Generic higher-order helpers that invoke an effectful closure and catch failures (such as transaction retry loops) must be marked `@inline` and accept a callback returning `Result<T, E>` (`|...| -> Result<T, E> from { body }`) rather than `fails E`, avoiding `block_expand` and uncaught open-row errors.
+- `scripts/verify_e2e.py` and `scripts/bench_10k.py` accept `--bin <path>`; building once and passing `--bin` (as in `just verify`) avoids redundant `blood build` invocations and avoids syncing worktree edits into `~/.cache/blood`.
 
 ### SQLite, FTS5 and CJK
 

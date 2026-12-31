@@ -8,11 +8,13 @@
 - `README.md` — user-facing summary and `Verified on Blood 0.0.27` capability record.
 - `GLOSSARY.md` — canonical domain vocabulary.
 - `docs/adr/` — architecture decisions (FTS search, DB writes, model checking, connect).
+- `CODING_STANDARDS.md` — review judgement calls (mechanical checks live in `scripts/check.sh`).
 
 ## Working rules
 
 - Read `~/.config/opencode/skills/blood/SKILL.md` and run `blood guide` before writing Blood code.
-- After each change run `blood check && blood lint && blood test`; run `blood build` and binary-level checks before claiming CLI/MCP performance.
+- Inner loop: `just check && just test-fast` (or `blood test <file>`); full gate before pushing: `just verify` (runs `blood test --release --timeout 300`, single `blood build`, `verify_e2e.py --bin`, `bench_10k.py --bin`).
+- In parallel git worktrees, set `BLOOD_DB=/tmp/<unique-dir>` outside the checkout (see `README.md` "Verified on Blood 0.0.27"); enable local hooks once with `just install-hooks`.
 - Do not use C FFI (no `.Ffi`, `bsqlite.cabi`, `mcp.http`, TLS/crypto).
 - Keep commands, code, JSON and SQL ASCII (English); user-facing docs may be Chinese.
 - Keep `tests/holdout/` untouched; holdout scenarios belong to Scott.

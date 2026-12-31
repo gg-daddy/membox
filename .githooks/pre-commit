@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Set ALLOW_HOLDOUT_COMMIT=1 when intentionally committing tests/holdout/ updates.
+exec "$(git rev-parse --show-toplevel)/scripts/check.sh" --staged
