@@ -19,6 +19,26 @@ test:
 build:
     blood build
 
+install:
+    mkdir -p "$HOME/.local/bin"
+    blood build -o "$HOME/.local/bin/membox"
+
+e2e:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "$tmp_dir"' EXIT
+    blood build -o "$tmp_dir/membox"
+    python3 scripts/verify_e2e.py --bin "$tmp_dir/membox"
+
+bench:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "$tmp_dir"' EXIT
+    blood build -o "$tmp_dir/membox"
+    python3 scripts/bench_10k.py --bin "$tmp_dir/membox"
+
 verify:
     ./scripts/check.sh --verify
 

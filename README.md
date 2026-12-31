@@ -16,6 +16,18 @@ membox connect
 
 There is no `init` step. The database is created on first use at `~/.local/share/membox/membox.db` (or `$MEMBOX_DB`).
 
+### Using with Magpie
+
+If you manage MCP servers through Magpie's Library (with MCP Router enabled), install the binary and mark `membox` as `direct` so each agent launches `membox mcp` in its own repository directory instead of Magpie's shared hub directory:
+
+```sh
+just install
+magpie library mcp add membox ~/.local/bin/membox mcp agents=agy,antigravity,claude,codex,opencode,pi,dsh,kimi,hermes
+magpie library mcp router membox direct
+```
+
+Then add `At session start, call the membox "brief" tool and follow what it says.` to Magpie Library's shared instructions (because `membox connect` skips instruction files carrying `<!-- magpie:begin`).
+
 ## The opening brief
 
 ```sh
@@ -69,9 +81,12 @@ membox mcp
 ## Build
 
 ```sh
-blood check && blood lint && blood test
-blood build
+just check && just test-fast   # inner loop (skips the 4-memory model proof)
+just verify                    # full gate: release tests + single-build E2E + 10k bench
+just install                   # build to ~/.local/bin/membox
 ```
+
+Equivalent raw commands: `blood check && blood lint && blood test` and `blood build`.
 
 Requires Blood v0.0.27.
 
@@ -80,39 +95,39 @@ Requires Blood v0.0.27.
 Reproduce the full check, lint, formal model proof, property-based suite, multi-process concurrency stress, binary E2E verification, and 10,000-memory benchmark:
 
 ```sh
-blood check && blood lint && blood test --release --timeout 300
-blood build
-python3 scripts/verify_e2e.py
-python3 scripts/bench_10k.py
+just verify
+# Or individually:
+just e2e
+just bench
 ```
 
-### 10,000-memory latency baselines (`omarchy-dev`, release binary, `N = 25` after 3 warmups)
+### 10,000-memory latency baselines (`omarchy-dev`, release binary at `d6c4591`/`59019d1`, `N = 25` after 3 warmups)
 
 Fixture seeded by `scripts/bench_10k.py`: 10,000 rows in `memories` (7,000 `active` = 3,000 two-row topic chains + 4,000 loose notes across current repository + `global`, plus 3,000 `superseded` rows; 7,000 `memories_fts` rows with CJK bigrams; 4.17 MiB WAL database).
 
 | Gate / Workload | p50 | p95 | max | PRD §14.2 Target | Result |
 | --- | ---: | ---: | ---: | --- | --- |
-| Bare `membox` (opening brief, E2E process) | 31.50 ms | 39.51 ms | 40.55 ms | p95 < 50 ms | PASS |
-| `membox recall` (1-term English + `recall_count` write) | 9.55 ms | 10.57 ms | 12.46 ms | p95 < 50 ms | PASS |
-| `membox recall` (2-term English OR-merge + `recall_count` write) | 9.92 ms | 11.71 ms | 12.74 ms | p95 < 50 ms | PASS |
-| `membox recall` (CJK 3-bigram query + `recall_count` write) | 9.85 ms | 10.94 ms | 10.96 ms | p95 < 50 ms | PASS |
-| `membox mcp` startup to `initialize` response | 1.78 ms | 2.20 ms | 2.32 ms | p95 < 100 ms | PASS |
-| `membox mcp` startup + first `brief` response (10k DB) | 28.83 ms | 35.60 ms | 35.72 ms | p95 < 100 ms | PASS |
-| `remember` topic-drift similarity extra cost (MCP in-session) | 0.32 ms | 1.77 ms | 2.38 ms | extra < 10 ms | PASS |
-| `remember` topic-drift similarity extra cost (CLI E2E delta) | 0.77 ms | 3.01 ms | 4.94 ms | extra < 10 ms | PASS |
+| Bare `membox` (opening brief, E2E process) | 34.58 ms | 37.80 ms | 37.91 ms | p95 < 50 ms | PASS |
+| `membox recall` (1-term English + `recall_count` write) | 6.70 ms | 8.29 ms | 8.71 ms | p95 < 50 ms | PASS |
+| `membox recall` (2-term English OR-merge + `recall_count` write) | 7.36 ms | 8.76 ms | 9.65 ms | p95 < 50 ms | PASS |
+| `membox recall` (CJK 3-bigram query + `recall_count` write) | 6.34 ms | 7.61 ms | 7.80 ms | p95 < 50 ms | PASS |
+| `membox mcp` startup to `initialize` response | 2.10 ms | 2.45 ms | 2.66 ms | p95 < 100 ms | PASS |
+| `membox mcp` startup + first `brief` response (10k DB) | 40.01 ms | 47.30 ms | 48.27 ms | p95 < 100 ms | PASS |
+| `remember` topic-drift similarity extra cost (MCP in-session) | 0.56 ms | 3.17 ms | 6.44 ms | extra < 10 ms | PASS |
+| `remember` topic-drift similarity extra cost (CLI E2E delta) | 0.51 ms | 3.20 ms | 3.39 ms | extra < 10 ms | PASS |
 
-Reference 10k `remember` baselines (`SIM_PROBE_CAP = 2`, `SIM_CANDIDATE_K = 16`): in-session MCP `remember` existing-topic evolution p50 5.36 ms / p95 6.56 ms, minimal new-topic insert p50 9.84 ms / p95 13.64 ms, full new-topic insert with similarity hints p50 10.26 ms / p95 13.76 ms (CLI full new-topic `remember` p50 14.45 ms / p95 16.90 ms).
+Reference 10k `remember` baselines (`SIM_PROBE_CAP = 2`, `SIM_CANDIDATE_K = 16`): in-session MCP `remember` existing-topic evolution p50 2.59 ms / p95 3.15 ms, minimal new-topic insert p50 11.97 ms / p95 16.43 ms, full new-topic insert with similarity hints p50 12.72 ms / p95 14.84 ms (CLI full new-topic `remember` p50 16.94 ms / p95 19.37 ms).
 
 ### Concurrency stress, formal verification & test totals
 
 - **Concurrent first-run initialization (`scripts/verify_e2e.py`)**: 5 rounds x 8 concurrent OS processes (`40/40` exit `0`, plus 40-round x 8-process extended stress `320/320` exit `0`) on missing nested directories; verified directory mode `0700`, DB mode `0600`, `PRAGMA journal_mode=wal`, `meta.schema_version='1'`, and `PRAGMA integrity_check=ok`.
-- **8 writers x 100 `remember` stress (`PRD §14.2`, `scripts/verify_e2e.py`)**: `800/800` concurrent OS writes succeeded (`0` lost writes, ~1.96 s wall time) across a hot 8-way shared topic (200 evolutions), 2 squad topics (100 evolutions each), 8 per-worker topics (25 evolutions each), and 200 unique topicless notes; verified `memories` count = `800`, `active` count = `memories_fts` count = `211`, `<= 1` active row per `(scope, topic)`, all 11 `membox history <topic> --json` chains linear/acyclic/complete, and `PRAGMA integrity_check=ok`.
+- **8 writers x 100 `remember` stress (`PRD §14.2`, `scripts/verify_e2e.py`)**: `800/800` concurrent OS writes succeeded (`0` lost writes, ~2.79 s wall time) across a hot 8-way shared topic (200 evolutions), 2 squad topics (100 evolutions each), 8 per-worker topics (25 evolutions each), and 200 unique topicless notes; verified `memories` count = `800`, `active` count = `memories_fts` count = `211`, `<= 1` active row per `(scope, topic)`, all 11 `membox history <topic> --json` chains linear/acyclic/complete, and `PRAGMA integrity_check=ok`.
 - **WAL write-lock contention (`scripts/verify_e2e.py`)**: ~400 ms external `BEGIN IMMEDIATE` write lock absorbed cleanly via `busy_timeout` + retry (`0` partial writes); external lock held past timeout + 5 backoff retries (~31.6 s) exits `4` (`database busy, retry`) with `0` partial writes.
 - **Binary-level E2E contracts (`scripts/verify_e2e.py`)**: `10/10` end-to-end flows passing (CJK interior bigram & bilingual recall with ID/hash-free human output, topic evolution & idempotent retry, topic-drift hints, 1 pinned + 40 loose brief prioritization, 512-byte CJK UTF-8 truncation, target resolution, zero-config auto-creation, isolated `membox connect`, real `git init` + `git worktree add` shared scope, and live `membox mcp` stdio across `2025-06-18` / `2025-11-25` / `2026-07-28` + clean EOF & broken stdout pipe).
-- **Blood test suite (`95/95` passing)**:
-  - `13` `verify.Model` tests (`tests/model_tests.blood`), including exhaustive 4-memory state-space proof (`4,258,449` states / `89,169,494` edges -> `Proved`), pruned-alphabet equivalence, 3 invariant mutation checks (`Violated`), and 1 vacuity control (`Survived`).
+- **Blood test suite (`110/110` passing)**:
+  - `16` `verify.Model` & pure lifecycle tests (`tests/model_tests.blood`), including exhaustive 4-memory state-space proof (`4,258,449` states / `89,169,494` edges -> `Proved` covering post-`forgotten` chaining & optional pin inheritance), pruned-alphabet equivalence, 3 invariant mutation checks (`Violated`), and 1 vacuity control (`Survived`).
   - `10` `std.Tape` property-based tests (`tests/property_tests.blood`, `716` deterministic trials across all 8 `PRD §14.3` invariants).
-  - `6` integrated Blood acceptance tests (`tests/acceptance_tests.blood`) + `66` unit/component tests across `search`, `paths`, `store`, `brief`, `cli`, `mcp_server`, and `connect`.
+  - `8` integrated Blood acceptance tests (`tests/acceptance_tests.blood`) + `76` behavioral seam tests across `connect_tests.blood` (`24`), `mcp_tests.blood` (`15`), `t2_core_tests.blood` (`12`), and `t3_tests.blood` (`25`).
 
 ## Verified on Blood 0.0.27
 

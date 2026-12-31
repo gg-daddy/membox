@@ -41,18 +41,33 @@ for p in ascii_files:
 
 
 def strip_blood_comments_and_strings(text: str, strip_strings: bool) -> str:
-    """Strips // line comments and optionally blanks double-quoted string bodies."""
+    """Strips // line comments and optionally blanks normal/raw/triple string bodies."""
     out: list[str] = []
     i = 0
     n = len(text)
     in_str = False
     triple = False
+    raw_hashes = -1
     while i < n:
         ch = text[i]
         if in_str:
+            if raw_hashes >= 0:
+                end_tok = '"' + ("#" * raw_hashes)
+                if text.startswith(end_tok, i):
+                    out.append(end_tok)
+                    i += len(end_tok)
+                    in_str = False
+                    raw_hashes = -1
+                    continue
+                if ch == "\n":
+                    out.append("\n")
+                elif not strip_strings:
+                    out.append(ch)
+                i += 1
+                continue
             if triple:
                 if text.startswith('"""', i):
-                    out.append('"""' if strip_strings else '"""')
+                    out.append('"""')
                     i += 3
                     in_str = False
                     triple = False
@@ -87,6 +102,18 @@ def strip_blood_comments_and_strings(text: str, strip_strings: bool) -> str:
             out.append("\n")
             i = nl + 1
             continue
+        if ch == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                start_tok = text[i : j + 1]
+                out.append(start_tok)
+                raw_hashes = j - (i + 1)
+                i = j + 1
+                in_str = True
+                triple = False
+                continue
         if text.startswith('"""', i):
             out.append('"""')
             i += 3
@@ -157,6 +184,14 @@ PY
 
 if [ "$mode" = "--staged" ] && command -v gitleaks >/dev/null 2>&1; then
   gitleaks protect --staged --redact
+fi
+
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck scripts/check.sh .githooks/pre-commit
+fi
+
+if command -v ruff >/dev/null 2>&1; then
+  ruff check scripts/verify_e2e.py scripts/bench_10k.py
 fi
 
 blood check

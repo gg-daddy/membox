@@ -781,6 +781,25 @@ def main() -> int:
     if args.samples < 25:
         raise SystemExit("--samples must be >= 25 per acceptance criteria")
 
+    cpus = os.cpu_count() or 1
+    load1 = 0.0
+    load5 = 0.0
+    high_load = False
+    if hasattr(os, "getloadavg"):
+        load1, load5, load15 = os.getloadavg()
+        high_load = (load1 > cpus) or (load5 > cpus)
+        print(
+            f"[bench_10k] Host loadavg: {load1:.2f} {load5:.2f} {load15:.2f} ({cpus} CPUs)",
+            flush=True,
+        )
+        if high_load:
+            msg = (
+                f"[bench_10k] WARNING: host CPU load (1m={load1:.2f}, 5m={load5:.2f}) exceeds "
+                f"{cpus} CPUs; wall-clock timings may be inflated.\n"
+            )
+            sys.stdout.write(msg)
+            sys.stdout.flush()
+
     repo_root = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix="membox-bench-10k-") as raw_tmp:
         tmp_root = Path(raw_tmp)
@@ -921,6 +940,12 @@ def main() -> int:
         all_passed = all(m["pass"] for m in metrics.values())
         report = {
             "ok": all_passed,
+            "host": {
+                "cpus": cpus,
+                "loadavg_1m": round(load1, 2),
+                "loadavg_5m": round(load5, 2),
+                "high_load": high_load,
+            },
             "fixture": {
                 "total_rows": 10000,
                 "active_rows": 7000,
@@ -946,6 +971,11 @@ def main() -> int:
         if not all_passed and not args.no_check_targets:
             failed = [k for k, m in metrics.items() if not m["pass"]]
             sys.stderr.write(f"FAILED performance targets: {failed}\n")
+            if high_load:
+                sys.stderr.write(
+                    f"NOTE: host CPU load (1m={load1:.2f}, 5m={load5:.2f}) exceeded {cpus} CPUs; "
+                    "rerun `just bench` once host load settles before diagnosing a regression.\n"
+                )
             return 1
     return 0
 
