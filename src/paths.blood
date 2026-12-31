@@ -3,9 +3,7 @@ namespace membox
 priv struct ScopeInfo {
     scope: str
     scope_label: str
-    repo_root: str
-    git_dir: str
-    is_worktree: bool
+    anchor_dir: str
 }
 
 priv fn hex16_u64(v: u64) -> str {
@@ -189,18 +187,47 @@ priv fn strip_dot_git(name: str) -> str {
     name.clone()
 }
 
-priv fn parent_disambiguated_label(label: str, anchor_path: str) -> str {
-    match try std.path.parent(anchor_path) {
-        .Ok(p) => {
-            let parent_name = basename(p)
-            if parent_name.len() > 0 && parent_name != "/" && parent_name != "." && parent_name != ".." {
-                "${parent_name}/${label}"
-            } else {
-                "repo/${label}"
+/// Prefixes `base_label` with the parent directory name of `anchor_dir` (or
+/// grandparent when `base_label` already starts with `<parent>/`, e.g. two
+/// `<parent>/global` checkouts colliding across distinct grandparents). Falls
+/// back to `"repo/global"` only when the reserved `"global"` label has no
+/// usable parent directory, and otherwise preserves `base_label`.
+priv fn disambiguate_scope_label(base_label: str, anchor_dir: str) -> str {
+    let fallback = if base_label == "global" {
+        "repo/global"
+    } else {
+        base_label.clone()
+    }
+    let clean = anchor_dir.clone()
+    while clean.len() > 1 && clean.byte(clean.len() - 1) == 0x2f {
+        clean = clean[0..(clean.len() - 1)].clone()
+    }
+    if clean.len() == 0 || clean == "/" || clean == "." || clean == ".." {
+        return fallback
+    }
+    let parent_dir = match try std.path.parent(clean) {
+        .Ok(p) => p,
+        .Err(_) => return fallback,
+    }
+    if parent_dir.len() == 0 || parent_dir == "/" || parent_dir == "." || parent_dir == ".." {
+        return fallback
+    }
+    let parent_name = basename(parent_dir)
+    if parent_name.len() == 0 || parent_name == "/" || parent_name == "." || parent_name == ".." {
+        return fallback
+    }
+    if base_label.starts_with("${parent_name}/") {
+        if (try std.path.parent(parent_dir)) is .Ok(gp) {
+            if gp.len() > 0 && gp != "/" && gp != "." && gp != ".." {
+                let gp_name = basename(gp)
+                if gp_name.len() > 0 && gp_name != "/" && gp_name != "." && gp_name != ".." {
+                    return "${gp_name}/${base_label}"
+                }
             }
         }
-        .Err(_) => "repo/${label}",
+        return fallback
     }
+    "${parent_name}/${base_label}"
 }
 
 priv fn is_ascii_ws(b: u8) -> bool {
@@ -347,7 +374,7 @@ priv fn origin_url_from_config(cfg: str) -> Option<str> {
     .None
 }
 
-/// Finds the repository root, git dir and scope label starting from a directory.
+/// Finds the repository scope key, base scope label, and checkout anchor starting from a directory.
 priv fn detect_scope_at(start_dir: str) -> ScopeInfo needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let cwd = std.sys.Fs.resolve(start_dir)?
     let dir = cwd.clone()
@@ -355,7 +382,6 @@ priv fn detect_scope_at(start_dir: str) -> ScopeInfo needs { std.sys.Fs } fails 
     let repo_root: str = ""
     let fallback_label_dir: str = ""
     let strip_fallback_git: bool = false
-    let is_worktree: bool = false
     let found: bool = false
     while !found {
         let candidate = std.path.join(dir, ".git")
@@ -389,11 +415,13 @@ priv fn detect_scope_at(start_dir: str) -> ScopeInfo needs { std.sys.Fs } fails 
                             gd.clone()
                         }
                         git_dir = main_git.clone()
-                        is_worktree = has_commondir
                         if basename(main_git) == ".git" {
                             repo_root = match try std.path.parent(main_git) {
                                 .Ok(p) => p,
                                 .Err(_) => dir.clone(),
+                            }
+                            if !has_commondir {
+                                fallback_label_dir = std.sys.Fs.resolve(dir)?
                             }
                         } else {
                             repo_root = main_git.clone()
@@ -426,16 +454,14 @@ priv fn detect_scope_at(start_dir: str) -> ScopeInfo needs { std.sys.Fs } fails 
         let real_cwd = std.sys.Fs.resolve(cwd)?
         let raw_label = basename(real_cwd)
         let fallback_label = if raw_label == "global" {
-            parent_disambiguated_label(raw_label, real_cwd)
+            disambiguate_scope_label(raw_label, real_cwd)
         } else {
             raw_label
         }
         return ScopeInfo {
             scope: "repo:${hash16(real_cwd)}",
             scope_label: fallback_label,
-            repo_root: real_cwd,
-            git_dir: "",
-            is_worktree: false,
+            anchor_dir: real_cwd,
         }
     }
     let real_root = std.sys.Fs.resolve(repo_root)?
@@ -466,14 +492,12 @@ priv fn detect_scope_at(start_dir: str) -> ScopeInfo needs { std.sys.Fs } fails 
         }
     }
     if label == "global" {
-        label = parent_disambiguated_label(label, anchor_dir)
+        label = disambiguate_scope_label(label, anchor_dir)
     }
     ScopeInfo {
         scope: "repo:${hash16(real_root)}",
         scope_label: label,
-        repo_root: real_root,
-        git_dir,
-        is_worktree,
+        anchor_dir,
     }
 }
 

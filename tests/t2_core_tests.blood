@@ -63,9 +63,14 @@ test "paths: default path precedence, topic normalization and origin labels" {
         assert p3 == "/env/membox.db"
         let p4 = resolve_db_path(.Some("/cli/membox.db"))?
         assert p4 == "/cli/membox.db"
+
+        std.sys.Fs.make_dir_all("/repos/r1/.git")?
+        std.sys.Fs.write("/repos/r1/.git/config", std.bytes.of_str("[remote \"origin\"]\nurl = https://github.com/acme/membox.git\n"))?
+        std.sys.Fs.make_dir_all("/repos/r2/.git")?
+        std.sys.Fs.write("/repos/r2/.git/config", std.bytes.of_str("[remote \"origin\"]\nurl = git@github.com:acme/demo/\n"))?
+        assert detect_scope_at("/repos/r1")?.scope_label == "membox"
+        assert detect_scope_at("/repos/r2")?.scope_label == "demo"
     }
-    assert repo_name_from_url("https://github.com/acme/membox.git") == "membox"
-    assert repo_name_from_url("git@github.com:acme/demo/") == "demo"
     assert normalize_topic(" Deploy-Branch ") == .Some("deploy-branch")
     let cjk_topic = t2_scalars_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
     assert normalize_topic(cjk_topic) == .Some(cjk_topic)
@@ -85,23 +90,33 @@ test "paths: normalize_topic rejects literal dash and leading-hyphen topics" {
     assert bad_cli is .Err(_)
 }
 
-test "paths: origin_url_from_config parses quoted URLs, escapes and inline comments" {
-    let cfg1 = "[core]\nrepositoryformatversion = 0\n[remote \"origin\"] # primary remote\n  url = \"https://github.com/acme/my-service.git\" ; mirror\n"
-    let u1 = origin_url_from_config(cfg1)
-    assert u1 == .Some("https://github.com/acme/my-service.git")
-    assert repo_name_from_url(u1 ?? "") == "my-service"
+test "paths: detect_scope_at derives scope_label from quoted origin URLs, escapes and inline comments" {
+    provide { std.sys.MemFs } {
+        let cfg1 = "[core]\nrepositoryformatversion = 0\n[remote \"origin\"] # primary remote\n  url = \"https://github.com/acme/my-service.git\" ; mirror\n"
+        std.sys.Fs.make_dir_all("/work/c1/.git")?
+        std.sys.Fs.write("/work/c1/.git/config", std.bytes.of_str(cfg1))?
+        assert detect_scope_at("/work/c1")?.scope_label == "my-service"
 
-    let cfg2 = "[  REMOTE   \"origin\"  ] ; case and spacing\n\tURL = \"git@github.com:acme/spaced-svc.git\" # ssh\n"
-    assert origin_url_from_config(cfg2) == .Some("git@github.com:acme/spaced-svc.git")
+        let cfg2 = "[  REMOTE   \"origin\"  ] ; case and spacing\n\tURL = \"git@github.com:acme/spaced-svc.git\" # ssh\n"
+        std.sys.Fs.make_dir_all("/work/c2/.git")?
+        std.sys.Fs.write("/work/c2/.git/config", std.bytes.of_str(cfg2))?
+        assert detect_scope_at("/work/c2")?.scope_label == "spaced-svc"
 
-    let cfg3 = "[remote \"upstream\"] # not origin\nurl = https://github.com/other/wrong.git\n[remote \"origin\"]\n# full line comment\n; semicolon comment\nurl = https://github.com/acme/plain-svc.git # inline comment\n"
-    assert origin_url_from_config(cfg3) == .Some("https://github.com/acme/plain-svc.git")
+        let cfg3 = "[remote \"upstream\"] # not origin\nurl = https://github.com/other/wrong.git\n[remote \"origin\"]\n# full line comment\n; semicolon comment\nurl = https://github.com/acme/plain-svc.git # inline comment\n"
+        std.sys.Fs.make_dir_all("/work/c3/.git")?
+        std.sys.Fs.write("/work/c3/.git/config", std.bytes.of_str(cfg3))?
+        assert detect_scope_at("/work/c3")?.scope_label == "plain-svc"
 
-    let cfg4 = "[remote \"origin\"]\nurl = \"/srv/repos/dir\\\\with\\\"quote/svc#1;v2.git\" # trailing\n"
-    assert origin_url_from_config(cfg4) == .Some("/srv/repos/dir\\with\"quote/svc#1;v2.git")
+        let cfg4 = "[remote \"origin\"]\nurl = \"/srv/repos/dir\\\\with\\\"quote/svc#1;v2.git\" # trailing\n"
+        std.sys.Fs.make_dir_all("/work/c4/.git")?
+        std.sys.Fs.write("/work/c4/.git/config", std.bytes.of_str(cfg4))?
+        assert detect_scope_at("/work/c4")?.scope_label == "svc#1;v2"
 
-    let cfg5 = "[remote \"origin\"]\nfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"other#1\"]\nurl = https://github.com/other/not-origin.git\n"
-    assert origin_url_from_config(cfg5) is .None
+        let cfg5 = "[remote \"origin\"]\nfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"other#1\"]\nurl = https://github.com/other/not-origin.git\n"
+        std.sys.Fs.make_dir_all("/work/fallback-dir/.git")?
+        std.sys.Fs.write("/work/fallback-dir/.git/config", std.bytes.of_str(cfg5))?
+        assert detect_scope_at("/work/fallback-dir")?.scope_label == "fallback-dir"
+    }
 }
 
 test "paths: bare-repo worktrees, separate-git-dir and submodules do not collide scopes" {
@@ -132,9 +147,6 @@ test "paths: bare-repo worktrees, separate-git-dir and submodules do not collide
         let info_a1 = detect_scope_at(wt_a1)?
         let info_a2 = detect_scope_at(wt_a2)?
         let info_b = detect_scope_at(wt_b)?
-        assert info_a1.is_worktree == true
-        assert info_a2.is_worktree == true
-        assert info_b.is_worktree == true
         assert info_a1.scope == info_a2.scope
         assert info_a1.scope != info_b.scope
         assert info_a1.scope_label == "alpha"
@@ -162,10 +174,6 @@ test "paths: bare-repo worktrees, separate-git-dir and submodules do not collide
         let p1_sub_info = detect_scope_at(proj1_sub)?
         let p1_wt_info = detect_scope_at(proj1_wt)?
         let p2_info = detect_scope_at(proj2)?
-        assert p1_info.is_worktree == false
-        assert p1_sub_info.is_worktree == false
-        assert p1_wt_info.is_worktree == true
-        assert p2_info.is_worktree == false
         assert p1_info.scope == p1_sub_info.scope
         assert p1_info.scope == p1_wt_info.scope
         assert p1_info.scope != p2_info.scope
@@ -190,8 +198,6 @@ test "paths: bare-repo worktrees, separate-git-dir and submodules do not collide
         let sup_info = detect_scope_at(sup)?
         let sa_info = detect_scope_at(sub_a_nested)?
         let sb_info = detect_scope_at(sub_b)?
-        assert sa_info.is_worktree == false
-        assert sb_info.is_worktree == false
         assert sa_info.scope != sb_info.scope
         assert sa_info.scope != sup_info.scope
         assert sb_info.scope != sup_info.scope
@@ -201,12 +207,31 @@ test "paths: bare-repo worktrees, separate-git-dir and submodules do not collide
 }
 
 test "paths: repository named global is disambiguated with parent directory" {
-    assert parent_disambiguated_label("global", "/home/scott/acme/global") == "acme/global"
-    assert parent_disambiguated_label("global", "/global") == "repo/global"
-    assert parent_disambiguated_label("global", "/") == "repo/global"
-    assert parent_disambiguated_label("global", ".") == "repo/global"
-    assert parent_disambiguated_label("global", "./global") == "repo/global"
-    assert parent_disambiguated_label("global", "") == "repo/global"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // Parentless root-level `/global` (both git and non-git fallback) falls back to `repo/global`.
+        std.sys.Fs.make_dir_all("/global")?
+        assert detect_scope_at("/global")?.scope_label == "repo/global"
+        std.sys.Fs.make_dir_all("/global/.git")?
+        assert detect_scope_at("/global")?.scope_label == "repo/global"
+
+        // Root `/` repo whose origin URL is `global.git` also falls back to `repo/global`.
+        std.sys.Fs.make_dir_all("/.git")?
+        std.sys.Fs.write("/.git/config", std.bytes.of_str("[remote \"origin\"]\nurl = https://github.com/acme/global.git\n"))?
+        assert detect_scope_at("/")?.scope_label == "repo/global"
+
+        // Two `<parent>/global` checkouts under identical parent names climb to grandparent on collision.
+        std.sys.Fs.make_dir_all("/client-a/workspace/global/.git")?
+        std.sys.Fs.make_dir_all("/client-b/workspace/global/.git")?
+        let ga = detect_scope_at("/client-a/workspace/global")?
+        let gb = detect_scope_at("/client-b/workspace/global")?
+        assert ga.scope_label == "workspace/global"
+        assert gb.scope_label == "workspace/global"
+        prepare_db_path("/db/global_collision.db")?
+        let db = open_for_write("/db/global_collision.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = store_remember(mut db, t2_remember_input(1, ga.scope, ga.scope_label, .None, "Client A global-dir note.", .None), 1000)?
+        assert effective_repo_label(mut db, gb.scope, gb.scope_label, gb.anchor_dir) == "client-b/workspace/global"
+    }
 
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
         let tmp = std.r#test.TempDir.with_prefix("membox-global-label")?
@@ -258,28 +283,47 @@ test "paths: repository named global is disambiguated with parent directory" {
     }
 }
 
-test "paths: worktree .git file and commondir share main scope and origin label" {
+test "paths: worktree .git file, symlinks and commondir share main scope and origin label" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
         let tmp = std.r#test.TempDir.with_prefix("membox-scope")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
         let main = "${root}/main"
         let wt = "${root}/wt"
+        let link_main = "${root}/link-main"
+        let link_wt = "${root}/link-wt"
         std.sys.Fs.make_dir_all("${main}/.git/worktrees/wt")?
-        std.sys.Fs.make_dir_all(wt)?
+        std.sys.Fs.make_dir_all("${wt}/sub")?
         std.sys.Fs.write("${main}/.git/config", std.bytes.of_str("[remote \"origin\"]\nurl = https://github.com/acme/demo.git\n"))?
         std.sys.Fs.write("${main}/.git/worktrees/wt/commondir", std.bytes.of_str("../..\n"))?
         std.sys.Fs.write("${wt}/.git", std.bytes.of_str("gitdir: ${main}/.git/worktrees/wt\n"))?
+        std.sys.Fs.symlink(main, link_main)?
+        std.sys.Fs.symlink(wt, link_wt)?
         let main_info = detect_scope_at(main)?
-        let wt_info = detect_scope_at(wt)?
-        assert main_info.is_worktree == false
-        assert wt_info.is_worktree == true
+        let wt_info = detect_scope_at("${wt}/sub")?
+        let link_main_info = detect_scope_at(link_main)?
+        let link_wt_info = detect_scope_at(link_wt)?
         assert main_info.scope == wt_info.scope
+        assert main_info.scope == link_main_info.scope
+        assert main_info.scope == link_wt_info.scope
         assert main_info.scope_label == "demo"
         assert wt_info.scope_label == "demo"
-        assert wt_info.repo_root == main_info.repo_root
-        let fallback = detect_scope_at(root)?
+        assert link_main_info.scope_label == "demo"
+        assert link_wt_info.scope_label == "demo"
+        assert wt_info.anchor_dir == main_info.anchor_dir
+        assert link_main_info.anchor_dir == main_info.anchor_dir
+        assert link_wt_info.anchor_dir == main_info.anchor_dir
+
+        let plain = "${root}/plain-dir"
+        let link_plain = "${root}/link-plain"
+        std.sys.Fs.make_dir_all(plain)?
+        std.sys.Fs.symlink(plain, link_plain)?
+        let fallback = detect_scope_at(plain)?
+        let fallback_link = detect_scope_at(link_plain)?
         assert fallback.scope.starts_with("repo:")
+        assert fallback.scope == fallback_link.scope
+        assert fallback.scope_label == "plain-dir"
+        assert fallback_link.scope_label == "plain-dir"
     }
 }
 
