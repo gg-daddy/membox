@@ -107,8 +107,39 @@ test "search: recall indexes CJK bigrams, 1-char CJK runs, mixed tokens and fina
     }
 }
 
+priv fn t2_cli_in(args: Vec<str>, cwd: str) -> (u8, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = cli_run_in(args, cwd)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        (code, out, err)
+    }
+}
+
+priv fn t2_mcp_in(args: Vec<str>, cwd: str, stdin_lines: Vec<str>) -> (u8, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let feed = ""
+        for i in 0..stdin_lines.len() {
+            feed.push(stdin_lines[i])
+            feed.push("\n")
+        }
+        if feed.len() > 0 {
+            std.sys.Stdio.Capture.feed_text(feed)
+        }
+        let code = mcp_run_in(args, cwd)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines: Vec<str> = []
+        let raw = out.lines()
+        for i in 0..raw.len() {
+            let ln = raw.get_cloned(i) ?? ""
+            if ln.len() > 0 { lines.push(ln) }
+        }
+        (code, lines)
+    }
+}
+
 test "paths: default path precedence, topic normalization and origin labels" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let _ = std.sys.Env.Test.set("HOME", "/home/tester")
         let _ = std.sys.Env.Test.unset("XDG_DATA_HOME")
         let _ = std.sys.Env.Test.unset("MEMBOX_DB")
@@ -129,24 +160,74 @@ test "paths: default path precedence, topic normalization and origin labels" {
         std.sys.Fs.write("/repos/r2/.git/config", std.bytes.of_str("[remote \"origin\"]\nurl = git@github.com:acme/demo/\n"))?
         assert detect_scope_at("/repos/r1")?.scope_label == "membox"
         assert detect_scope_at("/repos/r2")?.scope_label == "demo"
+
+        let (c_norm, out_norm, _) = t2_cli_in(
+            ["remember", "Normalized topic note.", "--topic", " Deploy-Branch ", "--db", "/db/t2_norm.db", "--json"],
+            "/repos/r1",
+        )?
+        assert c_norm == 0
+        assert std.json.Value.parse(out_norm)?.get("data")?.get("topic")?.as_str() == .Some("deploy-branch")
+
+        let cjk_topic = t2_scalars_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
+        let (c_cjk, out_cjk, _) = t2_cli_in(
+            ["remember", "CJK topic note.", "--topic", cjk_topic.clone(), "--db", "/db/t2_norm.db", "--json"],
+            "/repos/r1",
+        )?
+        assert c_cjk == 0
+        assert (std.json.Value.parse(out_cjk)?.get("data")?.get("topic")?.as_str() ?? "") == cjk_topic
+
+        let invalid_topics: Vec<str> = ["123", "a b", ""]
+        for i in 0..invalid_topics.len() {
+            let bad_t = invalid_topics[i].clone()
+            let (code_bad, _, _) = t2_cli_in(
+                ["remember", "Bad topic note.", "--topic", bad_t, "--db", "/db/t2_norm.db"],
+                "/repos/r1",
+            )?
+            assert code_bad == 2
+        }
     }
-    assert normalize_topic(" Deploy-Branch ") == .Some("deploy-branch")
-    let cjk_topic = t2_scalars_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
-    assert normalize_topic(cjk_topic) == .Some(cjk_topic)
-    assert normalize_topic("123") == .None
-    assert normalize_topic("a b") == .None
-    assert normalize_topic("") == .None
 }
 
-test "paths: normalize_topic rejects literal dash and leading-hyphen topics" {
-    assert normalize_topic("-") == .None
-    assert normalize_topic(" - ") == .None
-    assert normalize_topic("--json") == .None
-    assert normalize_topic("-flag") == .None
-    assert normalize_topic("deploy-branch") == .Some("deploy-branch")
-    assert normalize_topic("v1-") == .Some("v1-")
-    let bad_cli = try parse_remember_args(["note", "--topic", "-"])
-    assert bad_cli is .Err(_)
+test "cli and mcp: topic validation rejects literal dash and leading-hyphen topics" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/repos/dash/.git")?
+
+        let rejected: Vec<str> = ["-", " - ", "--json", "-flag"]
+        for i in 0..rejected.len() {
+            let bad_t = rejected[i]
+            let (c_bad, _, _) = t2_cli_in(
+                ["remember", "note", "--topic", bad_t.clone(), "--db", "/db/t2_dash.db"],
+                "/repos/dash",
+            )?
+            assert c_bad == 2
+
+            let (m_code, m_lines) = t2_mcp_in(
+                ["--db", "/db/t2_dash.db"],
+                "/repos/dash",
+                [
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}",
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"remember\",\"arguments\":{\"note\":\"note\",\"topic\":\"${bad_t}\"}}}",
+                ],
+            )?
+            assert m_code == 0
+            let m_res = std.json.Value.parse(m_lines[1])?.get("result")?
+            assert m_res.get("isError")?.as_bool() == .Some(true)
+            assert m_res.get("content")?.at(0)?.get("text")?.as_str() == .Some("invalid parameter: topic")
+        }
+
+        let allowed: Vec<str> = ["deploy-branch", "v1-"]
+        for i in 0..allowed.len() {
+            let good_t = allowed[i]
+            let (c_ok, out_ok, _) = t2_cli_in(
+                ["remember", "note ${i}", "--topic", good_t.clone(), "--db", "/db/t2_dash.db", "--json"],
+                "/repos/dash",
+            )?
+            assert c_ok == 0
+            assert (std.json.Value.parse(out_ok)?.get("data")?.get("topic")?.as_str() ?? "") == good_t
+        }
+    }
 }
 
 test "paths: detect_scope_at derives scope_label from quoted origin URLs, escapes and inline comments" {
@@ -549,20 +630,33 @@ test "brief: byte budget truncates UTF-8 safely, adds footer and topics" {
 }
 
 test "cli: argument parsing and validation" {
-    let ok = parse_remember_args(["Deploy from main.", "--topic", " Deploy-Branch ", "--pin", "--agent", "opencode", "--json"])?
-    assert ok.note == "Deploy from main."
-    assert ok.topic == .Some("deploy-branch")
-    assert ok.pin == .Some(true)
-    assert ok.agent == .Some("opencode")
-    assert ok.json == true
-    let bad1 = try parse_remember_args(["note", "--pin", "--unpin"])
-    assert bad1 is .Err(_)
-    let bad2 = try parse_remember_args(["note", "--topic", "123"])
-    assert bad2 is .Err(_)
-    let bad3 = try parse_remember_args([""])
-    assert bad3 is .Err(_)
-    let good2 = try parse_brief_args(["--db", "/tmp/x.db", "--json"])
-    assert good2 is .Ok(_)
-    let bad4 = try parse_brief_args(["extra"])
-    assert bad4 is .Err(_)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/repos/cli-val/.git")?
+
+        let (c_ok, out_ok, _) = t2_cli_in(
+            ["remember", "Deploy from main.", "--topic", " Deploy-Branch ", "--pin", "--agent", "opencode", "--db", "/db/cli_val.db", "--json"],
+            "/repos/cli-val",
+        )?
+        assert c_ok == 0
+        let d_ok = std.json.Value.parse(out_ok)?.get("data")?
+        assert d_ok.get("note")?.as_str() == .Some("Deploy from main.")
+        assert d_ok.get("topic")?.as_str() == .Some("deploy-branch")
+        assert d_ok.get("pinned")?.as_bool() == .Some(true)
+        assert d_ok.get("source_agent")?.as_str() == .Some("opencode")
+
+        let (c_bad1, _, _) = t2_cli_in(["remember", "note", "--pin", "--unpin", "--db", "/db/cli_val.db"], "/repos/cli-val")?
+        assert c_bad1 == 2
+        let (c_bad2, _, _) = t2_cli_in(["remember", "note", "--topic", "123", "--db", "/db/cli_val.db"], "/repos/cli-val")?
+        assert c_bad2 == 2
+        let (c_bad3, _, _) = t2_cli_in(["remember", "", "--db", "/db/cli_val.db"], "/repos/cli-val")?
+        assert c_bad3 == 2
+
+        let (c_brief_ok, out_brief, _) = t2_cli_in(["--db", "/db/cli_val.db", "--json"], "/repos/cli-val")?
+        assert c_brief_ok == 0
+        assert std.json.Value.parse(out_brief)?.get("ok")?.as_bool() == .Some(true)
+
+        let (c_bad4, _, _) = t2_cli_in(["extra"], "/repos/cli-val")?
+        assert c_bad4 == 2
+    }
 }

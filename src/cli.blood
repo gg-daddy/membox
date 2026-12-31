@@ -10,54 +10,16 @@ priv fn bad_arg(msg: str) -> BadArg {
     BadArg { msg: msg.clone() }
 }
 
-priv fn json_quote(s: str) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_byte(0x22)
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c == 0x22 {
-            b.push_byte(0x5c)
-            b.push_byte(0x22)
-        } else if c == 0x5c {
-            b.push_byte(0x5c)
-            b.push_byte(0x5c)
-        } else if c == 0x0a {
-            b.push_byte(0x5c)
-            b.push_byte(0x6e)
-        } else if c == 0x0d {
-            b.push_byte(0x5c)
-            b.push_byte(0x72)
-        } else if c == 0x09 {
-            b.push_byte(0x5c)
-            b.push_byte(0x74)
-        } else if c < 0x20 {
-            b.push_byte(0x5c)
-            b.push_byte(0x75)
-            b.push_byte(0x30)
-            b.push_byte(0x30)
-            let hi_n: u8 = c / 16
-            let lo_n: u8 = c % 16
-            let hi: u8 = if hi_n < 10 { 0x30 + hi_n } else { 0x41 + hi_n - 10 }
-            let lo: u8 = if lo_n < 10 { 0x30 + lo_n } else { 0x41 + lo_n - 10 }
-            b.push_byte(hi)
-            b.push_byte(lo)
-        } else {
-            b.push_byte(c)
+priv fn emit_out(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s))?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .BrokenPipe) {
+                std.sys.Stdio.eprintln("membox: cannot write output (${kind.message()})")
+            }
         }
     }
-    b.push_byte(0x22)
-    b.to_str() ?? "\"\""
-}
-
-priv fn opt_str_json(v: Option<str>) -> str {
-    match v {
-        .Some(s) => json_quote(s),
-        .None => "null",
-    }
-}
-
-priv fn emit_out(s: str) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out(s)
 }
 
 priv fn emit_err(s: str) needs { std.sys.Stdio } {
@@ -66,8 +28,7 @@ priv fn emit_err(s: str) needs { std.sys.Stdio } {
 
 priv fn emit_error(command: str, json_mode: bool, code: str, message: str, exit_code: u8) -> u8 needs { std.sys.Stdio } {
     if json_mode {
-        let js = "{\"ok\":false,\"command\":${json_quote(command)},\"error\":{\"code\":${json_quote(code)},\"message\":${json_quote(message)}}}\n"
-        emit_out(js)
+        emit_out(format_cli_error_json(command, code, message))
     } else {
         emit_err("membox: ${message}")
         if code == "not_found" {
@@ -129,22 +90,22 @@ priv fn parse_brief_args(args: Vec<str>) -> BriefCliArgs fails { BadArg } {
     BriefCliArgs { json: json_mode, db, help }
 }
 
-priv struct RememberArgs {
+priv struct RememberCliArgs {
     pub note: str
-    pub topic: Option<str>
+    pub topic_raw: Option<str>
     pub global: bool
     pub pin: Option<bool>
-    pub agent: Option<str>
+    pub agent_raw: Option<str>
     pub json: bool
     pub db: Option<str>
 }
 
-priv fn parse_remember_args(args: Vec<str>) -> RememberArgs fails { BadArg } {
+priv fn parse_remember_args(args: Vec<str>) -> RememberCliArgs fails { BadArg } {
     let positionals: Vec<str> = []
     let topic_raw: Option<str> = .None
     let global = false
     let pin: Option<bool> = .None
-    let agent: Option<str> = .None
+    let agent_raw: Option<str> = .None
     let json_mode = false
     let db: Option<str> = .None
     let i: u64 = 0
@@ -174,10 +135,7 @@ priv fn parse_remember_args(args: Vec<str>) -> RememberArgs fails { BadArg } {
             i += 2
         } else if !end_flags && a == "--agent" {
             if i + 1 >= args.len() { fail bad_arg("missing value for --agent") }
-            let v = (args.get_cloned(i + 1) ?? "").trim()
-            if v.len() == 0 { fail bad_arg("empty value for --agent") }
-            if v.len() > 64 { fail bad_arg("agent must be at most 64 bytes") }
-            agent = .Some(v)
+            agent_raw = .Some(args.get_cloned(i + 1) ?? "")
             i += 2
         } else if !end_flags && a == "--db" {
             if i + 1 >= args.len() { fail bad_arg("missing value for --db") }
@@ -194,141 +152,18 @@ priv fn parse_remember_args(args: Vec<str>) -> RememberArgs fails { BadArg } {
     }
     if positionals.len() == 0 { fail bad_arg("missing note") }
     if positionals.len() > 1 { fail bad_arg("too many positional arguments") }
-    let note = positionals[0].clone()
-    if note.len() < 1 || note.len() > 2000 { fail bad_arg("note must be 1-2000 bytes") }
-    let topic: Option<str> = match topic_raw {
-        .Some(t) => match normalize_topic(t) {
-            .Some(norm) => .Some(norm),
-            .None => fail bad_arg("invalid topic"),
-        },
-        .None => .None,
+    RememberCliArgs {
+        note: positionals[0].clone(),
+        topic_raw,
+        global,
+        pin,
+        agent_raw,
+        json: json_mode,
+        db,
     }
-    RememberArgs { note, topic, global, pin, agent, json: json_mode, db }
 }
 
-priv fn similar_topics_json(items: Vec<SimilarTopic>) -> str {
-    let out = "["
-    for i in 0..items.len() {
-        if i > 0 { out.push(",") }
-        let s = items[i]
-        out.push("{\"topic\":${opt_str_json(s.topic)},\"note\":${json_quote(s.note)},\"scope_label\":${json_quote(s.scope_label)},\"similarity\":${s.similarity}}")
-    }
-    out.push("]")
-    out
-}
-
-priv fn run_brief(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    let cmd = "membox"
-    let json_mode = has_flag(args, "--json")
-    let parsed_res = try parse_brief_args(args)
-    let parsed = match parsed_res {
-        .Ok(v) => v,
-        .Err(e) => return emit_error(cmd, json_mode, "usage", e.msg, 2),
-    }
-    json_mode = parsed.json
-    if parsed.help {
-        print_help()
-        return 0
-    }
-    let db_path = match try resolve_db_path(parsed.db) {
-        .Ok(v) => v,
-        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
-    }
-    let info = match detect_scope_opt() {
-        .Some(v) => v,
-        .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
-    }
-    let rendered = match try store_brief(db_path, info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS) {
-        .Ok(v) => v,
-        .Err(e) => return store_error_exit(cmd, json_mode, e),
-    }
-    if !json_mode {
-        emit_out(rendered.text)
-        return 0
-    }
-    let items_json = "["
-    for i in 0..rendered.items.len() {
-        if i > 0 { items_json.push(",") }
-        let it = rendered.items[i]
-        items_json.push("{\"n\":${it.n},\"id\":${json_quote(it.id)},\"scope\":${json_quote(it.scope)},\"topic\":${opt_str_json(it.topic)},\"note\":${json_quote(it.note)},\"pinned\":${it.pinned}}")
-    }
-    items_json.push("]")
-    let topics_json = "["
-    for i in 0..rendered.topics_in_use.len() {
-        if i > 0 { topics_json.push(",") }
-        topics_json.push(json_quote(rendered.topics_in_use[i]))
-    }
-    topics_json.push("]")
-    let js = "{\"ok\":true,\"command\":\"membox\",\"data\":{\"repo\":${json_quote(rendered.repo)},\"items\":${items_json},\"topics_in_use\":${topics_json},\"omitted\":${rendered.omitted},\"bytes\":${rendered.bytes}}}\n"
-    emit_out(js)
-    0
-}
-
-priv fn run_remember(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
-    let cmd = "remember"
-    let json_mode = has_flag(args, "--json")
-    let parsed_res = try parse_remember_args(args)
-    let parsed = match parsed_res {
-        .Ok(v) => v,
-        .Err(e) => return emit_error(cmd, json_mode, "usage", e.msg, 2),
-    }
-    json_mode = parsed.json
-    let db_path = match try resolve_db_path(parsed.db) {
-        .Ok(v) => v,
-        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
-    }
-    let info = if parsed.global {
-        global_scope_info()
-    } else {
-        match detect_scope_opt() {
-            .Some(v) => v,
-            .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
-        }
-    }
-    let agent = match parsed.agent {
-        .Some(a) => a.trim(),
-        .None => mcp_source_agent(),
-    }
-    if agent.len() == 0 { return emit_error(cmd, json_mode, "usage", "empty value for --agent", 2) }
-    if agent.len() > 64 { return emit_error(cmd, json_mode, "usage", "agent must be at most 64 bytes", 2) }
-    let input = RememberInput {
-        topic: parsed.topic,
-        note: parsed.note,
-        global: parsed.global,
-        pin: parsed.pin,
-        source_agent: agent,
-        id_override: .None,
-    }
-    let res = match try store_remember(db_path, info, input) {
-        .Ok(v) => v,
-        .Err(e) => return store_error_exit(cmd, json_mode, e),
-    }
-    if json_mode {
-        let sim = similar_topics_json(res.similar_topics)
-        let js = "{\"ok\":true,\"command\":\"remember\",\"data\":{\"id\":${json_quote(res.id)},\"scope\":${json_quote(res.scope)},\"scope_label\":${json_quote(res.scope_label)},\"topic\":${opt_str_json(res.topic)},\"note\":${json_quote(res.note)},\"pinned\":${res.pinned},\"status\":${json_quote(res.status)},\"supersedes_id\":${opt_str_json(res.supersedes_id)},\"superseded_id\":${opt_str_json(res.superseded_id)},\"unchanged\":${res.unchanged},\"source_agent\":${json_quote(res.source_agent)},\"created_at\":${res.created_at},\"similar_topics\":${sim}}}\n"
-        emit_out(js)
-        return 0
-    }
-    let prefix = if res.unchanged { "unchanged" } else { "remembered" }
-    let topic_text = match res.topic {
-        .Some(t) => t.clone(),
-        .None => "-",
-    }
-    let pin_text = if res.pinned { "  *" } else { "" }
-    emit_out("${prefix}  (${res.scope_label})\n  ${topic_text}${pin_text}  ${res.note}\n")
-    if res.similar_topics.len() > 0 {
-        emit_out("Similar memories already exist:\n")
-        for i in 0..res.similar_topics.len() {
-            let s = res.similar_topics[i]
-            let t = match s.topic { .Some(t) => t.clone(), .None => "-" }
-            emit_out("  ${t}  ${s.note}  (${s.scope_label}, ${s.similarity})\n")
-        }
-        emit_out("Tip: reuse an existing topic so all agents share one name.\n")
-    }
-    0
-}
-
-priv struct RecallArgs {
+priv struct RecallCliArgs {
     pub query: str
     pub limit: u64
     pub mode: str
@@ -349,9 +184,9 @@ priv fn parse_limit(raw: str) -> u64 fails { BadArg } {
     v
 }
 
-priv fn parse_recall_args(args: Vec<str>) -> RecallArgs fails { BadArg } {
+priv fn parse_recall_args(args: Vec<str>) -> RecallCliArgs fails { BadArg } {
     let positionals: Vec<str> = []
-    let limit: u64 = 8
+    let limit: u64 = RECALL_DEFAULT_LIMIT
     let mode: str = "all"
     let json_mode = false
     let db: Option<str> = .None
@@ -376,9 +211,7 @@ priv fn parse_recall_args(args: Vec<str>) -> RecallArgs fails { BadArg } {
         } else if !end_flags && a == "--limit" {
             if i + 1 >= args.len() { fail bad_arg("missing value for --limit") }
             let raw = args.get_cloned(i + 1) ?? ""
-            let v = parse_limit(raw)?
-            if v < 1 || v > 20 { fail bad_arg("limit must be between 1 and 20") }
-            limit = v
+            limit = parse_limit(raw)?
             i += 2
         } else if !end_flags && a == "--db" {
             if i + 1 >= args.len() { fail bad_arg("missing value for --db") }
@@ -395,18 +228,22 @@ priv fn parse_recall_args(args: Vec<str>) -> RecallArgs fails { BadArg } {
     }
     if positionals.len() == 0 { fail bad_arg("missing query") }
     if positionals.len() > 1 { fail bad_arg("too many positional arguments") }
-    let query = positionals[0].clone()
-    if query.trim().len() == 0 { fail bad_arg("query must not be empty") }
-    RecallArgs { query, limit, mode, json: json_mode, db }
+    RecallCliArgs {
+        query: positionals[0].clone(),
+        limit,
+        mode,
+        json: json_mode,
+        db,
+    }
 }
 
-priv struct TargetArgs {
+priv struct TargetCliArgs {
     pub target: str
     pub json: bool
     pub db: Option<str>
 }
 
-priv fn parse_target_args(args: Vec<str>) -> TargetArgs fails { BadArg } {
+priv fn parse_target_args(args: Vec<str>) -> TargetCliArgs fails { BadArg } {
     let positionals: Vec<str> = []
     let json_mode = false
     let db: Option<str> = .None
@@ -435,142 +272,190 @@ priv fn parse_target_args(args: Vec<str>) -> TargetArgs fails { BadArg } {
     }
     if positionals.len() == 0 { fail bad_arg("missing target") }
     if positionals.len() > 1 { fail bad_arg("too many positional arguments") }
-    let target = positionals[0].clone()
-    if target.trim().len() == 0 { fail bad_arg("target must not be empty") }
-    TargetArgs { target, json: json_mode, db }
+    TargetCliArgs {
+        target: positionals[0].clone(),
+        json: json_mode,
+        db,
+    }
 }
 
-priv fn run_recall(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    let cmd = "recall"
+priv fn run_brief(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let cmd_name = "membox"
     let json_mode = has_flag(args, "--json")
-    let parsed_res = try parse_recall_args(args)
-    let parsed = match parsed_res {
+    let parsed = match try parse_brief_args(args) {
         .Ok(v) => v,
-        .Err(e) => return emit_error(cmd, json_mode, "usage", e.msg, 2),
+        .Err(e) => return emit_error(cmd_name, json_mode, "usage", e.msg, 2),
     }
     json_mode = parsed.json
-    let db_path = match try resolve_db_path(parsed.db) {
-        .Ok(v) => v,
-        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
-    }
-    let info = match detect_scope_opt() {
-        .Some(v) => v,
-        .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
-    }
-    let rows = match try store_recall(db_path, info, parsed.query, parsed.mode, parsed.limit) {
-        .Ok(v) => v,
-        .Err(e) => return store_error_exit(cmd, json_mode, e),
-    }
-    let truncated = false
-    for i in 0..rows.len() {
-        if rows[i].truncated { truncated = true }
-    }
-    if !json_mode {
-        let out = "recall \"${parsed.query}\"\n"
-        for i in 0..rows.len() {
-            let r = rows[i]
-            let topic_text = match r.topic { .Some(t) => t.clone(), .None => "-" }
-            let mark = if r.pinned { "* " } else { "  " }
-            out.push("${mark}${topic_text}  ${r.note}  [${r.scope_label}]\n")
-        }
-        out.push("${rows.len()} results\n")
-        emit_out(out)
+    if parsed.help {
+        print_help()
         return 0
     }
-    let results_json = "["
-    for i in 0..rows.len() {
-        if i > 0 { results_json.push(",") }
-        let r = rows[i]
-        results_json.push("{\"id\":${json_quote(r.id)},\"scope\":${json_quote(r.scope)},\"scope_label\":${json_quote(r.scope_label)},\"topic\":${opt_str_json(r.topic)},\"note\":${json_quote(r.note)},\"pinned\":${r.pinned},\"created_at\":${r.created_at}}")
-    }
-    results_json.push("]")
-    let js = "{\"ok\":true,\"command\":\"recall\",\"data\":{\"query\":${json_quote(parsed.query)},\"results\":${results_json},\"truncated\":${truncated}}}\n"
-    emit_out(js)
-    0
-}
-
-priv fn run_forget(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    let cmd = "forget"
-    let json_mode = has_flag(args, "--json")
-    let parsed_res = try parse_target_args(args)
-    let parsed = match parsed_res {
+    let cmd = match validate_brief_command(DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS) {
         .Ok(v) => v,
-        .Err(e) => return emit_error(cmd, json_mode, "usage", e.msg, 2),
+        .Err(e) => return emit_error(cmd_name, json_mode, "usage", e.message, 2),
     }
-    json_mode = parsed.json
     let db_path = match try resolve_db_path(parsed.db) {
         .Ok(v) => v,
-        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
+        .Err(_) => return emit_error(cmd_name, json_mode, "io", "cannot resolve database path", 1),
     }
-    let info = match detect_scope_opt() {
+    let info = match detect_scope_opt(cwd) {
         .Some(v) => v,
-        .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
+        .None => return emit_error(cmd_name, json_mode, "io", "cannot detect repository scope", 1),
     }
-    let out = match try store_forget(db_path, info, parsed.target) {
-        .Ok(.Some(v)) => v,
-        .Ok(.None) => return emit_error(cmd, json_mode, "not_found", "no active memory matches target: ${parsed.target}", 3),
-        .Err(e) => return store_error_exit(cmd, json_mode, e),
+    let rendered = match exec_brief(db_path, info, cmd) {
+        .Ok(v) => v,
+        .Err(e) => return store_error_exit(cmd_name, json_mode, e),
     }
     if json_mode {
-        let js = "{\"ok\":true,\"command\":\"forget\",\"data\":{\"id\":${json_quote(out.id)},\"status\":\"forgotten\",\"unchanged\":${out.unchanged}}}\n"
-        emit_out(js)
-        return 0
-    }
-    if out.unchanged {
-        emit_out("already forgotten  ${parsed.target}\n")
+        emit_out(format_brief_cli_json(rendered))
     } else {
-        emit_out("forgotten  ${parsed.target}\n")
+        emit_out(format_brief_human(rendered))
     }
     0
 }
 
-priv fn run_history(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    let cmd = "history"
+priv fn run_remember(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let cmd_name = "remember"
     let json_mode = has_flag(args, "--json")
-    let parsed_res = try parse_target_args(args)
-    let parsed = match parsed_res {
+    let parsed = match try parse_remember_args(args) {
         .Ok(v) => v,
-        .Err(e) => return emit_error(cmd, json_mode, "usage", e.msg, 2),
+        .Err(e) => return emit_error(cmd_name, json_mode, "usage", e.msg, 2),
     }
     json_mode = parsed.json
+    let scope_mode = if parsed.global { "global" } else { "repo" }
+    let cmd = match validate_remember_command(parsed.note, parsed.topic_raw, scope_mode, parsed.pin, parsed.agent_raw) {
+        .Ok(v) => v,
+        .Err(e) => return emit_error(cmd_name, json_mode, "usage", e.message, 2),
+    }
     let db_path = match try resolve_db_path(parsed.db) {
         .Ok(v) => v,
-        .Err(_) => return emit_error(cmd, json_mode, "io", "cannot resolve database path", 1),
+        .Err(_) => return emit_error(cmd_name, json_mode, "io", "cannot resolve database path", 1),
     }
-    let info = match detect_scope_opt() {
-        .Some(v) => v,
-        .None => return emit_error(cmd, json_mode, "io", "cannot detect repository scope", 1),
-    }
-    let rows = match try store_history(db_path, info, parsed.target) {
-        .Ok(.Some(v)) => v,
-        .Ok(.None) => return emit_error(cmd, json_mode, "not_found", "no history matches target: ${parsed.target}", 3),
-        .Err(e) => return store_error_exit(cmd, json_mode, e),
-    }
-    if !json_mode {
-        let out = "history  ${parsed.target}\n"
-        for i in 0..rows.len() {
-            let r = rows[i]
-            let topic_text = match r.topic { .Some(t) => t.clone(), .None => "-" }
-            out.push("  ${r.status}  ${topic_text}  ${r.note}  [${r.scope_label}, ${r.source_agent}]\n")
+    let info = if cmd.global {
+        global_scope_info()
+    } else {
+        match detect_scope_opt(cwd) {
+            .Some(v) => v,
+            .None => return emit_error(cmd_name, json_mode, "io", "cannot detect repository scope", 1),
         }
-        emit_out(out)
-        return 0
     }
-    let items_json = "["
-    for i in 0..rows.len() {
-        if i > 0 { items_json.push(",") }
-        let r = rows[i]
-        items_json.push("{\"id\":${json_quote(r.id)},\"scope\":${json_quote(r.scope)},\"scope_label\":${json_quote(r.scope_label)},\"topic\":${opt_str_json(r.topic)},\"note\":${json_quote(r.note)},\"pinned\":${r.pinned},\"status\":${json_quote(r.status)},\"supersedes_id\":${opt_str_json(r.supersedes_id)},\"source_agent\":${json_quote(r.source_agent)},\"created_at\":${r.created_at}}")
+    let res = match exec_remember(db_path, info, cmd) {
+        .Ok(v) => v,
+        .Err(e) => return store_error_exit(cmd_name, json_mode, e),
     }
-    items_json.push("]")
-    let js = "{\"ok\":true,\"command\":\"history\",\"data\":{\"target\":${json_quote(parsed.target)},\"items\":${items_json}}}\n"
-    emit_out(js)
+    if json_mode {
+        emit_out(format_remember_cli_json(res))
+    } else {
+        emit_out(format_remember_human(res))
+    }
     0
 }
 
-priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+priv fn run_recall(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let cmd_name = "recall"
+    let json_mode = has_flag(args, "--json")
+    let parsed = match try parse_recall_args(args) {
+        .Ok(v) => v,
+        .Err(e) => return emit_error(cmd_name, json_mode, "usage", e.msg, 2),
+    }
+    json_mode = parsed.json
+    let cmd = match validate_recall_command(parsed.query, parsed.mode, parsed.limit) {
+        .Ok(v) => v,
+        .Err(e) => return emit_error(cmd_name, json_mode, "usage", e.message, 2),
+    }
+    let db_path = match try resolve_db_path(parsed.db) {
+        .Ok(v) => v,
+        .Err(_) => return emit_error(cmd_name, json_mode, "io", "cannot resolve database path", 1),
+    }
+    let info = match detect_scope_opt(cwd) {
+        .Some(v) => v,
+        .None => return emit_error(cmd_name, json_mode, "io", "cannot detect repository scope", 1),
+    }
+    let rows = match exec_recall(db_path, info, cmd) {
+        .Ok(v) => v,
+        .Err(e) => return store_error_exit(cmd_name, json_mode, e),
+    }
+    let view = rows.view_of()
+    if json_mode {
+        let truncated = any_recall_row_truncated(view)
+        emit_out(format_recall_cli_json(cmd.query, view, truncated))
+    } else {
+        emit_out(format_recall_human(cmd.query, view))
+    }
+    0
+}
+
+priv fn run_forget(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let cmd_name = "forget"
+    let json_mode = has_flag(args, "--json")
+    let parsed = match try parse_target_args(args) {
+        .Ok(v) => v,
+        .Err(e) => return emit_error(cmd_name, json_mode, "usage", e.msg, 2),
+    }
+    json_mode = parsed.json
+    let cmd = match validate_target_command(parsed.target) {
+        .Ok(v) => v,
+        .Err(e) => return emit_error(cmd_name, json_mode, "usage", e.message, 2),
+    }
+    let db_path = match try resolve_db_path(parsed.db) {
+        .Ok(v) => v,
+        .Err(_) => return emit_error(cmd_name, json_mode, "io", "cannot resolve database path", 1),
+    }
+    let info = match detect_scope_opt(cwd) {
+        .Some(v) => v,
+        .None => return emit_error(cmd_name, json_mode, "io", "cannot detect repository scope", 1),
+    }
+    let out = match exec_forget(db_path, info, cmd) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return emit_error(cmd_name, json_mode, "not_found", "no active memory matches target: ${cmd.target}", 3),
+        .Err(e) => return store_error_exit(cmd_name, json_mode, e),
+    }
+    if json_mode {
+        emit_out(format_forget_cli_json(out))
+    } else {
+        emit_out(format_forget_human(cmd.target, out))
+    }
+    0
+}
+
+priv fn run_history(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let cmd_name = "history"
+    let json_mode = has_flag(args, "--json")
+    let parsed = match try parse_target_args(args) {
+        .Ok(v) => v,
+        .Err(e) => return emit_error(cmd_name, json_mode, "usage", e.msg, 2),
+    }
+    json_mode = parsed.json
+    let cmd = match validate_target_command(parsed.target) {
+        .Ok(v) => v,
+        .Err(e) => return emit_error(cmd_name, json_mode, "usage", e.message, 2),
+    }
+    let db_path = match try resolve_db_path(parsed.db) {
+        .Ok(v) => v,
+        .Err(_) => return emit_error(cmd_name, json_mode, "io", "cannot resolve database path", 1),
+    }
+    let info = match detect_scope_opt(cwd) {
+        .Some(v) => v,
+        .None => return emit_error(cmd_name, json_mode, "io", "cannot detect repository scope", 1),
+    }
+    let rows = match exec_history(db_path, info, cmd) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return emit_error(cmd_name, json_mode, "not_found", "no history matches target: ${cmd.target}", 3),
+        .Err(e) => return store_error_exit(cmd_name, json_mode, e),
+    }
+    let view = rows.view_of()
+    if json_mode {
+        emit_out(format_history_cli_json(cmd.target, view))
+    } else {
+        emit_out(format_history_human(cmd.target, view))
+    }
+    0
+}
+
+priv fn cli_run_in(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
     if args.len() == 0 {
-        return run_brief([])
+        return run_brief([], cwd)
     }
     let first = args.get_cloned(0) ?? ""
     if first == "--version" {
@@ -584,21 +469,25 @@ priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     let rest: Vec<str> = []
     for i in 1..args.len() { rest.push(args.get_cloned(i) ?? "") }
     if first == "remember" {
-        run_remember(rest)
+        run_remember(rest, cwd)
     } else if first == "recall" {
-        run_recall(rest)
+        run_recall(rest, cwd)
     } else if first == "forget" {
-        run_forget(rest)
+        run_forget(rest, cwd)
     } else if first == "history" {
-        run_history(rest)
+        run_history(rest, cwd)
     } else if first == "connect" {
         connect_main(rest)
     } else if first == "mcp" {
-        mcp_run(rest)
+        mcp_run_in(rest, cwd)
     } else if first.starts_with("-") {
-        run_brief(args)
+        run_brief(args, cwd)
     } else {
         let json_mode = has_flag(args, "--json")
         emit_error(first, json_mode, "usage", "unknown command: ${first}", 2)
     }
+}
+
+priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    cli_run_in(args, ".")
 }

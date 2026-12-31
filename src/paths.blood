@@ -409,37 +409,11 @@ priv fn detect_scope_at(start_dir: str) -> ScopeInfo needs { std.sys.Fs } fails 
     }
 }
 
-priv fn detect_scope() -> ScopeInfo needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let cwd = std.sys.Fs.resolve(".")?
-    detect_scope_at(cwd)?
-}
-
-/// Normalizes a topic: trim, ASCII lowercase, 1-64 bytes, allowed chars, not pure digits, no leading '-'.
-priv fn normalize_topic(raw: str) -> Option<str> {
-    let t = std.text.ascii_lower_str(raw.trim())
-    if t.len() < 1 || t.len() > 64 { return .None }
-    if t.byte(0) == 0x2d { return .None }
-    let pure_digits: bool = true
-    let at: u64 = 0
-    while at < t.len() {
-        let d = std.text.decode_char(t, at)
-        let cp: u32 = d.c
-        let digit = cp >= 0x30 && cp <= 0x39
-        let alpha = cp >= 0x61 && cp <= 0x7a
-        let punct = cp == 0x2d || cp == 0x5f || cp == 0x2e || cp == 0x2f
-        if !(digit || alpha || punct || is_cjk(cp)) { return .None }
-        if !digit { pure_digits = false }
-        at += d.len
-    }
-    if pure_digits { return .None }
-    .Some(t.clone())
-}
-
-/// CLI/test-friendly wrapper: catches both scope failures into Option.
-priv fn detect_scope_opt() -> Option<ScopeInfo> needs { std.sys.Fs } {
-    let info = detect_scope() catch {
+/// Resolves the repository scope starting from `start_dir`, returning `.None` on I/O or UTF-8 failure.
+priv fn detect_scope_opt(start_dir: str) -> Option<ScopeInfo> needs { std.sys.Fs } {
+    let info = detect_scope_at(start_dir) catch {
         std.sys.IoError { .. } => return .None,
-        std.Malformed { at } => return .None,
+        std.Malformed { .. } => return .None,
     }
     .Some(info)
 }

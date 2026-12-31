@@ -3,9 +3,9 @@ namespace membox
 // ---------------------------------------------------------------------------
 // End-to-end Blood-level integration & acceptance suite (PRD 14.1 - 14.4).
 //
-// Exercises integrated CLI (`cli_run`), MCP (`cli_run(["mcp", ...])` and
-// `mcp_handle_*`), `connect`, and worktree/duplicate-repo scope isolation on
-// isolated `MemFs` and `TempDir` filesystems. Strictly ASCII source.
+// Exercises integrated CLI (`cli_run` / `cli_run_in`), MCP (`mcp_run_in` and
+// `cli_run_in(["mcp", ...], cwd)`), `connect`, and worktree/submodule/multi-repo
+// scope isolation on isolated `MemFs` and `TempDir` filesystems. Strictly ASCII source.
 // ---------------------------------------------------------------------------
 
 priv struct AccRun {
@@ -50,9 +50,37 @@ priv fn acc_seed_memfs_repo(name: str) needs { std.sys.Fs } fails { std.sys.IoEr
     std.sys.Fs.write(".git/config", std.bytes.of_str(cfg))?
 }
 
-priv fn acc_run_cli(args: Vec<str>, seed: u64) -> AccRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed } {
+priv fn acc_json_str(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+priv fn acc_run_cli_in(args: Vec<str>, cwd: str, seed: u64) -> AccRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture, AccRandom(seed) } {
-        let code = cli_run(args)
+        let code = cli_run_in(args, cwd)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        let lines = acc_nonempty_lines(out)
+        AccRun { code, out, err, lines }
+    }
+}
+
+priv fn acc_run_cli(args: Vec<str>, seed: u64) -> AccRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed } {
+    acc_run_cli_in(args, ".", seed)?
+}
+
+priv fn acc_run_mcp_in(args: Vec<str>, cwd: str, stdin_lines: Vec<str>, seed: u64) -> AccRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture, AccRandom(seed) } {
+        let feed = ""
+        for i in 0..stdin_lines.len() {
+            feed.push(stdin_lines[i])
+            feed.push("\n")
+        }
+        if feed.len() > 0 {
+            std.sys.Stdio.Capture.feed_text(feed)
+        }
+        let code = mcp_run_in(args, cwd)
         let out = std.sys.Stdio.Capture.stdout_text()?
         let err = std.sys.Stdio.Capture.stderr_text()?
         let lines = acc_nonempty_lines(out)
@@ -79,7 +107,7 @@ priv fn acc_run_mcp(args: Vec<str>, stdin_lines: Vec<str>, seed: u64) -> AccRun 
 }
 
 priv fn acc_mcp_init(id: i64, proto: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"initialize\",\"params\":{\"protocolVersion\":${json_quote(proto)},\"capabilities\":{},\"clientInfo\":{\"name\":\"acc-client\",\"version\":\"0.1.0\"}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"initialize\",\"params\":{\"protocolVersion\":${acc_json_str(proto)},\"capabilities\":{},\"clientInfo\":{\"name\":\"acc-client\",\"version\":\"0.1.0\"}}}"
 }
 
 priv fn acc_mcp_inited() -> str {
@@ -87,7 +115,7 @@ priv fn acc_mcp_inited() -> str {
 }
 
 priv fn acc_mcp_call(id: i64, tool: str, args_json: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":${json_quote(tool)},\"arguments\":${args_json}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":${acc_json_str(tool)},\"arguments\":${args_json}}}"
 }
 
 priv fn acc_parse_jsonrpc(line: str) -> std.json.Value fails { std.json.Bad } {
@@ -481,80 +509,98 @@ test "acceptance: TempDir worktree shares repo scope while duplicate-named repo 
             std.bytes.of_str("[remote \"origin\"]\nurl = https://github.com/beta/demo.git\n"),
         )?
 
-        let main_info = detect_scope_at(main_repo)?
-        let wt_info = detect_scope_at(wt_repo)?
-        let wt_sub_info = detect_scope_at(wt_subdir)?
-        let dup_info = detect_scope_at(dup_repo)?
-
-        assert main_info.scope == wt_info.scope
-        assert main_info.scope == wt_sub_info.scope
-        assert main_info.scope_label == "demo"
-        assert wt_info.scope_label == "demo"
-        assert wt_sub_info.scope_label == "demo"
-        assert dup_info.scope_label == "demo"
-        assert dup_info.scope != main_info.scope
-
         let db_path = "${root}/shared/membox.db"
         std.sys.Env.Test.set("HOME", "${root}/home")
         std.sys.Env.Test.set("MEMBOX_AGENT", "opencode")
 
-        provide { AccRandom(701) } {
-            let r_main = mcp_handle_remember(
-                "{\"note\":\"Alpha architecture uses event sourcing.\",\"topic\":\"arch-style\",\"pin\":true}",
-                db_path,
-                main_info,
-            )
-            assert !r_main.is_error()
-        }
-        provide { AccRandom(702) } {
-            let r_glob = mcp_handle_remember(
-                "{\"note\":\"Global English commit rule.\",\"topic\":\"commit-lang\",\"scope\":\"global\"}",
-                db_path,
-                main_info,
-            )
-            assert !r_glob.is_error()
-        }
-        provide { AccRandom(703) } {
-            let r_dup = mcp_handle_remember(
-                "{\"note\":\"Beta architecture uses monolith CRUD.\",\"topic\":\"arch-style\",\"pin\":true}",
-                db_path,
-                dup_info,
-            )
-            assert !r_dup.is_error()
-        }
+        // Seed Alpha repo + global via MCP in main_repo, and Beta repo via CLI in dup_repo.
+        let m_main = acc_run_mcp_in(
+            ["--db", db_path.clone()],
+            main_repo,
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "remember", "{\"note\":\"Alpha architecture uses event sourcing.\",\"topic\":\"arch-style\",\"pin\":true}"),
+                acc_mcp_call(3, "remember", "{\"note\":\"Global English commit rule.\",\"topic\":\"commit-lang\",\"scope\":\"global\"}"),
+            ],
+            701,
+        )?
+        assert m_main.code == 0
+        assert m_main.lines.len() == 3
+        let main_rem_sc = acc_parse_jsonrpc(m_main.lines[1])?.get("result")?.get("structuredContent")?
+        let alpha_scope = main_rem_sc.get("scope")?.as_str() ?? ""
+        assert alpha_scope.starts_with("repo:")
+        assert main_rem_sc.get("scope_label")?.as_str() == .Some("demo")
 
-        // Worktree sees Alpha's repo memory + global memory, never Beta's duplicate-named repo memory.
-        let wt_brief = mcp_handle_brief("{}", db_path, wt_sub_info)
-        assert !wt_brief.is_error()
-        let wt_rec = mcp_handle_recall("{\"query\":\"architecture\"}", db_path, wt_info)
-        assert !wt_rec.is_error()
-        let wt_b = store_brief(db_path, wt_info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
-        assert wt_b.items.len() == 2
-        assert wt_b.items[0].note == "Alpha architecture uses event sourcing."
-        assert wt_b.items[1].note == "Global English commit rule."
+        let c_dup = acc_run_cli_in(
+            ["remember", "Beta architecture uses monolith CRUD.", "--topic", "arch-style", "--pin", "--db", db_path.clone(), "--json"],
+            dup_repo,
+            702,
+        )?
+        assert c_dup.code == 0
+        let dup_data = std.json.Value.parse(c_dup.out)?.get("data")?
+        let beta_scope = dup_data.get("scope")?.as_str() ?? ""
+        assert beta_scope != alpha_scope
+        assert dup_data.get("scope_label")?.as_str() == .Some("beta/demo")
 
-        let dup_b = store_brief(db_path, dup_info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
-        assert dup_b.items.len() == 2
-        assert dup_b.items[0].note == "Beta architecture uses monolith CRUD."
-        assert dup_b.items[1].note == "Global English commit rule."
+        // Nested subdir inside linked worktree sees Alpha's repo memory + global memory via MCP, never Beta's.
+        let m_wt_sub = acc_run_mcp_in(
+            ["--db", db_path.clone()],
+            wt_subdir,
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "brief", "{}"),
+                acc_mcp_call(3, "recall", "{\"query\":\"architecture\"}"),
+            ],
+            703,
+        )?
+        assert m_wt_sub.code == 0
+        assert m_wt_sub.lines.len() == 3
+        let wt_brief_sc = acc_parse_jsonrpc(m_wt_sub.lines[1])?.get("result")?.get("structuredContent")?
+        assert wt_brief_sc.get("repo")?.as_str() == .Some("alpha/demo")
+        let wt_items = wt_brief_sc.get("items")?
+        assert wt_items.len() == 2
+        assert wt_items.at(0)?.get("note")?.as_str() == .Some("Alpha architecture uses event sourcing.")
+        assert wt_items.at(0)?.get("scope")?.as_str() == .Some("alpha/demo")
+        assert wt_items.at(1)?.get("note")?.as_str() == .Some("Global English commit rule.")
+        assert wt_items.at(1)?.get("scope")?.as_str() == .Some("global")
 
-        // Evolving topic from linked worktree updates main repo's active view while Beta stays untouched.
-        provide { AccRandom(704) } {
-            let r_evolve = mcp_handle_remember(
-                "{\"note\":\"Alpha architecture evolved in linked worktree.\",\"topic\":\"arch-style\"}",
-                db_path,
-                wt_info,
-            )
-            assert !r_evolve.is_error()
-        }
-        let main_b_after = store_brief(db_path, main_info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
-        assert main_b_after.items.len() == 2
-        assert main_b_after.items[0].note == "Alpha architecture evolved in linked worktree."
-        assert main_b_after.items[0].pinned
-        let main_hist = store_history(db_path, main_info, "arch-style")?
-        assert (match main_hist { .Some(c) => c.len(), .None => 0 }) == 2
-        let dup_b_after = store_brief(db_path, dup_info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
-        assert dup_b_after.items[0].note == "Beta architecture uses monolith CRUD."
+        let wt_rec_sc = acc_parse_jsonrpc(m_wt_sub.lines[2])?.get("result")?.get("structuredContent")?
+        assert wt_rec_sc.get("results")?.len() == 1
+        assert (wt_rec_sc.get("results")?.at(0)?.get("scope")?.as_str() ?? "") == alpha_scope
+
+        // Beta repo CLI brief only sees Beta's repo memory + global memory.
+        let c_dup_brief = acc_run_cli_in(["--db", db_path.clone(), "--json"], dup_repo, 704)?
+        assert c_dup_brief.code == 0
+        let dup_brief_items = std.json.Value.parse(c_dup_brief.out)?.get("data")?.get("items")?
+        assert dup_brief_items.len() == 2
+        assert dup_brief_items.at(0)?.get("note")?.as_str() == .Some("Beta architecture uses monolith CRUD.")
+        assert dup_brief_items.at(1)?.get("note")?.as_str() == .Some("Global English commit rule.")
+
+        // Evolving topic via CLI from linked worktree updates main_repo's active view while Beta stays untouched.
+        let c_wt_evo = acc_run_cli_in(
+            ["remember", "Alpha architecture evolved in linked worktree.", "--topic", "arch-style", "--db", db_path.clone(), "--json"],
+            wt_repo,
+            705,
+        )?
+        assert c_wt_evo.code == 0
+        assert (std.json.Value.parse(c_wt_evo.out)?.get("data")?.get("scope")?.as_str() ?? "") == alpha_scope
+
+        let c_main_brief = acc_run_cli_in(["--db", db_path.clone(), "--json"], main_repo, 706)?
+        assert c_main_brief.code == 0
+        let main_items_after = std.json.Value.parse(c_main_brief.out)?.get("data")?.get("items")?
+        assert main_items_after.len() == 2
+        assert main_items_after.at(0)?.get("note")?.as_str() == .Some("Alpha architecture evolved in linked worktree.")
+        assert main_items_after.at(0)?.get("pinned")?.as_bool() == .Some(true)
+
+        let c_main_hist = acc_run_cli_in(["history", "arch-style", "--db", db_path.clone(), "--json"], main_repo, 707)?
+        assert c_main_hist.code == 0
+        assert std.json.Value.parse(c_main_hist.out)?.get("data")?.get("items")?.len() == 2
+
+        let c_dup_after = acc_run_cli_in(["--db", db_path, "--json"], dup_repo, 708)?
+        assert c_dup_after.code == 0
+        assert std.json.Value.parse(c_dup_after.out)?.get("data")?.get("items")?.at(0)?.get("note")?.as_str() == .Some("Beta architecture uses monolith CRUD.")
     }
 }
 
@@ -611,7 +657,7 @@ test "acceptance: cli connect dry-run and idempotent --yes setup coexist with st
     }
 }
 
-test "acceptance: duplicate-named repos and repo named global disambiguate labels in CLI and MCP" {
+test "acceptance: duplicate-named repos, repo named global, and colliding git submodules disambiguate labels in CLI and MCP" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
         std.sys.Clock.Test.set_step(std.time.millis(1000))
         let tmp = std.r#test.TempDir.with_prefix("membox-acc-disambig")?
@@ -621,149 +667,157 @@ test "acceptance: duplicate-named repos and repo named global disambiguate label
         let repo_a = "${root}/client-a/app"
         let repo_b = "${root}/client-b/app"
         let repo_global = "${root}/workspace/global"
-        let other_membox = "${root}/other-org/membox"
+        let sub_a_pkg = "${root}/super-a/sub/pkg"
+        let sub_b = "${root}/super-b/sub"
         std.sys.Fs.make_dir_all("${repo_a}/.git")?
         std.sys.Fs.make_dir_all("${repo_b}/.git")?
         std.sys.Fs.make_dir_all("${repo_global}/.git")?
-        std.sys.Fs.make_dir_all("${other_membox}/.git")?
-
-        let info_a = detect_scope_at(repo_a)?
-        let info_b = detect_scope_at(repo_b)?
-        let info_g = detect_scope_at(repo_global)?
-        let info_other = detect_scope_at(other_membox)?
-
-        assert info_a.scope != info_b.scope
-        assert info_a.scope_label == "app"
-        assert info_b.scope_label == "app"
-        assert info_g.scope_label == "workspace/global"
+        std.sys.Fs.make_dir_all("${root}/super-a/.git/modules/sub")?
+        std.sys.Fs.make_dir_all("${root}/super-b/.git/modules/sub")?
+        std.sys.Fs.make_dir_all(sub_a_pkg)?
+        std.sys.Fs.make_dir_all(sub_b)?
+        std.sys.Fs.write("${root}/super-a/sub/.git", std.bytes.of_str("gitdir: ../.git/modules/sub\n"))?
+        std.sys.Fs.write("${root}/super-b/sub/.git", std.bytes.of_str("gitdir: ../.git/modules/sub\n"))?
 
         let db_path = "${root}/shared/disambig.db"
         std.sys.Env.Test.set("HOME", "${root}/home")
         std.sys.Env.Test.set("MEMBOX_AGENT", "opencode")
 
-        // 1. Single repo uses bare label "app" when no duplicate exists yet.
-        provide { AccRandom(901) } {
-            let ra1 = mcp_handle_remember(
-                "{\"note\":\"Client A deploy rule.\",\"topic\":\"deploy-rule\"}",
-                db_path,
-                info_a,
-            )
-            assert !ra1.is_error()
-            let .Some(sa1) = ra1.structured else { assert false; return }
-            let va1 = std.json.Value.parse(mcp.JsonValue.as_str(sa1))?
-            assert va1.get("scope_label")?.as_str() == .Some("app")
-        }
+        // 1. Single repo uses bare label "app" when no duplicate exists yet (via mcp_run_in).
+        let ma1 = acc_run_mcp_in(
+            ["--db", db_path.clone()],
+            repo_a,
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "remember", "{\"note\":\"Client A deploy from release branch only.\",\"topic\":\"deploy-rule\"}"),
+            ],
+            901,
+        )?
+        assert ma1.code == 0
+        let va1 = acc_parse_jsonrpc(ma1.lines[1])?.get("result")?.get("structuredContent")?
+        assert va1.get("scope_label")?.as_str() == .Some("app")
 
-        // 2. Second repo with basename "app" disambiguates to "client-b/app".
-        provide { AccRandom(902) } {
-            let rb1 = mcp_handle_remember(
-                "{\"note\":\"Client B deploy rule.\",\"topic\":\"deploy-rule\"}",
-                db_path,
-                info_b,
-            )
-            assert !rb1.is_error()
-            let .Some(sb1) = rb1.structured else { assert false; return }
-            let vb1 = std.json.Value.parse(mcp.JsonValue.as_str(sb1))?
-            assert vb1.get("scope_label")?.as_str() == .Some("client-b/app")
-        }
+        // 2. Second repo with basename "app" disambiguates to "client-b/app" (via cli_run_in).
+        let cb1 = acc_run_cli_in(
+            ["remember", "Client B deploy rule.", "--topic", "deploy-rule", "--db", db_path.clone(), "--json"],
+            repo_b,
+            902,
+        )?
+        assert cb1.code == 0
+        let vb1 = std.json.Value.parse(cb1.out)?.get("data")?
+        assert vb1.get("scope_label")?.as_str() == .Some("client-b/app")
 
-        let brief_b = mcp_handle_brief("{}", db_path, info_b)
-        assert !brief_b.is_error()
-        let .Some(sbb) = brief_b.structured else { assert false; return }
-        let vbb = std.json.Value.parse(mcp.JsonValue.as_str(sbb))?
+        let cb_brief_h = acc_run_cli_in(["--db", db_path.clone()], repo_b, 903)?
+        assert cb_brief_h.code == 0
+        assert cb_brief_h.out.contains("membox  repo: client-b/app  +  global\n")
+
+        let cb_brief_j = acc_run_cli_in(["--db", db_path.clone(), "--json"], repo_b, 904)?
+        assert cb_brief_j.code == 0
+        let vbb = std.json.Value.parse(cb_brief_j.out)?.get("data")?
         assert vbb.get("repo")?.as_str() == .Some("client-b/app")
         assert vbb.get("items")?.at(0)?.get("scope")?.as_str() == .Some("client-b/app")
 
-        // 3. First repo now also disambiguates its header and pre-existing rows to "client-a/app".
-        let brief_a = mcp_handle_brief("{}", db_path, info_a)
-        assert !brief_a.is_error()
-        let .Some(sba) = brief_a.structured else { assert false; return }
-        let vba = std.json.Value.parse(mcp.JsonValue.as_str(sba))?
+        // 3. First repo now also disambiguates its header, pre-existing rows, recall, history, and similar_topics to "client-a/app".
+        let ma2 = acc_run_mcp_in(
+            ["--db", db_path.clone()],
+            repo_a,
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "brief", "{}"),
+                acc_mcp_call(3, "recall", "{\"query\":\"deploy\"}"),
+                acc_mcp_call(4, "remember", "{\"note\":\"Client A deploy from release branch only.\",\"topic\":\"deploy-rule\"}"),
+                acc_mcp_call(5, "remember", "{\"note\":\"Client A deploy from release branch after checks.\",\"topic\":\"deployment-rule\"}"),
+            ],
+            905,
+        )?
+        assert ma2.code == 0
+        assert ma2.lines.len() == 5
+
+        let vba = acc_parse_jsonrpc(ma2.lines[1])?.get("result")?.get("structuredContent")?
         assert vba.get("repo")?.as_str() == .Some("client-a/app")
         assert vba.get("items")?.at(0)?.get("scope")?.as_str() == .Some("client-a/app")
 
-        let rec_a = mcp_handle_recall("{\"query\":\"deploy\"}", db_path, info_a)
-        assert !rec_a.is_error()
-        let .Some(sra) = rec_a.structured else { assert false; return }
-        let vra = std.json.Value.parse(mcp.JsonValue.as_str(sra))?
+        let vra = acc_parse_jsonrpc(ma2.lines[2])?.get("result")?.get("structuredContent")?
         assert vra.get("results")?.len() == 1
         assert vra.get("results")?.at(0)?.get("scope_label")?.as_str() == .Some("client-a/app")
 
-        provide { AccRandom(903) } {
-            let ra_retry = mcp_handle_remember(
-                "{\"note\":\"Client A deploy rule.\",\"topic\":\"deploy-rule\"}",
-                db_path,
-                info_a,
-            )
-            assert !ra_retry.is_error()
-            let .Some(sra2) = ra_retry.structured else { assert false; return }
-            let vra2 = std.json.Value.parse(mcp.JsonValue.as_str(sra2))?
-            assert vra2.get("unchanged")?.as_bool() == .Some(true)
-            assert vra2.get("scope_label")?.as_str() == .Some("client-a/app")
-        }
+        let vra2 = acc_parse_jsonrpc(ma2.lines[3])?.get("result")?.get("structuredContent")?
+        assert vra2.get("unchanged")?.as_bool() == .Some(true)
+        assert vra2.get("scope_label")?.as_str() == .Some("client-a/app")
 
-        // 4. Repo named "global" stays distinct from true global scope.
-        provide { AccRandom(904) } {
-            let rg_repo = mcp_handle_remember(
-                "{\"note\":\"Repo note inside global dir.\",\"topic\":\"r-only\"}",
-                db_path,
-                info_g,
-            )
-            assert !rg_repo.is_error()
-            let rg_glob = mcp_handle_remember(
-                "{\"note\":\"True global note.\",\"topic\":\"g-only\",\"scope\":\"global\"}",
-                db_path,
-                info_g,
-            )
-            assert !rg_glob.is_error()
-        }
-        let brief_g = mcp_handle_brief("{}", db_path, info_g)
-        assert !brief_g.is_error()
-        let .Some(sbg) = brief_g.structured else { assert false; return }
-        let vbg = std.json.Value.parse(mcp.JsonValue.as_str(sbg))?
+        let vra_sim_res = acc_parse_jsonrpc(ma2.lines[4])?.get("result")?
+        let vra_sim_txt = vra_sim_res.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let vra_sims = vra_sim_res.get("structuredContent")?.get("similar_topics")?
+        assert vra_sims.len() >= 1
+        assert vra_sims.at(0)?.get("scope_label")?.as_str() == .Some("client-a/app")
+        assert vra_sim_txt.contains("(client-a/app,")
+
+        let ca_hist = acc_run_cli_in(["history", "deploy-rule", "--db", db_path.clone(), "--json"], repo_a, 906)?
+        assert ca_hist.code == 0
+        assert std.json.Value.parse(ca_hist.out)?.get("data")?.get("items")?.at(0)?.get("scope_label")?.as_str() == .Some("client-a/app")
+
+        // 4. Repo named "global" stays distinct from true global scope across CLI and MCP.
+        let cg_repo = acc_run_cli_in(
+            ["remember", "Repo note inside global dir.", "--topic", "r-only", "--db", db_path.clone(), "--json"],
+            repo_global,
+            907,
+        )?
+        assert cg_repo.code == 0
+        assert std.json.Value.parse(cg_repo.out)?.get("data")?.get("scope_label")?.as_str() == .Some("workspace/global")
+
+        let cg_glob = acc_run_cli_in(
+            ["remember", "True global note.", "--topic", "g-only", "--global", "--db", db_path.clone(), "--json"],
+            repo_global,
+            908,
+        )?
+        assert cg_glob.code == 0
+        assert std.json.Value.parse(cg_glob.out)?.get("data")?.get("scope_label")?.as_str() == .Some("global")
+
+        let mg_brief = acc_run_mcp_in(
+            ["--db", db_path.clone()],
+            repo_global,
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "brief", "{}"),
+            ],
+            909,
+        )?
+        assert mg_brief.code == 0
+        let vbg = acc_parse_jsonrpc(mg_brief.lines[1])?.get("result")?.get("structuredContent")?
         assert vbg.get("repo")?.as_str() == .Some("workspace/global")
         assert vbg.get("items")?.len() == 2
         assert vbg.get("items")?.at(0)?.get("scope")?.as_str() == .Some("workspace/global")
         assert vbg.get("items")?.at(1)?.get("scope")?.as_str() == .Some("global")
 
-        // 5. CLI end-to-end disambiguation across remember, brief, recall, and history.
-        let cli_db = "${root}/shared/cli-disambig.db"
-        let cwd_info = detect_scope()?
-        let expected_cli_label = disambiguate_scope_label(cwd_info.scope_label, cwd_info.anchor_dir)
-        provide { AccRandom(905) } {
-            let ro = mcp_handle_remember(
-                "{\"note\":\"Other org membox note.\",\"topic\":\"other-rule\"}",
-                cli_db,
-                info_other,
-            )
-            assert !ro.is_error()
-        }
-        let c_rem = acc_run_cli([
-            "remember", "Local membox checkout rule.", "--topic", "local-rule",
-            "--db", cli_db.clone(), "--json",
-        ], 906)?
-        assert c_rem.code == 0
-        let vc_rem = std.json.Value.parse(c_rem.out)?
-        assert vc_rem.get("data")?.get("scope_label")?.as_str() == .Some(expected_cli_label.clone())
+        // 5. Colliding git submodules disambiguate with superproject checkout parents ("super-a/sub", "super-b/sub"), never "modules/sub".
+        let c_sub_a = acc_run_cli_in(
+            ["remember", "Super A submodule build rule.", "--topic", "sub-build", "--db", db_path.clone(), "--json"],
+            sub_a_pkg,
+            910,
+        )?
+        assert c_sub_a.code == 0
+        assert std.json.Value.parse(c_sub_a.out)?.get("data")?.get("scope_label")?.as_str() == .Some("sub")
 
-        let c_brief_h = acc_run_cli(["--db", cli_db.clone()], 907)?
-        assert c_brief_h.code == 0
-        assert c_brief_h.out.contains("membox  repo: ${expected_cli_label}  +  global\n")
+        let m_sub_b = acc_run_mcp_in(
+            ["--db", db_path.clone()],
+            sub_b,
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "remember", "{\"note\":\"Super B submodule build rule.\",\"topic\":\"sub-build\"}"),
+            ],
+            911,
+        )?
+        assert m_sub_b.code == 0
+        assert acc_parse_jsonrpc(m_sub_b.lines[1])?.get("result")?.get("structuredContent")?.get("scope_label")?.as_str() == .Some("super-b/sub")
 
-        let c_brief_j = acc_run_cli(["--db", cli_db.clone(), "--json"], 908)?
-        assert c_brief_j.code == 0
-        let vc_brief = std.json.Value.parse(c_brief_j.out)?
-        assert vc_brief.get("data")?.get("repo")?.as_str() == .Some(expected_cli_label.clone())
-        assert vc_brief.get("data")?.get("items")?.at(0)?.get("scope")?.as_str() == .Some(expected_cli_label.clone())
-
-        let c_rec = acc_run_cli(["recall", "Local", "--db", cli_db.clone(), "--json"], 909)?
-        assert c_rec.code == 0
-        let vc_rec = std.json.Value.parse(c_rec.out)?
-        assert vc_rec.get("data")?.get("results")?.at(0)?.get("scope_label")?.as_str() == .Some(expected_cli_label.clone())
-
-        let c_hist = acc_run_cli(["history", "local-rule", "--db", cli_db, "--json"], 910)?
-        assert c_hist.code == 0
-        let vc_hist = std.json.Value.parse(c_hist.out)?
-        assert vc_hist.get("data")?.get("items")?.at(0)?.get("scope_label")?.as_str() == .Some(expected_cli_label)
+        let c_sub_a_brief = acc_run_cli_in(["--db", db_path, "--json"], sub_a_pkg, 912)?
+        assert c_sub_a_brief.code == 0
+        let vsa = std.json.Value.parse(c_sub_a_brief.out)?.get("data")?
+        assert vsa.get("repo")?.as_str() == .Some("super-a/sub")
+        assert vsa.get("items")?.at(0)?.get("scope")?.as_str() == .Some("super-a/sub")
     }
 }

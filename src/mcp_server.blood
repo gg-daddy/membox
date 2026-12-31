@@ -1,15 +1,6 @@
 namespace membox
 
 priv const MCP_RECALL_TEXT_MAX: u64 = 4096
-priv const MCP_BRIEF_MIN_BYTES: u64 = 512
-priv const MCP_BRIEF_MAX_BYTES: u64 = 8192
-priv const MCP_BRIEF_MIN_ITEMS: u64 = 1
-priv const MCP_BRIEF_MAX_ITEMS: u64 = 50
-priv const MCP_NOTE_MIN_BYTES: u64 = 1
-priv const MCP_NOTE_MAX_BYTES: u64 = 2000
-priv const MCP_RECALL_MIN_LIMIT: u64 = 1
-priv const MCP_RECALL_MAX_LIMIT: u64 = 20
-priv const MCP_RECALL_DEFAULT_LIMIT: u64 = 8
 
 priv const MCP_SCHEMA_BRIEF: str = "{\"type\":\"object\",\"properties\":{\"max_bytes\":{\"type\":\"integer\"},\"max_items\":{\"type\":\"integer\"}}}"
 priv const MCP_SCHEMA_REMEMBER: str = "{\"type\":\"object\",\"properties\":{\"note\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"pin\":{\"type\":\"boolean\"}},\"required\":[\"note\"]}"
@@ -19,29 +10,6 @@ priv const MCP_SCHEMA_FORGET: str = "{\"type\":\"object\",\"properties\":{\"targ
 priv struct McpCliArgs {
     db: Option<str>
     help: bool
-}
-
-@derive(Copy)
-priv struct McpBriefParams {
-    max_bytes: u64
-    max_items: u64
-}
-
-priv struct McpRememberParams {
-    note: str
-    topic: Option<str>
-    scope: str
-    pin: Option<bool>
-}
-
-priv struct McpRecallParams {
-    query: str
-    scope: str
-    limit: u64
-}
-
-priv struct McpForgetParams {
-    target: str
 }
 
 priv fn parse_mcp_args(args: Vec<str>) -> McpCliArgs fails { BadArg } {
@@ -76,7 +44,7 @@ priv fn mcp_node_u64(node: std.json.DocNode) -> Option<u64> {
     node.as_u64()
 }
 
-priv fn parse_mcp_brief_params(raw: str) -> Result<McpBriefParams, str> {
+priv fn decode_mcp_brief_cmd(raw: str) -> Result<BriefCommand, str> {
     let doc = match try std.json.Doc.parse(raw) {
         .Ok(d) => d,
         .Err(_) => return .Err("arguments"),
@@ -89,20 +57,21 @@ priv fn parse_mcp_brief_params(raw: str) -> Result<McpBriefParams, str> {
     while it.next(root) is .Some(f) {
         if f.key_eq("max_bytes") {
             let .Some(v) = mcp_node_u64(f.value) else { return .Err("max_bytes") }
-            if v < MCP_BRIEF_MIN_BYTES || v > MCP_BRIEF_MAX_BYTES { return .Err("max_bytes") }
             max_bytes = v
         } else if f.key_eq("max_items") {
             let .Some(v) = mcp_node_u64(f.value) else { return .Err("max_items") }
-            if v < MCP_BRIEF_MIN_ITEMS || v > MCP_BRIEF_MAX_ITEMS { return .Err("max_items") }
             max_items = v
         } else {
             return .Err(f.key_str())
         }
     }
-    .Ok(McpBriefParams { max_bytes, max_items })
+    match validate_brief_command(max_bytes, max_items) {
+        .Ok(cmd) => .Ok(cmd),
+        .Err(e) => .Err(e.field),
+    }
 }
 
-priv fn parse_mcp_remember_params(raw: str) -> Result<McpRememberParams, str> {
+priv fn decode_mcp_remember_cmd(raw: str) -> Result<RememberCommand, str> needs { std.sys.Env } {
     let doc = match try std.json.Doc.parse(raw) {
         .Ok(d) => d,
         .Err(_) => return .Err("arguments"),
@@ -110,22 +79,19 @@ priv fn parse_mcp_remember_params(raw: str) -> Result<McpRememberParams, str> {
     let root = doc.root()
     if !root.is_object() { return .Err("arguments") }
     let note_opt: Option<str> = .None
-    let topic: Option<str> = .None
+    let topic_raw: Option<str> = .None
     let scope: str = "repo"
     let pin: Option<bool> = .None
     let it = root.fields()
     while it.next(root) is .Some(f) {
         if f.key_eq("note") {
             let .Some(s) = f.value.as_str() else { return .Err("note") }
-            if s.len() < MCP_NOTE_MIN_BYTES || s.len() > MCP_NOTE_MAX_BYTES { return .Err("note") }
             note_opt = .Some(s)
         } else if f.key_eq("topic") {
             let .Some(s) = f.value.as_str() else { return .Err("topic") }
-            let .Some(norm) = normalize_topic(s) else { return .Err("topic") }
-            topic = .Some(norm)
+            topic_raw = .Some(s)
         } else if f.key_eq("scope") {
             let .Some(s) = f.value.as_str() else { return .Err("scope") }
-            if s != "repo" && s != "global" { return .Err("scope") }
             scope = s
         } else if f.key_eq("pin") {
             let .Some(b) = f.value.as_bool() else { return .Err("pin") }
@@ -135,10 +101,13 @@ priv fn parse_mcp_remember_params(raw: str) -> Result<McpRememberParams, str> {
         }
     }
     let .Some(note) = note_opt else { return .Err("note") }
-    .Ok(McpRememberParams { note, topic, scope, pin })
+    match validate_remember_command(note, topic_raw, scope, pin, .None) {
+        .Ok(cmd) => .Ok(cmd),
+        .Err(e) => .Err(e.field),
+    }
 }
 
-priv fn parse_mcp_recall_params(raw: str) -> Result<McpRecallParams, str> {
+priv fn decode_mcp_recall_cmd(raw: str) -> Result<RecallCommand, str> {
     let doc = match try std.json.Doc.parse(raw) {
         .Ok(d) => d,
         .Err(_) => return .Err("arguments"),
@@ -147,30 +116,30 @@ priv fn parse_mcp_recall_params(raw: str) -> Result<McpRecallParams, str> {
     if !root.is_object() { return .Err("arguments") }
     let query_opt: Option<str> = .None
     let scope: str = "all"
-    let limit: u64 = MCP_RECALL_DEFAULT_LIMIT
+    let limit: u64 = RECALL_DEFAULT_LIMIT
     let it = root.fields()
     while it.next(root) is .Some(f) {
         if f.key_eq("query") {
             let .Some(s) = f.value.as_str() else { return .Err("query") }
-            if s.trim().len() == 0 { return .Err("query") }
             query_opt = .Some(s)
         } else if f.key_eq("scope") {
             let .Some(s) = f.value.as_str() else { return .Err("scope") }
-            if s != "all" && s != "repo" && s != "global" { return .Err("scope") }
             scope = s
         } else if f.key_eq("limit") {
             let .Some(v) = mcp_node_u64(f.value) else { return .Err("limit") }
-            if v < MCP_RECALL_MIN_LIMIT || v > MCP_RECALL_MAX_LIMIT { return .Err("limit") }
             limit = v
         } else {
             return .Err(f.key_str())
         }
     }
     let .Some(query) = query_opt else { return .Err("query") }
-    .Ok(McpRecallParams { query, scope, limit })
+    match validate_recall_command(query, scope, limit) {
+        .Ok(cmd) => .Ok(cmd),
+        .Err(e) => .Err(e.field),
+    }
 }
 
-priv fn parse_mcp_forget_params(raw: str) -> Result<McpForgetParams, str> {
+priv fn decode_mcp_forget_cmd(raw: str) -> Result<TargetCommand, str> {
     let doc = match try std.json.Doc.parse(raw) {
         .Ok(d) => d,
         .Err(_) => return .Err("arguments"),
@@ -182,14 +151,16 @@ priv fn parse_mcp_forget_params(raw: str) -> Result<McpForgetParams, str> {
     while it.next(root) is .Some(f) {
         if f.key_eq("target") {
             let .Some(s) = f.value.as_str() else { return .Err("target") }
-            if s.trim().len() == 0 { return .Err("target") }
             target_opt = .Some(s)
         } else {
             return .Err(f.key_str())
         }
     }
     let .Some(target) = target_opt else { return .Err("target") }
-    .Ok(McpForgetParams { target })
+    match validate_target_command(target) {
+        .Ok(cmd) => .Ok(cmd),
+        .Err(e) => .Err(e.field),
+    }
 }
 
 priv fn mcp_invalid_param(name: str) -> mcp.Tool.Result {
@@ -198,10 +169,6 @@ priv fn mcp_invalid_param(name: str) -> mcp.Tool.Result {
 
 priv fn mcp_store_error(e: StoreError) -> mcp.Tool.Result {
     mcp.Tool.Result.error(store_error_text(e))
-}
-
-priv fn mcp_db_error(e: bsqlite.Error) -> mcp.Tool.Result {
-    mcp_store_error(StoreError.Sqlite(e))
 }
 
 priv fn mcp_ok_result(move text: str, json_str: str) -> mcp.Tool.Result {
@@ -215,145 +182,68 @@ priv fn mcp_ok_result(move text: str, json_str: str) -> mcp.Tool.Result {
     }
 }
 
-priv fn mcp_source_agent() -> str needs { std.sys.Env } {
-    match std.sys.Env.var("MEMBOX_AGENT") {
-        .Some(a) => {
-            let trimmed = a.trim()
-            if trimmed.len() == 0 {
-                "unknown"
-            } else if trimmed.len() > 64 {
-                utf8_truncate(trimmed, 64)
-            } else {
-                trimmed.clone()
-            }
-        }
-        .None => "unknown",
-    }
-}
-
 priv fn mcp_handle_brief(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
-    let params = match parse_mcp_brief_params(raw_args) {
-        .Ok(p) => p,
+    let cmd = match decode_mcp_brief_cmd(raw_args) {
+        .Ok(c) => c,
         .Err(name) => return mcp_invalid_param(name),
     }
-    let rendered = match try store_brief(db_path, info, params.max_bytes, params.max_items) {
+    let rendered = match exec_brief(db_path, info, cmd) {
         .Ok(v) => v,
         .Err(e) => return mcp_store_error(e),
     }
-    let items_json = "["
-    for i in 0..rendered.items.len() {
-        if i > 0 { items_json.push(",") }
-        let it = rendered.items[i]
-        items_json.push("{\"n\":${it.n},\"id\":${json_quote(it.id)},\"scope\":${json_quote(it.scope)},\"topic\":${opt_str_json(it.topic)},\"note\":${json_quote(it.note)},\"pinned\":${it.pinned}}")
-    }
-    items_json.push("]")
-    let topics_json = "["
-    for i in 0..rendered.topics_in_use.len() {
-        if i > 0 { topics_json.push(",") }
-        topics_json.push(json_quote(rendered.topics_in_use[i]))
-    }
-    topics_json.push("]")
-    let js = "{\"repo\":${json_quote(rendered.repo)},\"items\":${items_json},\"topics_in_use\":${topics_json},\"omitted\":${rendered.omitted},\"bytes\":${rendered.bytes}}"
-    mcp_ok_result(rendered.text, js)
+    let text = format_brief_human(rendered)
+    let js = format_brief_mcp_json(rendered)
+    mcp_ok_result(move text, js)
 }
 
 priv fn mcp_handle_remember(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
-    let params = match parse_mcp_remember_params(raw_args) {
-        .Ok(p) => p,
+    let cmd = match decode_mcp_remember_cmd(raw_args) {
+        .Ok(c) => c,
         .Err(name) => return mcp_invalid_param(name),
     }
-    let input = RememberInput {
-        topic: params.topic,
-        note: params.note,
-        global: params.scope == "global",
-        pin: params.pin,
-        source_agent: mcp_source_agent(),
-        id_override: .None,
-    }
-    let res = match try store_remember(db_path, info, input) {
+    let res = match exec_remember(db_path, info, cmd) {
         .Ok(v) => v,
         .Err(e) => return mcp_store_error(e),
     }
-    let sim = similar_topics_json(res.similar_topics)
-    let js = "{\"id\":${json_quote(res.id)},\"scope\":${json_quote(res.scope)},\"scope_label\":${json_quote(res.scope_label)},\"topic\":${opt_str_json(res.topic)},\"note\":${json_quote(res.note)},\"pinned\":${res.pinned},\"status\":${json_quote(res.status)},\"supersedes_id\":${opt_str_json(res.supersedes_id)},\"superseded_id\":${opt_str_json(res.superseded_id)},\"unchanged\":${res.unchanged},\"source_agent\":${json_quote(res.source_agent)},\"created_at\":${res.created_at},\"similar_topics\":${sim}}"
-    let prefix = if res.unchanged { "unchanged" } else { "remembered" }
-    let topic_text = match res.topic {
-        .Some(t) => t.clone(),
-        .None => "-",
-    }
-    let pin_text = if res.pinned { "  *" } else { "" }
-    let text = "${prefix}  (${res.scope_label})\n  ${topic_text}${pin_text}  ${res.note}\n"
-    if res.similar_topics.len() > 0 {
-        text.push("Similar memories already exist:\n")
-        for i in 0..res.similar_topics.len() {
-            let s = res.similar_topics[i]
-            let t = match s.topic {
-                .Some(tv) => tv.clone(),
-                .None => "-",
-            }
-            text.push("  ${t}  ${s.note}  (${s.scope_label}, ${s.similarity})\n")
-        }
-        text.push("Tip: reuse an existing topic so all agents share one name.\n")
-    }
+    let text = format_remember_human(res)
+    let js = format_remember_mcp_json(res)
     mcp_ok_result(move text, js)
 }
 
 priv fn mcp_handle_recall(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
-    let params = match parse_mcp_recall_params(raw_args) {
-        .Ok(p) => p,
+    let cmd = match decode_mcp_recall_cmd(raw_args) {
+        .Ok(c) => c,
         .Err(name) => return mcp_invalid_param(name),
     }
-    let rows = match try store_recall(db_path, info, params.query, params.scope, params.limit) {
+    let rows = match exec_recall(db_path, info, cmd) {
         .Ok(v) => v,
         .Err(e) => return mcp_store_error(e),
     }
-    let raw_text = "recall \"${params.query}\"\n"
-    for i in 0..rows.len() {
-        let r = rows[i]
-        let topic_text = match r.topic {
-            .Some(t) => t.clone(),
-            .None => "-",
-        }
-        let mark = if r.pinned { "* " } else { "  " }
-        raw_text.push("${mark}${topic_text}  ${r.note}  [${r.scope_label}]\n")
-    }
-    raw_text.push("${rows.len()} results\n")
-    let truncated = raw_text.len() > MCP_RECALL_TEXT_MAX
-    for i in 0..rows.len() {
-        if rows[i].truncated { truncated = true }
-    }
-    let text = if raw_text.len() > MCP_RECALL_TEXT_MAX {
+    let view = rows.view_of()
+    let raw_text = format_recall_human(cmd.query, view)
+    let over_cap = raw_text.len() > MCP_RECALL_TEXT_MAX
+    let truncated = any_recall_row_truncated(view) || over_cap
+    let text = if over_cap {
         utf8_truncate_ellipsis(raw_text, MCP_RECALL_TEXT_MAX)
     } else {
         raw_text
     }
-    let results_json = "["
-    for i in 0..rows.len() {
-        if i > 0 { results_json.push(",") }
-        let r = rows[i]
-        results_json.push("{\"id\":${json_quote(r.id)},\"scope\":${json_quote(r.scope)},\"scope_label\":${json_quote(r.scope_label)},\"topic\":${opt_str_json(r.topic)},\"note\":${json_quote(r.note)},\"pinned\":${r.pinned},\"created_at\":${r.created_at}}")
-    }
-    results_json.push("]")
-    let js = "{\"query\":${json_quote(params.query)},\"results\":${results_json},\"truncated\":${truncated}}"
+    let js = format_recall_mcp_json(cmd.query, view, truncated)
     mcp_ok_result(move text, js)
 }
 
 priv fn mcp_handle_forget(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
-    let params = match parse_mcp_forget_params(raw_args) {
-        .Ok(p) => p,
+    let cmd = match decode_mcp_forget_cmd(raw_args) {
+        .Ok(c) => c,
         .Err(name) => return mcp_invalid_param(name),
     }
-    let out = match try store_forget(db_path, info, params.target) {
+    let out = match exec_forget(db_path, info, cmd) {
         .Ok(.Some(v)) => v,
-        .Ok(.None) => return mcp.Tool.Result.error("not found: ${params.target}"),
+        .Ok(.None) => return mcp.Tool.Result.error("not found: ${cmd.target}"),
         .Err(e) => return mcp_store_error(e),
     }
-    let text = if out.unchanged {
-        "already forgotten  ${params.target}\n"
-    } else {
-        "forgotten  ${params.target}\n"
-    }
-    let js = "{\"id\":${json_quote(out.id)},\"status\":\"forgotten\",\"unchanged\":${out.unchanged}}"
+    let text = format_forget_human(cmd.target, out)
+    let js = format_forget_mcp_json(out)
     mcp_ok_result(move text, js)
 }
 
@@ -398,7 +288,7 @@ priv fn mcp_dispatch_event(mut session: mcp.Session, event: mcp.Event, db_path: 
     }
 }
 
-priv fn mcp_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+priv fn mcp_run_in(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let parsed = match try parse_mcp_args(args) {
         .Ok(v) => v,
         .Err(e) => {
@@ -424,7 +314,7 @@ priv fn mcp_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
             return 1
         }
     }
-    let info = match detect_scope_opt() {
+    let info = match detect_scope_opt(cwd) {
         .Some(v) => v,
         .None => {
             std.sys.Stdio.eprintln("membox mcp: cannot detect repository scope")
@@ -453,4 +343,8 @@ priv fn mcp_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         .Eof | .BrokenPipe => 0,
         .Running => 1,
     }
+}
+
+priv fn mcp_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    mcp_run_in(args, ".")
 }
