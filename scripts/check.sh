@@ -24,7 +24,14 @@ mode = sys.argv[1]
 errors: list[str] = []
 
 ascii_files: list[pathlib.Path] = []
-for pattern in ("src/*.blood", "tests/*.blood", "scripts/*.py", "scripts/*.sh"):
+for pattern in (
+    "src/*.blood",
+    "tests/*.blood",
+    "scripts/*.py",
+    "scripts/*.sh",
+    ".github/workflows/*.yml",
+    ".github/actions/*/*.yml",
+):
     ascii_files.extend(sorted(pathlib.Path(".").glob(pattern)))
 for fixed in ("package.blood", "justfile", ".githooks/pre-commit", "CODING_STANDARDS.md"):
     p = pathlib.Path(fixed)
@@ -249,12 +256,71 @@ if os.environ.get("ALLOW_HOLDOUT_COMMIT") != "1":
     elif cp.stdout.strip():
         errors.append(f"tests/holdout/ modified (set ALLOW_HOLDOUT_COMMIT=1 to override):\n{cp.stdout.strip()}")
 
+gh_yaml_files = sorted(pathlib.Path(".").glob(".github/workflows/*.yml")) + sorted(
+    pathlib.Path(".").glob(".github/actions/*/*.yml")
+)
+if gh_yaml_files:
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        print("note: PyYAML not installed; skipping GitHub Actions YAML validation")
+    else:
+        secret_expr_re = re.compile(r"\$\{\{\s*secrets\.")
+        event_expr_re = re.compile(r"\$\{\{\s*github\.event\.")
+
+        def scan_run_blocks(node: object, path: pathlib.Path, loc: str) -> None:
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    key_str = str(key)
+                    child_loc = f"{loc}.{key_str}" if loc else key_str
+                    if key_str == "run" and isinstance(value, str):
+                        if secret_expr_re.search(value):
+                            errors.append(
+                                f"unsafe secrets interpolation inside run block in {path}:{child_loc}"
+                            )
+                        if event_expr_re.search(value):
+                            errors.append(
+                                f"unsafe github.event interpolation inside run block in {path}:{child_loc}"
+                            )
+                    else:
+                        scan_run_blocks(value, path, child_loc)
+            elif isinstance(node, list):
+                for idx, item in enumerate(node):
+                    scan_run_blocks(item, path, f"{loc}[{idx}]")
+
+        for yf in gh_yaml_files:
+            try:
+                doc = yaml.safe_load(yf.read_text(encoding="utf-8"))
+            except yaml.YAMLError as exc:
+                errors.append(f"invalid YAML in {yf}: {exc}")
+                continue
+            if not isinstance(doc, dict) or not doc:
+                errors.append(f"expected non-empty YAML mapping in {yf}")
+                continue
+            if yf.parts[:2] == (".github", "workflows"):
+                if not isinstance(doc.get("name"), str) or not doc["name"].strip():
+                    errors.append(f"workflow {yf} missing non-empty 'name'")
+                if "on" not in doc and True not in doc:
+                    errors.append(f"workflow {yf} missing 'on' trigger")
+                jobs = doc.get("jobs")
+                if not isinstance(jobs, dict) or not jobs:
+                    errors.append(f"workflow {yf} missing non-empty 'jobs' mapping")
+            elif yf.parts[:2] == (".github", "actions"):
+                if not isinstance(doc.get("name"), str) or not doc["name"].strip():
+                    errors.append(f"action {yf} missing non-empty 'name'")
+                if not isinstance(doc.get("description"), str) or not doc["description"].strip():
+                    errors.append(f"action {yf} missing non-empty 'description'")
+                runs = doc.get("runs")
+                if not isinstance(runs, dict) or not isinstance(runs.get("using"), str) or not runs["using"].strip():
+                    errors.append(f"action {yf} missing 'runs.using'")
+            scan_run_blocks(doc, yf, "")
+
 if errors:
     for err in errors:
         print(f"check failed: {err}", file=sys.stderr)
     sys.exit(1)
 
-print("ok: static checks (ASCII, FFI, holdout, Blood idioms, version parity)")
+print("ok: static checks (ASCII, FFI, holdout, Blood idioms, version parity, workflows)")
 PY
 
 if [ "$mode" = "--staged" ] && command -v gitleaks >/dev/null 2>&1; then
@@ -262,11 +328,11 @@ if [ "$mode" = "--staged" ] && command -v gitleaks >/dev/null 2>&1; then
 fi
 
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck scripts/check.sh .githooks/pre-commit
+  shellcheck scripts/check.sh .githooks/pre-commit scripts/install.sh
 fi
 
 if command -v ruff >/dev/null 2>&1; then
-  ruff check scripts/verify_e2e.py scripts/bench_10k.py
+  ruff check scripts/verify_e2e.py scripts/bench_10k.py scripts/render_packages.py scripts/test_install.py scripts/test_render_packages.py
 fi
 
 blood check
@@ -290,6 +356,8 @@ if ! grep -qF "dead: none" <<<"$dead_out"; then
 fi
 
 if [ "$mode" = "--verify" ]; then
+  python3 scripts/test_install.py
+  python3 scripts/test_render_packages.py
   blood test --release --timeout 300
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "$tmp_dir"' EXIT

@@ -1,0 +1,413 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Manual dispatch always runs as a dry-run without publishing"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify version and static checks
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_tag_release: ${{ steps.meta.outputs.is_tag_release }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        env:
+          RELEASE_EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(python3 - <<'PY'
+          import pathlib
+          import re
+
+          text = pathlib.Path("package.blood").read_text(encoding="utf-8")
+          matches = re.findall(r'\bversion\s*:\s*"([^"]+)"', text)
+          if len(matches) != 1:
+              raise SystemExit(f"expected single version in package.blood, got {matches!r}")
+          ver = matches[0]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9A-Za-z]+)*", ver):
+              raise SystemExit(f"invalid version in package.blood: {ver!r}")
+          print(ver)
+          PY
+          )"
+          tag="v${version}"
+          is_tag_release="false"
+          if [ "$RELEASE_EVENT_NAME" = "push" ] && [[ "$RELEASE_REF" == refs/tags/v* ]]; then
+            if [ "$RELEASE_REF_NAME" != "$tag" ]; then
+              echo "Tag mismatch: ref ${RELEASE_REF_NAME} does not match package.blood version ${tag}" >&2
+              exit 1
+            fi
+            is_tag_release="true"
+          fi
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "is_tag_release=${is_tag_release}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${version} tag=${tag} is_tag_release=${is_tag_release}"
+
+      - name: Setup Blood 0.0.27
+        uses: ./.github/actions/setup-blood
+
+      - name: Run static checks
+        run: ./scripts/check.sh --fast
+
+      - name: Run installer tests
+        run: python3 scripts/test_install.py
+
+      - name: Run packaging renderer tests
+        run: python3 scripts/test_render_packages.py
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-15
+          - target: linux-x86_64
+            os: ubuntu-22.04
+          - target: linux-arm64
+            os: ubuntu-22.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Blood 0.0.27
+        uses: ./.github/actions/setup-blood
+
+      - name: Build, smoke-test, and archive release binary
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          pkg_name="membox-${VERSION}-${TARGET}"
+          stage_root="${RUNNER_TEMP}/stage-${TARGET}"
+          stage="${stage_root}/${pkg_name}"
+          rm -rf "$stage_root" dist
+          mkdir -p "$stage" dist
+
+          blood build --release -o "${stage}/membox"
+          chmod 0755 "${stage}/membox"
+          install -m 0644 LICENSE README.md README.zh-CN.md "$stage/"
+
+          got_version="$("${stage}/membox" --version)"
+          expected_version="membox ${VERSION}"
+          if [ "$got_version" != "$expected_version" ]; then
+            echo "Binary version mismatch: expected '${expected_version}', got '${got_version}'" >&2
+            exit 1
+          fi
+
+          python3 scripts/verify_e2e.py --bin "${stage}/membox"
+          COPYFILE_DISABLE=1 tar -C "$stage_root" -czf "dist/${pkg_name}.tar.gz" "$pkg_name"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: membox-${{ matrix.target }}
+          path: dist/membox-${{ needs.verify.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Package and publish release
+    needs:
+      - verify
+      - build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: membox-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            mapfile -t archives < <(find . -maxdepth 1 -type f -name "membox-${VERSION}-*.tar.gz" -printf '%f\n' | LC_ALL=C sort)
+            if [ "${#archives[@]}" -ne 3 ]; then
+              echo "Expected 3 release archives in dist/, found ${#archives[@]}" >&2
+              exit 1
+            fi
+            sha256sum "${archives[@]}" > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Render and validate packaging files
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/render_packages.py \
+            --version "$VERSION" \
+            --checksums dist/SHA256SUMS.txt \
+            --out-dir dist/packages \
+            --repo "$REPO"
+
+          bash -n dist/packages/arch/PKGBUILD
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist/packages/Formula/membox.rb
+          else
+            echo "ruby not installed; skipping Formula syntax check"
+          fi
+
+          rm -rf dist/release-assets
+          mkdir -p dist/release-assets
+          cp \
+            "dist/membox-${VERSION}-macos-arm64.tar.gz" \
+            "dist/membox-${VERSION}-linux-x86_64.tar.gz" \
+            "dist/membox-${VERSION}-linux-arm64.tar.gz" \
+            dist/SHA256SUMS.txt \
+            dist/release-assets/
+          cp dist/packages/Formula/membox.rb dist/release-assets/membox.rb
+          cp dist/packages/arch/PKGBUILD dist/release-assets/PKGBUILD
+          cp dist/packages/arch/.SRCINFO dist/release-assets/.SRCINFO
+
+      - name: Upload rendered packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: |
+            dist/packages
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Attest build provenance
+        if: needs.verify.outputs.is_tag_release == 'true' && github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/membox-${{ needs.verify.outputs.version }}-macos-arm64.tar.gz
+            dist/membox-${{ needs.verify.outputs.version }}-linux-x86_64.tar.gz
+            dist/membox-${{ needs.verify.outputs.version }}-linux-arm64.tar.gz
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: needs.verify.outputs.is_tag_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "dist/release-assets/membox-${VERSION}-macos-arm64.tar.gz"
+            "dist/release-assets/membox-${VERSION}-linux-x86_64.tar.gz"
+            "dist/release-assets/membox-${VERSION}-linux-arm64.tar.gz"
+            dist/release-assets/SHA256SUMS.txt
+            dist/release-assets/membox.rb
+            dist/release-assets/PKGBUILD
+            dist/release-assets/.SRCINFO
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --title "$TAG" --generate-notes
+          fi
+
+  publish-homebrew:
+    name: Publish Homebrew Tap
+    needs:
+      - verify
+      - publish
+    if: needs.verify.outputs.is_tag_release == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check Homebrew Tap token
+        id: gate
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Homebrew tap push."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download rendered packages artifact
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: release-packages
+
+      - name: Update gg-daddy/homebrew-tap
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set +x
+          set -euo pipefail
+
+          formula_src="${GITHUB_WORKSPACE}/release-packages/packages/Formula/membox.rb"
+          if [ ! -f "$formula_src" ]; then
+            echo "Missing rendered formula at ${formula_src}" >&2
+            exit 1
+          fi
+
+          tap_dir="$(mktemp -d)"
+          cleanup() {
+            rm -rf "$tap_dir"
+          }
+          trap cleanup EXIT
+          trap 'cleanup; exit 130' INT
+          trap 'cleanup; exit 143' TERM
+
+          auth_header="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\r\n')"
+          echo "::add-mask::${auth_header}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            clone --depth 1 --branch main https://github.com/gg-daddy/homebrew-tap.git "${tap_dir}/repo"
+
+          mkdir -p "${tap_dir}/repo/Formula"
+          cp "$formula_src" "${tap_dir}/repo/Formula/membox.rb"
+
+          cd "${tap_dir}/repo"
+          git add Formula/membox.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew tap formula is already up to date for ${TAG}."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "membox ${VERSION}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            push origin main
+
+  publish-aur:
+    name: Publish AUR membox-bin
+    needs:
+      - verify
+      - publish
+    if: needs.verify.outputs.is_tag_release == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check AUR SSH key
+        id: gate
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::notice::AUR_SSH_PRIVATE_KEY is not set; skipping AUR push."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download rendered packages artifact
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: release-packages
+
+      - name: Update AUR membox-bin
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set +x
+          set -euo pipefail
+
+          arch_dir="${GITHUB_WORKSPACE}/release-packages/packages/arch"
+          if [ ! -f "${arch_dir}/PKGBUILD" ] || [ ! -f "${arch_dir}/.SRCINFO" ]; then
+            echo "Missing rendered Arch packaging files in ${arch_dir}" >&2
+            exit 1
+          fi
+
+          work_dir="$(mktemp -d)"
+          cleanup() {
+            rm -rf "$work_dir"
+          }
+          trap cleanup EXIT
+          trap 'cleanup; exit 130' INT
+          trap 'cleanup; exit 143' TERM
+
+          key_file="${work_dir}/id_aur"
+          known_hosts="${work_dir}/known_hosts"
+          (
+            umask 077
+            printf '%s\n' "${AUR_SSH_PRIVATE_KEY%$'\n'}" > "$key_file"
+          )
+          chmod 600 "$key_file"
+          ssh-keyscan -t ed25519,rsa,ecdsa aur.archlinux.org > "$known_hosts" 2>/dev/null
+          if [ ! -s "$known_hosts" ]; then
+            echo "Failed to fetch SSH host keys for aur.archlinux.org" >&2
+            exit 1
+          fi
+
+          export GIT_SSH_COMMAND="ssh -i ${key_file} -o IdentitiesOnly=yes -o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes"
+          git clone --depth 1 ssh://aur@aur.archlinux.org/membox-bin.git "${work_dir}/repo"
+
+          cp "${arch_dir}/PKGBUILD" "${work_dir}/repo/PKGBUILD"
+          cp "${arch_dir}/.SRCINFO" "${work_dir}/repo/.SRCINFO"
+
+          cd "${work_dir}/repo"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR membox-bin is already up to date for ${TAG}."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "membox-bin ${VERSION}-1"
+          git push origin master
