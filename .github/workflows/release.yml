@@ -256,18 +256,25 @@ jobs:
       contents: read
 
     steps:
-      - name: Check Homebrew Tap token
+      - name: Check Homebrew Tap credentials
         id: gate
         env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           set -euo pipefail
-          trimmed="$(printf '%s' "$HOMEBREW_TAP_TOKEN" | tr -d '[:space:]')"
-          if [ -z "$trimmed" ]; then
-            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Homebrew tap push."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
+          trimmed_key="$(printf '%s' "$HOMEBREW_TAP_DEPLOY_KEY" | tr -d '[:space:]')"
+          trimmed_token="$(printf '%s' "$HOMEBREW_TAP_TOKEN" | tr -d '[:space:]')"
+          if [ -n "$trimmed_key" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=deploy_key" >> "$GITHUB_OUTPUT"
+          elif [ -n "$trimmed_token" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is set; skipping Homebrew tap push."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=none" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Download rendered packages artifact
@@ -280,6 +287,8 @@ jobs:
       - name: Update gg-daddy/homebrew-tap
         if: steps.gate.outputs.enabled == 'true'
         env:
+          AUTH_MODE: ${{ steps.gate.outputs.auth_mode }}
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           VERSION: ${{ needs.verify.outputs.version }}
           TAG: ${{ needs.verify.outputs.tag }}
@@ -301,10 +310,36 @@ jobs:
           trap 'cleanup; exit 130' INT
           trap 'cleanup; exit 143' TERM
 
-          auth_header="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\r\n')"
-          echo "::add-mask::${auth_header}"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
-            clone --depth 1 --branch main https://github.com/gg-daddy/homebrew-tap.git "${tap_dir}/repo"
+          auth_header=""
+          if [ "$AUTH_MODE" = "deploy_key" ]; then
+            key_file="${tap_dir}/id_tap"
+            known_hosts="${tap_dir}/known_hosts"
+            (
+              umask 077
+              clean_key="$HOMEBREW_TAP_DEPLOY_KEY"
+              while [ "$clean_key" != "${clean_key%$'\r'}" ] || [ "$clean_key" != "${clean_key%$'\n'}" ]; do
+                clean_key="${clean_key%$'\r'}"
+                clean_key="${clean_key%$'\n'}"
+              done
+              printf '%s\n' "$clean_key" > "$key_file"
+            )
+            chmod 600 "$key_file"
+            ssh-keyscan -t ed25519 github.com > "$known_hosts"
+            if [ ! -s "$known_hosts" ]; then
+              echo "Failed to obtain SSH host key for github.com" >&2
+              exit 1
+            fi
+            export GIT_SSH_COMMAND="ssh -i ${key_file} -o IdentitiesOnly=yes -o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes"
+            git clone --depth 1 --branch main git@github.com:gg-daddy/homebrew-tap.git "${tap_dir}/repo"
+          elif [ "$AUTH_MODE" = "token" ]; then
+            auth_header="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\r\n')"
+            echo "::add-mask::${auth_header}"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+              clone --depth 1 --branch main https://github.com/gg-daddy/homebrew-tap.git "${tap_dir}/repo"
+          else
+            echo "Unexpected Homebrew auth mode: ${AUTH_MODE}" >&2
+            exit 1
+          fi
 
           mkdir -p "${tap_dir}/repo/Formula"
           cp "$formula_src" "${tap_dir}/repo/Formula/membox.rb"
@@ -319,8 +354,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "membox ${VERSION}"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
-            push origin main
+          if [ "$AUTH_MODE" = "deploy_key" ]; then
+            git push origin main
+          else
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+              push origin main
+          fi
 
   publish-aur:
     name: Publish AUR membox-bin
