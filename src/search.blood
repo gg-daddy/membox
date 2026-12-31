@@ -1,5 +1,31 @@
 namespace membox
 
+/// Tuning constants for ADR-0001 recall and ADR-0003 topic-drift hints.
+priv const RECALL_NOTE_MAX: u64 = 400
+priv const RECALL_FTS_CAP_PER_TERM: u64 = 64
+priv const SIM_PROBE_CAP: u64 = 2
+priv const SIM_CANDIDATE_K: u64 = 16
+priv const SIM_THRESHOLD: f64 = 0.5
+priv const SIM_MAX_RESULTS: u64 = 5
+
+priv const SCOPED_MEMORY_COLS: str = "m.rowid, m.id, m.scope, m.scope_label, m.topic, m.note, m.pinned, m.recall_count, m.status, m.supersedes_id, m.source_agent, m.created_at"
+
+priv struct ScannedTerm {
+    text: str
+    latin: bool
+}
+
+@derive(Copy)
+priv struct FtsHit {
+    rowid: i64
+    rank: f64
+}
+
+priv struct ScopedFtsHit {
+    row: MemoryRow
+    rank: f64
+}
+
 /// Unicode ranges treated as CJK for deterministic bigram indexing:
 /// Han, Hiragana, Katakana, Hangul.
 priv fn is_cjk(cp: u32) -> bool {
@@ -39,13 +65,16 @@ priv fn is_space_cp(cp: u32) -> bool {
     cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D || cp == 0x3000
 }
 
-/// Adjacent CJK bigrams for each contiguous CJK run, joined by single spaces.
-/// A one-character run contributes that single character.
-priv fn cjk_bigrams(text: str) -> str {
-    let out = ""
+/// Single-pass CJK bigram and boundary-separated non-CJK token scanner.
+/// Contiguous CJK runs emit adjacent 2-character bigrams (a 1-character run
+/// emits that single character); non-CJK runs split on whitespace and CJK boundaries.
+priv fn scan_terms(text: str) -> Vec<ScannedTerm> {
+    let terms: Vec<ScannedTerm> = []
     let at: u64 = 0
-    let in_run: bool = false
-    let run_count: u64 = 0
+    let latin_active: bool = false
+    let latin_start: u64 = 0
+    let in_cjk: bool = false
+    let cjk_count: u64 = 0
     let prev_start: u64 = 0
     let prev_end: u64 = 0
     while at < text.len() {
@@ -53,117 +82,55 @@ priv fn cjk_bigrams(text: str) -> str {
         let cp: u32 = d.c
         let next = at + d.len
         if is_cjk(cp) {
-            if !in_run {
-                in_run = true
-                run_count = 1
+            if latin_active {
+                terms.push(ScannedTerm { text: text[latin_start..at].clone(), latin: true })
+                latin_active = false
+            }
+            if !in_cjk {
+                in_cjk = true
+                cjk_count = 1
                 prev_start = at
                 prev_end = next
             } else {
-                run_count += 1
-                if out.len() > 0 { out.push(" ") }
-                out.push(text[prev_start..next].clone())
+                cjk_count += 1
+                terms.push(ScannedTerm { text: text[prev_start..next].clone(), latin: false })
                 prev_start = at
                 prev_end = next
             }
         } else {
-            if in_run && run_count == 1 {
-                if out.len() > 0 { out.push(" ") }
-                out.push(text[prev_start..prev_end].clone())
+            if in_cjk && cjk_count == 1 {
+                terms.push(ScannedTerm { text: text[prev_start..prev_end].clone(), latin: false })
             }
-            in_run = false
-            run_count = 0
+            in_cjk = false
+            cjk_count = 0
+            if is_space_cp(cp) {
+                if latin_active {
+                    terms.push(ScannedTerm { text: text[latin_start..at].clone(), latin: true })
+                    latin_active = false
+                }
+            } else if !latin_active {
+                latin_active = true
+                latin_start = at
+            }
         }
         at = next
     }
-    if in_run && run_count == 1 {
-        if out.len() > 0 { out.push(" ") }
-        out.push(text[prev_start..prev_end].clone())
+    if in_cjk && cjk_count == 1 {
+        terms.push(ScannedTerm { text: text[prev_start..prev_end].clone(), latin: false })
     }
-    out
+    if latin_active {
+        terms.push(ScannedTerm { text: text[latin_start..text.len()].clone(), latin: true })
+    }
+    terms
 }
 
-/// Emits `cjk_bigrams(text)` plus non-CJK text with every CJK scalar and whitespace
-/// collapsed to single spaces, so Latin/digit tokens glued to CJK runs are indexed
-/// as standalone tokens in `memories_fts.cjk`.
-priv fn fts_cjk_and_mixed_tokens(text: str) -> str {
-    let bigrams = cjk_bigrams(text)
-    let non_cjk = ""
-    let pending_space: bool = false
-    let at: u64 = 0
-    while at < text.len() {
-        let d = std.text.decode_char(text, at)
-        let cp: u32 = d.c
-        let next = at + d.len
-        if is_cjk(cp) || is_space_cp(cp) {
-            if non_cjk.len() > 0 {
-                pending_space = true
-            }
-        } else {
-            if pending_space && non_cjk.len() > 0 {
-                non_cjk.push(" ")
-                pending_space = false
-            }
-            non_cjk.push(text[at..next].clone())
-        }
-        at = next
-    }
-    if bigrams.len() == 0 {
-        return non_cjk
-    }
-    if non_cjk.len() == 0 {
-        return bigrams
-    }
-    "${bigrams} ${non_cjk}"
-}
-
-/// List form of the same bigram tokenization (used by reconstruction tests/PBT).
-priv fn cjk_bigram_list(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let at: u64 = 0
-    let in_run: bool = false
-    let run_count: u64 = 0
-    let prev_start: u64 = 0
-    let prev_end: u64 = 0
-    while at < text.len() {
-        let d = std.text.decode_char(text, at)
-        let cp: u32 = d.c
-        let next = at + d.len
-        if is_cjk(cp) {
-            if !in_run {
-                in_run = true
-                run_count = 1
-                prev_start = at
-                prev_end = next
-            } else {
-                run_count += 1
-                out.push(text[prev_start..next].clone())
-                prev_start = at
-                prev_end = next
-            }
-        } else {
-            if in_run && run_count == 1 {
-                out.push(text[prev_start..prev_end].clone())
-            }
-            in_run = false
-            run_count = 0
-        }
-        at = next
-    }
-    if in_run && run_count == 1 {
-        out.push(text[prev_start..prev_end].clone())
-    }
-    out
-}
-
-/// Reconstructs a pure-CJK run from its overlapping bigram tokens.
-priv fn reconstruct_cjk_run(tokens: [str]) -> str {
-    if tokens.len() == 0 { return "" }
+/// Space-joined CJK bigrams and boundary-separated non-CJK tokens for `memories_fts.cjk`.
+priv fn fts_index_tokens(text: str) -> str {
+    let terms = scan_terms(text)
     let out = ""
-    out.push(tokens[0].clone())
-    for i in 1..tokens.len() {
-        let tok = tokens[i]
-        let d = std.text.decode_char(tok, 0)
-        out.push(tok[d.len..tok.len()].clone())
+    for i in 0..terms.len() {
+        if i > 0 { out.push(" ") }
+        out.push(terms[i].text)
     }
     out
 }
@@ -180,100 +147,18 @@ priv fn fts_quote(term: str) -> str {
     b.to_str() ?? "\"\""
 }
 
-priv struct QueryTerm {
-    text: str
-    latin: bool
-    prefix: bool
-}
-
-priv fn push_term(mut out: Vec<QueryTerm>, text: str, latin: bool) {
-    if text.len() > 0 {
-        out.push(QueryTerm { text: text.clone(), latin, prefix: false })
-    }
-}
-
-/// Splits a query into FTS terms:
-/// CJK runs become bigram terms (single-char runs stay one term),
-/// non-CJK text splits on whitespace, and the last Latin term is marked prefix.
-priv fn query_terms(q: str) -> Vec<QueryTerm> {
-    let terms: Vec<QueryTerm> = []
-    let latin = ""
-    let latin_active: bool = false
-    let at: u64 = 0
-    let in_cjk: bool = false
-    let cjk_count: u64 = 0
-    let prev_start: u64 = 0
-    let prev_end: u64 = 0
-    while at < q.len() {
-        let d = std.text.decode_char(q, at)
-        let cp: u32 = d.c
-        let next = at + d.len
-        if is_cjk(cp) {
-            if latin_active {
-                push_term(mut terms, latin, true)
-                latin = ""
-                latin_active = false
-            }
-            if !in_cjk {
-                in_cjk = true
-                cjk_count = 1
-                prev_start = at
-                prev_end = next
-            } else {
-                cjk_count += 1
-                terms.push(QueryTerm { text: q[prev_start..next].clone(), latin: false, prefix: false })
-                prev_start = at
-                prev_end = next
-            }
-        } else {
-            if in_cjk && cjk_count == 1 {
-                terms.push(QueryTerm { text: q[prev_start..prev_end].clone(), latin: false, prefix: false })
-            }
-            in_cjk = false
-            cjk_count = 0
-            if is_space_cp(cp) {
-                if latin_active {
-                    push_term(mut terms, latin, true)
-                    latin = ""
-                    latin_active = false
-                }
-            } else {
-                latin_active = true
-                latin.push(q[at..next].clone())
-            }
-        }
-        at = next
-    }
-    if in_cjk && cjk_count == 1 {
-        terms.push(QueryTerm { text: q[prev_start..prev_end].clone(), latin: false, prefix: false })
-    }
-    if latin_active {
-        push_term(mut terms, latin, true)
-    }
-    let last_latin: i64 = -1
-    for i in 0..terms.len() {
-        if terms[i].latin { last_latin = i.to_i64() }
-    }
-    for i in 0..terms.len() {
-        if i.to_i64() == last_latin {
-            terms[i].prefix = true
-        }
-    }
-    terms
-}
-
-/// Quoted FTS5 expression for one term, with `*` after the closing quote for prefix terms.
-priv fn term_expr(t: QueryTerm) -> str {
-    let out = fts_quote(t.text)
-    if t.prefix { out.push("*") }
+/// Quoted FTS5 expression for one term, with `*` after the closing quote when `prefix` is set.
+priv fn fts_term_expr(term: str, prefix: bool) -> str {
+    let out = fts_quote(term)
+    if prefix { out.push("*") }
     out
 }
 
-/// True when the term is a single Unicode scalar (needs the LIKE fallback for CJK).
-priv fn is_single_char_term(t: QueryTerm) -> bool {
-    if t.text.len() == 0 { return false }
+/// True when the term is a single CJK scalar (needs the ADR-0001 LIKE fallback).
+priv fn is_single_cjk_term(t: ScannedTerm) -> bool {
+    if t.latin || t.text.len() == 0 { return false }
     let d = std.text.decode_char(t.text, 0)
-    d.len == t.text.len()
+    d.len == t.text.len() && is_cjk(d.c)
 }
 
 priv fn is_trim_punct_byte(b: u8) -> bool {
@@ -307,78 +192,320 @@ priv fn trim_latin_term_punct(s: str) -> str {
     s[start..end].clone()
 }
 
-/// Distinct query terms from a note + optional topic (used for similarity checks).
-priv fn distinct_terms(note: str, topic: Option<str>) -> Vec<QueryTerm> {
-    let text = match topic {
-        .Some(t) => "${t} ${note}"
-        .None => note.clone(),
+/// Distinct normalized terms from an optional topic plus note (used for similarity checks).
+priv fn distinct_terms(note: str, topic: Option<str>) -> Vec<str> {
+    let raw = match topic {
+        .Some(t) => scan_terms("${t} ${note}"),
+        .None => scan_terms(note),
     }
-    let raw = query_terms(text)
-    let out: Vec<QueryTerm> = []
-    let seen: Vec<str> = []
+    let out: Vec<str> = []
     for i in 0..raw.len() {
         let t = raw[i]
         let cleaned = if t.latin { trim_latin_term_punct(t.text) } else { t.text.clone() }
         if cleaned.len() == 0 { continue }
         let lower = std.text.ascii_lower_str(cleaned)
-        if !seen.contains(lower) {
-            seen.push(lower.clone())
-            out.push(QueryTerm { text: lower, latin: t.latin, prefix: t.prefix })
+        if !out.contains(lower) {
+            out.push(lower)
         }
     }
     out
 }
 
-/// True when the term is a single CJK scalar (needs the LIKE fallback).
-priv fn is_single_cjk_term(t: QueryTerm) -> bool {
-    if !is_single_char_term(t) { return false }
-    let d = std.text.decode_char(t.text, 0)
-    is_cjk(d.c)
-}
-
 /// Orders distinct terms for similarity probing: topic-derived terms first,
 /// then remaining terms by decreasing byte length (stable).
-priv fn similarity_probe_order(terms: Vec<QueryTerm>, topic: Option<str>) -> Vec<QueryTerm> {
-    let topic_owned: Option<str> = match topic {
-        .Some(t) => .Some(t.clone()),
-        .None => .None,
-    }
-    let topic_terms = match topic_owned {
-        .Some(t) => distinct_terms("", .Some(t)),
+priv fn similarity_probe_order(terms: [str], topic: Option<str>) -> Vec<str> {
+    let topic_terms: Vec<str> = match topic {
+        .Some(t) => distinct_terms(t, .None),
         .None => [],
     }
-    let out: Vec<QueryTerm> = []
+    let out: Vec<str> = []
     for i in 0..topic_terms.len() {
         out.push(topic_terms[i].clone())
     }
-    let rest: Vec<QueryTerm> = []
     for i in 0..terms.len() {
-        let t = terms[i]
-        let in_topic = false
-        for j in 0..topic_terms.len() {
-            if topic_terms[j].text == t.text { in_topic = true }
-        }
-        if !in_topic { rest.push(t.clone()) }
-    }
-    // Stable insertion by decreasing byte length, keeping topic terms first.
-    for i in 0..rest.len() {
-        out.push(rest[i].clone())
-        let pos: u64 = out.len() - 1
-        while pos > topic_terms.len() && out[pos - 1].text.len() < out[pos].text.len() {
-            out.swap(pos - 1, pos)
-            pos -= 1
+        let term = terms[i]
+        if !topic_terms.contains(term) {
+            out.push(term.clone())
+            let pos: u64 = out.len() - 1
+            while pos > topic_terms.len() && out[pos - 1].len() < out[pos].len() {
+                out.swap(pos - 1, pos)
+                pos -= 1
+            }
         }
     }
     out
 }
 
 /// Fraction of distinct terms present (ASCII case-folded substring) in candidate text.
-priv fn similarity_ratio(terms: [QueryTerm], candidate: str) -> f64 {
+priv fn similarity_ratio(terms: [str], candidate: str) -> f64 {
     if terms.len() == 0 { return 0.0 }
     let hay = std.text.ascii_lower_str(candidate)
     let hits: u64 = 0
     for i in 0..terms.len() {
-        if hay.contains(terms[i].text) { hits += 1 }
+        if hay.contains(terms[i]) { hits += 1 }
     }
     (hits.to_f64()) / (terms.len().to_f64())
+}
+
+// ---------------------------------------------------------------------------
+// FTS index maintenance (ADR-0001)
+// ---------------------------------------------------------------------------
+
+priv fn insert_fts(mut db: bsqlite.Database, rowid: i64, topic: Option<str>, note: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cjk_text = match topic {
+        .Some(t) => fts_index_tokens("${t} ${note}"),
+        .None => fts_index_tokens(note),
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(rowid),
+        match topic {
+            .Some(t) => bsqlite.OwnedVal.text(t),
+            .None => bsqlite.OwnedVal.Null,
+        },
+        bsqlite.OwnedVal.text(note),
+        bsqlite.OwnedVal.text(cjk_text),
+    ]
+    let _ = db.exec_params("INSERT INTO memories_fts(rowid, topic, note, cjk) VALUES (?, ?, ?, ?)", params.view_of())?
+}
+
+priv fn delete_fts(mut db: bsqlite.Database, rowid: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(rowid)]
+    let _ = db.exec_params("DELETE FROM memories_fts WHERE rowid = ?", params.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Scoped recall search (ADR-0001)
+// ---------------------------------------------------------------------------
+
+priv fn scope_clause(mode: str, alias: str) -> str {
+    if mode == "repo" { "${alias}.scope = ?" }
+    else if mode == "global" { "${alias}.scope = 'global'" }
+    else { "${alias}.scope IN (?, 'global')" }
+}
+
+priv fn scope_params(mode: str, repo_scope: str) -> Vec<bsqlite.OwnedVal> {
+    if mode == "global" { [] } else { [bsqlite.OwnedVal.text(repo_scope)] }
+}
+
+/// Parameterized scoped FTS query for one term, returning active rows in scope ordered by
+/// `rank ASC, m.created_at DESC, m.id ASC`.
+priv fn recall_scoped_fts(mut db: bsqlite.Database, expr: str, repo_scope: str, mode: str, cap: u64) -> Vec<ScopedFtsHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clause = scope_clause(mode, "m")
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(expr)]
+    params.append_cloned(scope_params(mode, repo_scope))
+    params.push(bsqlite.OwnedVal.Int(cap.to_i64()))
+    let sql = "SELECT ${SCOPED_MEMORY_COLS}, bm25(memories_fts) AS rank FROM memories_fts JOIN memories m ON m.rowid = memories_fts.rowid WHERE memories_fts MATCH ? AND m.status = 'active' AND ${clause} ORDER BY rank ASC, m.created_at DESC, m.id ASC LIMIT ?"
+    let rs = db.query_params(sql, params.view_of())?
+    let out: Vec<ScopedFtsHit> = []
+    for r in 0..rs.len() {
+        out.push(ScopedFtsHit {
+            row: memory_row_from_rs(rs, r),
+            rank: st_cell_f64(rs, r, 12),
+        })
+    }
+    out
+}
+
+/// Parameterized LIKE fallback for single-character CJK query terms, ordered newest-first.
+priv fn recall_like_candidates(mut db: bsqlite.Database, term: str, repo_scope: str, mode: str, cap: u64) -> Vec<MemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clause = scope_clause(mode, "m")
+    let params = scope_params(mode, repo_scope)
+    let pat = "%${term}%"
+    params.push(bsqlite.OwnedVal.text(pat))
+    params.push(bsqlite.OwnedVal.text(pat))
+    params.push(bsqlite.OwnedVal.Int(cap.to_i64()))
+    let sql = "SELECT ${SCOPED_MEMORY_COLS} FROM memories m WHERE m.status = 'active' AND ${clause} AND (m.topic LIKE ? OR m.note LIKE ?) ORDER BY m.created_at DESC, m.id ASC LIMIT ?"
+    let rs = db.query_params(sql, params.view_of())?
+    let out: Vec<MemoryRow> = []
+    for r in 0..rs.len() { out.push(memory_row_from_rs(rs, r)) }
+    out
+}
+
+/// Scoped per-term FTS search merged by minimum bm25 rank, with single-char CJK LIKE fallback.
+priv fn recall_rows(mut db: bsqlite.Database, query: str, repo_scope: str, mode: str, limit: u64) -> Vec<RecallRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let terms = scan_terms(query)
+    if terms.len() == 0 || limit == 0 { return [] }
+    let last_latin: Option<u64> = .None
+    for i in 0..terms.len() {
+        if terms[i].latin { last_latin = .Some(i) }
+    }
+    let per_term_cap: u64 = if limit > RECALL_FTS_CAP_PER_TERM { limit } else { RECALL_FTS_CAP_PER_TERM }
+    let ranks: Map<i64, f64> = Map.new<i64, f64>()
+    let rows_by_id: Map<i64, MemoryRow> = Map.new<i64, MemoryRow>()
+    for i in 0..terms.len() {
+        let expr = fts_term_expr(terms[i].text, last_latin == .Some(i))
+        let hits = recall_scoped_fts(mut db, expr, repo_scope, mode, per_term_cap)?
+        for j in 0..hits.len() {
+            let h = hits[j]
+            let rid = h.row.rowid
+            match ranks.lookup(rid) {
+                .Some(prev) => {
+                    if h.rank < prev { let _ = ranks.insert(rid, h.rank) }
+                }
+                .None => {
+                    let _ = ranks.insert(rid, h.rank)
+                    let _ = rows_by_id.insert(rid, h.row.clone())
+                }
+            }
+        }
+    }
+    for i in 0..terms.len() {
+        if is_single_cjk_term(terms[i]) {
+            let hits = recall_like_candidates(mut db, terms[i].text, repo_scope, mode, per_term_cap)?
+            for j in 0..hits.len() {
+                let row = hits[j]
+                let rid = row.rowid
+                if ranks.lookup(rid).is_none() {
+                    let _ = ranks.insert(rid, 0.0)
+                    let _ = rows_by_id.insert(rid, row.clone())
+                }
+            }
+        }
+    }
+    let keys = rows_by_id.keys_view()
+    if keys.len() == 0 { return [] }
+    let out: Vec<RecallRow> = []
+    for i in 0..keys.len() {
+        let rid = keys[i]
+        if rows_by_id.lookup(rid) is .Some(row) {
+            let rank = ranks.lookup(rid) ?? 0.0
+            let was_truncated = row.note.len() > RECALL_NOTE_MAX
+            let note = utf8_truncate_ellipsis(row.note, RECALL_NOTE_MAX)
+            out.push(RecallRow {
+                id: row.id,
+                scope: row.scope,
+                scope_label: row.scope_label,
+                topic: row.topic,
+                note,
+                pinned: row.pinned,
+                recall_count: .Some(row.recall_count),
+                created_at: row.created_at,
+                rank,
+                truncated: was_truncated,
+            })
+        }
+    }
+    out.sort_by(|a: RecallRow, b: RecallRow| -> Ordering {
+        if a.rank < b.rank { return Ordering.Less }
+        if a.rank > b.rank { return Ordering.Greater }
+        if a.created_at > b.created_at { return Ordering.Less }
+        if a.created_at < b.created_at { return Ordering.Greater }
+        if a.id < b.id { return Ordering.Less }
+        if a.id > b.id { return Ordering.Greater }
+        Ordering.Equal
+    })
+    if out.len() > limit { out.truncate(limit) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Topic-drift similarity discovery (ADR-0003)
+// ---------------------------------------------------------------------------
+
+/// Parameterized FTS-only probe returning top rowids by bm25 rank (ADR-0003).
+priv fn fts_probe(mut db: bsqlite.Database, expr: str, cap: u64) -> Vec<FtsHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT memories_fts.rowid, bm25(memories_fts) AS rank FROM memories_fts WHERE memories_fts MATCH ? ORDER BY rank ASC LIMIT ?",
+        [bsqlite.OwnedVal.text(expr), bsqlite.OwnedVal.Int(cap.to_i64())],
+    )?
+    let hits: Vec<FtsHit> = []
+    for r in 0..rs.len() {
+        hits.push(FtsHit { rowid: st_cell_i64(rs, r, 0), rank: st_cell_f64(rs, r, 1) })
+    }
+    hits
+}
+
+/// Builds a `?, ?, ...` placeholder list and bound integer params for rowid hydration.
+priv fn rowid_placeholders(rowids: [i64]) -> (str, Vec<bsqlite.OwnedVal>) {
+    let ph = ""
+    let params: Vec<bsqlite.OwnedVal> = []
+    for i in 0..rowids.len() {
+        if i > 0 { ph.push(", ") }
+        ph.push("?")
+        params.push(bsqlite.OwnedVal.Int(rowids[i]))
+    }
+    (ph, params)
+}
+
+/// ADR-0003: non-blocking topic-drift hints for a newly inserted topic or topicless memory.
+/// Probes at most 2 exact-quoted priority terms with FTS-only queries, hydrates by primary key,
+/// and scores over the full distinct term set. Never fails the caller.
+priv fn discover_similar_topics(mut db: bsqlite.Database, scope: str, exclude_id: str, topic: Option<str>, note: str) -> Vec<SimilarTopic> needs { std.sys.Fs } {
+    let terms = distinct_terms(note, topic)
+    if terms.len() == 0 { return [] }
+    let ordered = similarity_probe_order(terms.view_of(), topic)
+    let ranks: Map<i64, f64> = Map.new<i64, f64>()
+    let rowids: Vec<i64> = []
+    let probes: u64 = if ordered.len() < SIM_PROBE_CAP { ordered.len() } else { SIM_PROBE_CAP }
+    for i in 0..probes {
+        let expr = fts_quote(ordered[i])
+        let res = try fts_probe(mut db, expr, SIM_CANDIDATE_K)
+        match res {
+            .Ok(hits) => {
+                for j in 0..hits.len() {
+                    let h = hits[j]
+                    match ranks.lookup(h.rowid) {
+                        .Some(prev) => {
+                            if h.rank < prev {
+                                let _ = ranks.insert(h.rowid, h.rank)
+                            }
+                        }
+                        .None => {
+                            let _ = ranks.insert(h.rowid, h.rank)
+                            rowids.push(h.rowid)
+                        }
+                    }
+                }
+            }
+            .Err(_) => (),
+        }
+    }
+    if rowids.len() == 0 { return [] }
+    let (ph, params) = rowid_placeholders(rowids.view_of())
+    params.push(bsqlite.OwnedVal.text(scope))
+    params.push(bsqlite.OwnedVal.text(exclude_id))
+    let sql = "SELECT ${MEMORY_COLS} FROM memories WHERE rowid IN (${ph}) AND status = 'active' AND scope = ? AND id != ?"
+    let rs_res = try db.query_params(sql, params.view_of())
+    let rows: Vec<MemoryRow> = match rs_res {
+        .Ok(rs) => {
+            let v: Vec<MemoryRow> = []
+            for r in 0..rs.len() { v.push(memory_row_from_rs(rs, r)) }
+            v
+        }
+        .Err(_) => [],
+    }
+    let out: Vec<SimilarTopic> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let hay = match row.topic {
+            .Some(t) => "${t} ${row.note}",
+            .None => row.note.clone(),
+        }
+        let ratio = similarity_ratio(terms.view_of(), hay)
+        if ratio >= SIM_THRESHOLD {
+            let topic_copy: Option<str> = match row.topic {
+                .Some(t) => .Some(t.clone()),
+                .None => .None,
+            }
+            out.push(SimilarTopic {
+                topic: topic_copy,
+                note: row.note.clone(),
+                scope_label: row.scope_label.clone(),
+                similarity: ratio,
+            })
+        }
+    }
+    out.sort_by(|a: SimilarTopic, b: SimilarTopic| -> Ordering {
+        let a_has = match a.topic { .Some(_) => true, .None => false }
+        let b_has = match b.topic { .Some(_) => true, .None => false }
+        if a_has && !b_has { return Ordering.Less }
+        if !a_has && b_has { return Ordering.Greater }
+        if a.similarity > b.similarity { return Ordering.Less }
+        if a.similarity < b.similarity { return Ordering.Greater }
+        if a.note < b.note { return Ordering.Less }
+        if a.note > b.note { return Ordering.Greater }
+        Ordering.Equal
+    })
+    if out.len() > SIM_MAX_RESULTS { out.truncate(SIM_MAX_RESULTS) }
+    out
 }
