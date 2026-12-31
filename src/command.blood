@@ -5,6 +5,7 @@ namespace membox
 // and std.json.Writer structured JSON presentation beneath CLI and stdio MCP.
 // ---------------------------------------------------------------------------
 
+priv const MEMBOX_VERSION: str = "0.1.0"
 priv const BRIEF_MIN_BYTES: u64 = 512
 priv const BRIEF_MAX_BYTES: u64 = 8192
 priv const BRIEF_MIN_ITEMS: u64 = 1

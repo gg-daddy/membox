@@ -1,10 +1,50 @@
 # membox
 
+English | [简体中文](README.zh-CN.md)
+
 One brain for all your coding agents — zero setup, zero bloat, zero stale junk.
 
 `membox` is a single-binary local shared memory CLI and stdio MCP server for coding agents, written in Blood. OpenCode, Pi, Claude Code, Codex and Cursor read and write the same local memory.
 
-Status: v0.1. See [PRD.md](PRD.md) for the full product definition.
+Status: v0.1 (MIT License). See [CHANGELOG.md](CHANGELOG.md), [PRD.md](PRD.md), and [docs/adr/](docs/adr/).
+
+## Install
+
+Prebuilt binaries are published for macOS Apple Silicon (`macos-arm64`), Linux `x86_64` (`glibc 2.35+`, generic CPU baseline), and Linux `arm64` (`glibc 2.35+`).
+
+### 1. macOS (Homebrew)
+
+```sh
+brew install gg-daddy/tap/membox
+```
+
+### 2. Omarchy / Arch Linux (AUR)
+
+```sh
+yay -S membox-bin
+# or
+paru -S membox-bin
+```
+
+### 3. macOS & Linux installer script
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gg-daddy/membox/main/scripts/install.sh | sh
+```
+
+The installer detects your OS and architecture, verifies the archive against `SHA256SUMS.txt`, and installs atomically into `~/.local/bin/membox` without root privileges.
+
+### 4. Build from source
+
+Requires Blood v0.0.27 (see [Build](#build) below):
+
+```sh
+just install
+# or
+blood build -o ~/.local/bin/membox
+```
+
+> Note: Intel macOS (`macos-x86_64`) has no prebuilt binary because Blood v0.0.27 does not ship a `macos-x86_64` toolchain; see [ADR-0007](docs/adr/0007-release-and-distribution.md). Apple Developer ID notarization is deferred past v0.1 (`brew` and `curl | sh` do not add browser quarantine; for manual browser downloads, run `xattr -d com.apple.quarantine <path>`).
 
 ## The first 60 seconds
 
@@ -203,4 +243,15 @@ The 10k fixture has 7000 active memories (3000 two-row topic chains + 4000 loose
 - Symmetry folding is not useful here: folded cap-2 takes the same wall time as exact exploration, and cap-3 hits the 32,768 concrete-state limit (`Unknown / BudgetExceeded`).
 - `deadlock: true` is vacuous in this model because `Read` is always legal; at cap 3, 16,064 of 99,857 states have no mutating action (all rows terminal and table full).
 - `verify` must be a test-only dependency; the pure core cannot import it in non-test files, so core transitions live in a normal module and `impl verify.Model` lives in `*_tests.blood`. `blood test` defaults to a 30 s per-test timeout, so the 4-memory walk needs an explicit `--timeout`.
+
+## Documentation & Design Background
+
+- [PRD.md](PRD.md) -- full product definition and acceptance gates.
+- [GLOSSARY.md](GLOSSARY.md) -- canonical domain vocabulary.
+- [docs/adr/](docs/adr/) -- architecture decision records (`0001` through `0007`, including release and distribution).
+- [CHANGELOG.md](CHANGELOG.md) -- release notes.
+
+## License
+
+Licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 Scott Chen`).
 

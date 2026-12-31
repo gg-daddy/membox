@@ -162,6 +162,81 @@ for p in idiom_files:
         if typed_for_re.search(line):
             errors.append(f"typed for-loop binder in {p}:{lineno}: {line.strip()}")
 
+pkg_path = pathlib.Path("package.blood")
+if not pkg_path.exists():
+    errors.append("missing package.blood")
+else:
+    pkg_no_comments = strip_blood_comments_and_strings(
+        pkg_path.read_text(encoding="utf-8", errors="replace"), strip_strings=False
+    )
+    pkg_versions = re.findall(r'\bversion\s*:\s*"([^"]+)"', pkg_no_comments)
+    if len(pkg_versions) != 1:
+        errors.append(f"expected single version in package.blood, got {pkg_versions!r}")
+    else:
+        pkg_version = pkg_versions[0]
+        const_def_re = re.compile(r"\bconst\s+MEMBOX_VERSION\b")
+        exact_def_re = re.compile(
+            r'^\s*priv\s+const\s+MEMBOX_VERSION\s*:\s*str\s*=\s*"([^"]+)"\s*$',
+            re.MULTILINE,
+        )
+        cmd_path = pathlib.Path("src/command.blood")
+        if not cmd_path.exists():
+            errors.append("missing src/command.blood")
+        else:
+            cmd_raw = cmd_path.read_text(encoding="utf-8", errors="replace")
+            cmd_no_comments = strip_blood_comments_and_strings(cmd_raw, strip_strings=False)
+            cmd_versions = exact_def_re.findall(cmd_no_comments)
+            if cmd_versions != [pkg_version]:
+                errors.append(
+                    f"src/command.blood must define priv const MEMBOX_VERSION: str = \"{pkg_version}\" once, got {cmd_versions!r}"
+                )
+        for p in sorted(pathlib.Path("src").glob("*.blood")):
+            code = strip_blood_comments_and_strings(
+                p.read_text(encoding="utf-8", errors="replace"), strip_strings=True
+            )
+            hits = len(const_def_re.findall(code))
+            if p == cmd_path:
+                if hits != 1:
+                    errors.append(f"src/command.blood expected 1 MEMBOX_VERSION definition, found {hits}")
+            elif hits > 0:
+                errors.append(f"duplicate MEMBOX_VERSION definition in {p}")
+        mcp_path = pathlib.Path("src/mcp_server.blood")
+        if not mcp_path.exists():
+            errors.append("missing src/mcp_server.blood")
+        else:
+            mcp_no_comments = strip_blood_comments_and_strings(
+                mcp_path.read_text(encoding="utf-8", errors="replace"), strip_strings=False
+            )
+            cfg_calls: list[str] = []
+            for m in re.finditer(
+                r'\bmcp\.Session\.Config\.new\s*\(\s*"membox"\s*,\s*',
+                mcp_no_comments,
+            ):
+                pos = m.end()
+                depth = 1
+                while pos < len(mcp_no_comments) and depth > 0:
+                    ch = mcp_no_comments[pos]
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                    pos += 1
+                if depth == 0:
+                    cfg_calls.append(mcp_no_comments[m.end() : pos - 1].strip())
+                else:
+                    errors.append(
+                        'src/mcp_server.blood has unclosed mcp.Session.Config.new("membox", ...)'
+                    )
+            if not cfg_calls:
+                errors.append(
+                    'src/mcp_server.blood missing mcp.Session.Config.new("membox", MEMBOX_VERSION)'
+                )
+            for arg in cfg_calls:
+                if not re.fullmatch(r"MEMBOX_VERSION(?:\.clone\(\))?", arg):
+                    errors.append(
+                        f'src/mcp_server.blood must pass MEMBOX_VERSION to mcp.Session.Config.new("membox", ...), got {arg!r}'
+                    )
+
 if os.environ.get("ALLOW_HOLDOUT_COMMIT") != "1":
     git_cmd = (
         ["git", "diff", "--cached", "--name-only", "--", "tests/holdout"]
@@ -179,7 +254,7 @@ if errors:
         print(f"check failed: {err}", file=sys.stderr)
     sys.exit(1)
 
-print("ok: static checks (ASCII, FFI, holdout, Blood idioms)")
+print("ok: static checks (ASCII, FFI, holdout, Blood idioms, version parity)")
 PY
 
 if [ "$mode" = "--staged" ] && command -v gitleaks >/dev/null 2>&1; then

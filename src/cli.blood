@@ -1,7 +1,5 @@
 namespace membox
 
-priv const MEMBOX_VERSION: str = "0.1.0"
-
 priv struct BadArg {
     pub msg: str
 }
