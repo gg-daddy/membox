@@ -44,9 +44,32 @@ priv struct AgentPlan {
     markers: Vec<str>,
 }
 
-priv struct AgentStatus {
+@derive(Copy)
+priv enum ConfigStatus {
+    NotInstalled,
+    WouldConnect,
+    Connected,
+    AlreadyConnected,
+    SkippedError,
+    WriteFailed,
+}
+
+@derive(Copy)
+priv enum InstructionStatus {
+    NotRun,
+    WouldAdd,
+    Added,
+    AlreadyPresent,
+    MagpieManaged,
+    SkippedError,
+    WriteFailed,
+}
+
+priv struct ConnectAgentOutcome {
     plan: AgentPlan,
     installed: bool,
+    config_status: ConfigStatus,
+    instruction_status: InstructionStatus,
 }
 
 @derive(Copy)
@@ -54,11 +77,6 @@ priv struct ConnectOptions {
     dry_run: bool,
     assume_yes: bool,
     json: bool,
-}
-
-priv struct StepResult {
-    ok: bool,
-    status: str,
 }
 
 priv struct Answer {
@@ -77,6 +95,29 @@ priv struct IoOutcome {
     message: str,
 }
 
+@derive(Copy)
+priv enum InstructionSkip {
+    MagpieManaged,
+}
+
+priv enum FilePlan<R> {
+    Write(str),
+    Unchanged,
+    Skip(R),
+}
+
+priv enum BackedUpWrite<R> {
+    Unchanged { path: str },
+    SkippedByPlan { path: str, reason: R },
+    WouldWrite { path: str, backup: str, existed: bool },
+    Written { path: str, backup: str, existed: bool },
+    ResolveFailed { message: str },
+    ReadFailed { path: str, message: str },
+    BackupFailed { path: str, backup: str, message: str },
+    ParentFailed { parent: str, message: str },
+    WriteFailed { path: str, message: str },
+}
+
 priv enum ConnectError {
     JsonParse(str),
     JsonShape(str),
@@ -92,44 +133,33 @@ priv fn connect_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     let parsed = parse_connect_args(args)
     if parsed.is_none() {
         if connect_has_json_flag(args) {
-            say("{\"ok\":false,\"command\":\"connect\",\"error\":{\"code\":\"usage\",\"message\":${connect_json_quote(CONNECT_USAGE)}}}")
+            emit_connect_error_json("usage", CONNECT_USAGE)
         } else {
             std.sys.Stdio.eprintln(CONNECT_USAGE)
         }
         return 2
     }
     let .Some(o) = parsed else { return 2 }
-    let statuses = collect_agents()
-    let found: u64 = 0
-    for s in statuses {
-        if s.installed {
-            found += 1
-        }
-    }
+    let outcomes = collect_agents()
+    let found: u64 = count_installed(outcomes)
     if o.json && !o.dry_run && !o.assume_yes && found > 0 {
-        say("{\"ok\":false,\"command\":\"connect\",\"error\":{\"code\":\"usage\",\"message\":\"connect --json requires --yes or --dry-run\"}}")
+        emit_connect_error_json("usage", "connect --json requires --yes or --dry-run")
         return 2
     }
     say_human(o, "membox connect")
     say_human(o, "")
     say_human(o, "Found ${found} coding agent(s):")
-    for s in statuses {
-        if s.installed {
-            say_human(o, "  [x] ${pad(s.plan.name, NAME_WIDTH)} ${s.plan.config}")
+    for item in outcomes {
+        if item.installed {
+            say_human(o, "  [x] ${pad(item.plan.name, NAME_WIDTH)} ${item.plan.config}")
         } else {
-            say_human(o, "  [ ] ${pad(s.plan.name, NAME_WIDTH)} not installed")
+            say_human(o, "  [ ] ${pad(item.plan.name, NAME_WIDTH)} not installed")
         }
     }
     say_human(o, "")
     if found == 0 {
         if o.json {
-            let empty_cfg: Vec<str> = []
-            let empty_inst: Vec<str> = []
-            for _i in 0..statuses.len() {
-                empty_cfg.push("not_installed")
-                empty_inst.push("skipped")
-            }
-            emit_connect_json(o.dry_run, 0, statuses, empty_cfg, empty_inst, false)
+            emit_connect_json(o.dry_run, 0, outcomes, false)
             return 0
         }
         say("No supported coding agents found. Nothing to do.")
@@ -147,75 +177,40 @@ priv fn connect_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         say_human(o, "Nothing to do.")
         return 0
     }
-    let failed: bool = false
-    let config_succeeded: u64 = 0
-    let cfg_statuses: Vec<str> = []
-    let cfg_oks: Vec<bool> = []
-    for s in statuses {
-        if s.installed {
-            let res = config_step(s.plan, o)
-            cfg_statuses.push(res.status)
-            cfg_oks.push(res.ok)
-            if res.ok {
-                config_succeeded += 1
-            } else {
-                failed = true
-            }
-        } else {
-            cfg_statuses.push("not_installed")
-            cfg_oks.push(false)
+    for item in mut outcomes {
+        if item.installed {
+            let st = config_step(item.plan, o)
+            item.config_status = st
         }
     }
-    let inst_statuses: Vec<str> = []
-    if config_succeeded > 0 {
+    if count_config_succeeded(outcomes) > 0 {
         say_human(o, "")
+        let run_instructions: bool = true
         if o.dry_run {
             say_human(o, "  would add: ${INSTRUCTION_LINE}")
-            for i in 0..statuses.len() {
-                if statuses[i].installed && cfg_oks[i] {
-                    let res = instruction_step(statuses[i].plan, o)
-                    inst_statuses.push(res.status)
-                    if !res.ok {
-                        failed = true
-                    }
-                } else {
-                    inst_statuses.push("skipped")
-                }
-            }
         } else {
-            let add_line: bool = true
             if !o.assume_yes {
                 let a2 = ask(move rest, "Add this line to each agent's instruction file (AGENTS.md / CLAUDE.md / Cursor rule)? [Y/n] ")
-                add_line = a2.yes
+                run_instructions = a2.yes
                 rest = a2.rest
             }
-            if add_line {
+            if run_instructions {
                 say_human(o, "  ${INSTRUCTION_LINE}")
-                for i in 0..statuses.len() {
-                    if statuses[i].installed && cfg_oks[i] {
-                        let res = instruction_step(statuses[i].plan, o)
-                        inst_statuses.push(res.status)
-                        if !res.ok {
-                            failed = true
-                        }
-                    } else {
-                        inst_statuses.push("skipped")
-                    }
-                }
-            } else {
-                for _i in 0..statuses.len() {
-                    inst_statuses.push("skipped")
-                }
             }
         }
-    } else {
-        for _i in 0..statuses.len() {
-            inst_statuses.push("skipped")
+        if run_instructions {
+            for item in mut outcomes {
+                if item.installed && config_status_succeeded(item.config_status) {
+                    let ist = instruction_step(item.plan, o)
+                    item.instruction_status = ist
+                }
+            }
         }
     }
     let _ = rest
+    let failed: bool = any_outcome_failed(outcomes)
     if o.json {
-        emit_connect_json(o.dry_run, found, statuses, cfg_statuses, inst_statuses, failed)
+        emit_connect_json(o.dry_run, found, outcomes, failed)
         if failed {
             return 1
         }
@@ -228,6 +223,78 @@ priv fn connect_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     }
     say("Done. Start any agent in a project and it will open with your brief.")
     0
+}
+
+priv fn config_status_str(s: ConfigStatus) -> str {
+    match s {
+        ConfigStatus.NotInstalled => "not_installed",
+        ConfigStatus.WouldConnect => "would_connect",
+        ConfigStatus.Connected => "connected",
+        ConfigStatus.AlreadyConnected => "already_connected",
+        ConfigStatus.SkippedError => "skipped",
+        ConfigStatus.WriteFailed => "failed",
+    }
+}
+
+priv fn config_status_succeeded(s: ConfigStatus) -> bool {
+    match s {
+        ConfigStatus.WouldConnect | ConfigStatus.Connected | ConfigStatus.AlreadyConnected => true,
+        ConfigStatus.NotInstalled | ConfigStatus.SkippedError | ConfigStatus.WriteFailed => false,
+    }
+}
+
+priv fn config_status_failed(s: ConfigStatus) -> bool {
+    match s {
+        ConfigStatus.SkippedError | ConfigStatus.WriteFailed => true,
+        ConfigStatus.NotInstalled | ConfigStatus.WouldConnect | ConfigStatus.Connected | ConfigStatus.AlreadyConnected => false,
+    }
+}
+
+priv fn instruction_status_str(s: InstructionStatus) -> str {
+    match s {
+        InstructionStatus.NotRun | InstructionStatus.SkippedError => "skipped",
+        InstructionStatus.WouldAdd => "would_add",
+        InstructionStatus.Added => "added",
+        InstructionStatus.AlreadyPresent => "already_present",
+        InstructionStatus.MagpieManaged => "magpie_managed",
+        InstructionStatus.WriteFailed => "failed",
+    }
+}
+
+priv fn instruction_status_failed(s: InstructionStatus) -> bool {
+    match s {
+        InstructionStatus.SkippedError | InstructionStatus.WriteFailed => true,
+        InstructionStatus.NotRun | InstructionStatus.WouldAdd | InstructionStatus.Added | InstructionStatus.AlreadyPresent | InstructionStatus.MagpieManaged => false,
+    }
+}
+
+priv fn count_installed(outcomes: [ConnectAgentOutcome]) -> u64 {
+    let found: u64 = 0
+    for item in outcomes {
+        if item.installed {
+            found += 1
+        }
+    }
+    found
+}
+
+priv fn count_config_succeeded(outcomes: [ConnectAgentOutcome]) -> u64 {
+    let count: u64 = 0
+    for item in outcomes {
+        if config_status_succeeded(item.config_status) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn any_outcome_failed(outcomes: [ConnectAgentOutcome]) -> bool {
+    for item in outcomes {
+        if config_status_failed(item.config_status) || instruction_status_failed(item.instruction_status) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn parse_connect_args(args: Vec<str>) -> Option<ConnectOptions> {
@@ -255,54 +322,77 @@ priv fn connect_has_json_flag(args: Vec<str>) -> bool {
     false
 }
 
+priv fn emit_connect_error_json(code: str, message: str) needs { std.sys.Stdio } {
+    let w = std.json.Writer.new()
+    w.object { ow =>
+        ow.field_bool("ok", false)
+        ow.field_str("command", "connect")
+        ow.field_object("error") { ew =>
+            ew.field_str("code", code)
+            ew.field_str("message", message)
+        }
+    }
+    say(w.finish())
+}
+
 priv fn emit_connect_json(
     dry_run: bool,
     found: u64,
-    statuses: Vec<AgentStatus>,
-    cfg_statuses: Vec<str>,
-    inst_statuses: Vec<str>,
+    outcomes: [ConnectAgentOutcome],
     failed: bool,
 ) needs { std.sys.Stdio } {
-    let agents_json: str = "["
-    for i in 0..statuses.len() {
-        if i > 0 {
-            agents_json.push(",")
+    let w = std.json.Writer.new()
+    w.object { root =>
+        root.field_bool("ok", !failed)
+        root.field_str("command", "connect")
+        if failed {
+            root.field_object("error") { ew =>
+                ew.field_str("code", "connect_failed")
+                ew.field_str("message", "at least one agent was left untouched")
+            }
         }
-        let s = statuses[i]
-        let cs: str = cfg_statuses.get_cloned(i) ?? "skipped"
-        let is_st: str = inst_statuses.get_cloned(i) ?? "skipped"
-        agents_json.push("{\"name\":${connect_json_quote(s.plan.name)},\"slug\":${connect_json_quote(s.plan.slug)},\"installed\":${s.installed},\"config\":${connect_json_quote(s.plan.config)},\"status\":${connect_json_quote(cs)},\"instruction\":${connect_json_quote(s.plan.instruction)},\"instruction_status\":${connect_json_quote(is_st)}}")
+        root.field_object("data") { dw =>
+            dw.field_bool("dry_run", dry_run)
+            dw.field_u64("found", found)
+            dw.field_array("agents") { aw =>
+                for item in outcomes {
+                    aw.object { ow =>
+                        ow.field_str("name", item.plan.name)
+                        ow.field_str("slug", item.plan.slug)
+                        ow.field_bool("installed", item.installed)
+                        ow.field_str("config", item.plan.config)
+                        ow.field_str("status", config_status_str(item.config_status))
+                        ow.field_str("instruction", item.plan.instruction)
+                        ow.field_str("instruction_status", instruction_status_str(item.instruction_status))
+                    }
+                }
+            }
+        }
     }
-    agents_json.push("]")
-    let data_json: str = "{\"dry_run\":${dry_run},\"found\":${found},\"agents\":${agents_json}}"
-    if failed {
-        say("{\"ok\":false,\"command\":\"connect\",\"error\":{\"code\":\"connect_failed\",\"message\":\"at least one agent was left untouched\"},\"data\":${data_json}}")
-    } else {
-        say("{\"ok\":true,\"command\":\"connect\",\"data\":${data_json}}")
-    }
+    say(w.finish())
 }
 
 // ---------------------------------------------------------------------------
 // Agent discovery
 // ---------------------------------------------------------------------------
 
-priv fn collect_agents() -> Vec<AgentStatus> needs { std.sys.Fs, std.sys.Env } {
-    let out: Vec<AgentStatus> = []
-    let opencode = opencode_plan()
-    let opencode_seen: bool = is_installed(opencode)
-    out.push(AgentStatus { plan: opencode, installed: opencode_seen })
-    let pi = pi_plan()
-    let pi_seen: bool = is_installed(pi)
-    out.push(AgentStatus { plan: pi, installed: pi_seen })
-    let claude = claude_plan()
-    let claude_seen: bool = is_installed(claude)
-    out.push(AgentStatus { plan: claude, installed: claude_seen })
-    let codex = codex_plan()
-    let codex_seen: bool = is_installed(codex)
-    out.push(AgentStatus { plan: codex, installed: codex_seen })
-    let cursor = cursor_plan()
-    let cursor_seen: bool = is_installed(cursor)
-    out.push(AgentStatus { plan: cursor, installed: cursor_seen })
+priv fn new_agent_outcome(move plan: AgentPlan) -> ConnectAgentOutcome needs { std.sys.Fs, std.sys.Env } {
+    let installed: bool = is_installed(plan)
+    ConnectAgentOutcome {
+        plan: plan,
+        installed: installed,
+        config_status: .NotInstalled,
+        instruction_status: .NotRun,
+    }
+}
+
+priv fn collect_agents() -> Vec<ConnectAgentOutcome> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<ConnectAgentOutcome> = []
+    out.push(new_agent_outcome(move opencode_plan()))
+    out.push(new_agent_outcome(move pi_plan()))
+    out.push(new_agent_outcome(move claude_plan()))
+    out.push(new_agent_outcome(move codex_plan()))
+    out.push(new_agent_outcome(move cursor_plan()))
     out
 }
 
@@ -669,109 +759,187 @@ priv fn backup_stamp() -> str needs { std.sys.Clock, std.sys.Stdio } {
     std.time.format_civil(dt, "%Y%m%d-%H%M%S")
 }
 
+// Shared ADR-0005 safe-write choreography for both agent config and instruction files:
+// symlink resolution -> existing read -> pure edit & unchanged short-circuit -> local-clock
+// `.membox-bak.<YYYYMMDD-HHMMSS>` stamp -> `dry_run` short-circuit -> `FailIfExists` +
+// mode-preserving backup (or parent dir creation) -> mode-preserving `Fs.write`.
+priv fn mutate_backed_up_file<R>(
+    target: str,
+    dry_run: bool,
+    plan_edit: (str, bool) -> FilePlan<R>,
+) -> BackedUpWrite<R> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let resolved = connect_resolve_target(target)
+    if !resolved.ok {
+        return .ResolveFailed { message: resolved.message }
+    }
+    let path: str = resolved.text
+    let existed: bool = path_exists(path)
+    let current: str = ""
+    if existed {
+        let rd = read_text_file(path)
+        if !rd.ok {
+            return .ReadFailed { path: path, message: rd.message }
+        }
+        current = rd.text
+    }
+    match plan_edit(current, existed) {
+        FilePlan.Unchanged => .Unchanged { path: path },
+        FilePlan.Skip(reason) => .SkippedByPlan { path: path, reason: reason },
+        FilePlan.Write(next) => {
+            if existed && next == current {
+                return .Unchanged { path: path }
+            }
+            let stamp: str = backup_stamp()
+            let bak: str = "${path}${BACKUP_TAG}${stamp}"
+            if dry_run {
+                return .WouldWrite { path: path, backup: bak, existed: existed }
+            }
+            if existed {
+                let made = make_backup(path, stamp)
+                if !made.ok {
+                    return .BackupFailed { path: path, backup: bak, message: made.message }
+                }
+            } else {
+                let parent = ensure_parent(path)
+                if !parent.ok {
+                    return .ParentFailed { parent: parent_of(path), message: parent.message }
+                }
+            }
+            let wrote = write_text_file(path, next)
+            if !wrote.ok {
+                return .WriteFailed { path: path, message: wrote.message }
+            }
+            .Written { path: path, backup: bak, existed: existed }
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Config step
 // ---------------------------------------------------------------------------
 
-priv fn config_step(plan: AgentPlan, o: ConnectOptions) -> StepResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn plan_config_edit(plan: AgentPlan, src: str, existed: bool) -> FilePlan<ConnectError> {
+    let computed: Result<TextEdit, ConnectError> = try compute_edit(plan, src, existed)
+    match computed {
+        Result.Err(err) => .Skip(err),
+        Result.Ok(edit) => {
+            if !edit.changed {
+                .Unchanged
+            } else {
+                .Write(edit.text)
+            }
+        },
+    }
+}
+
+priv fn config_step(plan: AgentPlan, o: ConnectOptions) -> ConfigStatus needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let label: str = pad(plan.name, NAME_WIDTH)
-    let resolved = connect_resolve_target(plan.config)
-    if !resolved.ok {
-        say_human(o, "  ${label} skipped: ${resolved.message}")
-        return StepResult { ok: false, status: "skipped" }
+    let outcome = mutate_backed_up_file(plan.config, o.dry_run) { src, existed =>
+        plan_config_edit(plan, src, existed)
     }
-    let path: str = resolved.text
-    let existing: bool = path_exists(path)
-    let src: str = ""
-    if existing {
-        let rd = read_text_file(path)
-        if !rd.ok {
-            say_human(o, "  ${label} skipped: cannot read ${path} (${rd.message})")
-            return StepResult { ok: false, status: "skipped" }
-        }
-        src = rd.text
-    }
-    let computed: Option<TextEdit> = try {
-        .Some(compute_edit(plan, src, existing)?)
-    } catch {
-        ConnectError.JsonParse(m) => {
-            say_human(o, "  ${label} skipped: ${path} is not strict JSON (${m}); leaving it untouched")
-            .None
+    match outcome {
+        BackedUpWrite.ResolveFailed { message } => {
+            say_human(o, "  ${label} skipped: ${message}")
+            .SkippedError
         },
-        ConnectError.JsonShape(m) => {
-            say_human(o, "  ${label} skipped: ${path} has an unexpected shape (${m}); leaving it untouched")
-            .None
+        BackedUpWrite.ReadFailed { path, message } => {
+            say_human(o, "  ${label} skipped: cannot read ${path} (${message})")
+            .SkippedError
         },
-        ConnectError.Toml(m) => {
-            say_human(o, "  ${label} skipped: cannot edit ${path} (${m}); leaving it untouched")
-            .None
+        BackedUpWrite.SkippedByPlan { path, reason } => {
+            match reason {
+                ConnectError.JsonParse(m) => {
+                    say_human(o, "  ${label} skipped: ${path} is not strict JSON (${m}); leaving it untouched")
+                },
+                ConnectError.JsonShape(m) => {
+                    say_human(o, "  ${label} skipped: ${path} has an unexpected shape (${m}); leaving it untouched")
+                },
+                ConnectError.Toml(m) => {
+                    say_human(o, "  ${label} skipped: cannot edit ${path} (${m}); leaving it untouched")
+                },
+            }
+            .SkippedError
+        },
+        BackedUpWrite.Unchanged { path } => {
+            say_human(o, "  ${label} already connected (${path})")
+            .AlreadyConnected
+        },
+        BackedUpWrite.WouldWrite { path, backup, existed } => {
+            if existed {
+                say_human(o, "  ${label} would back up ${path} to ${backup} and register membox")
+            } else {
+                say_human(o, "  ${label} would create ${path} (no backup)")
+            }
+            say_human(o, "      ${entry_snippet(plan)}")
+            .WouldConnect
+        },
+        BackedUpWrite.BackupFailed { path, backup, message } => {
+            say_human(o, "  ${label} skipped: cannot back up ${path} to ${backup} (${message}); leaving it untouched")
+            .SkippedError
+        },
+        BackedUpWrite.ParentFailed { parent, message } => {
+            say_human(o, "  ${label} skipped: cannot create ${parent} (${message})")
+            .SkippedError
+        },
+        BackedUpWrite.WriteFailed { path, message } => {
+            say_human(o, "  ${label} failed: cannot write ${path} (${message})")
+            .WriteFailed
+        },
+        BackedUpWrite.Written { path, backup, existed } => {
+            if existed {
+                say_human(o, "  ${label} backed up to ${backup}   connected")
+            } else {
+                say_human(o, "  ${label} created ${path}   connected")
+            }
+            if plan.kind is .Cursor {
+                say_human(o, "      ${CURSOR_HINT}")
+            }
+            .Connected
         },
     }
-    if computed.is_none() {
-        return StepResult { ok: false, status: "skipped" }
-    }
-    let .Some(edit) = computed else { return StepResult { ok: false, status: "skipped" } }
-    if !edit.changed {
-        say_human(o, "  ${label} already connected (${path})")
-        return StepResult { ok: true, status: "already_connected" }
-    }
-    let stamp: str = backup_stamp()
-    let bak: str = "${path}${BACKUP_TAG}${stamp}"
-    if o.dry_run {
-        if existing {
-            say_human(o, "  ${label} would back up ${path} to ${bak} and register membox")
-        } else {
-            say_human(o, "  ${label} would create ${path} (no backup)")
-        }
-        say_human(o, "      ${entry_snippet(plan)}")
-        return StepResult { ok: true, status: "would_connect" }
-    }
-    if existing {
-        let made = make_backup(path, stamp)
-        if !made.ok {
-            say_human(o, "  ${label} skipped: cannot back up ${path} to ${bak} (${made.message}); leaving it untouched")
-            return StepResult { ok: false, status: "skipped" }
-        }
-    } else {
-        let parent = ensure_parent(path)
-        if !parent.ok {
-            say_human(o, "  ${label} skipped: cannot create ${parent_of(path)} (${parent.message})")
-            return StepResult { ok: false, status: "skipped" }
-        }
-    }
-    let wrote = write_text_file(path, edit.text)
-    if !wrote.ok {
-        say_human(o, "  ${label} failed: cannot write ${path} (${wrote.message})")
-        return StepResult { ok: false, status: "failed" }
-    }
-    if existing {
-        say_human(o, "  ${label} backed up to ${bak}   connected")
-    } else {
-        say_human(o, "  ${label} created ${path}   connected")
-    }
-    if plan.kind is .Cursor {
-        say_human(o, "      ${CURSOR_HINT}")
-    }
-    StepResult { ok: true, status: "connected" }
 }
 
 priv fn compute_edit(plan: AgentPlan, src: str, existing: bool) -> TextEdit fails { ConnectError } {
-    let entry: str = entry_json(plan.shape, plan.slug)
     if plan.toml {
         return toml_apply(src, plan.slug)?
     }
     if !existing {
-        return json_new_document(plan.keys, SERVER_KEY, entry)?
+        return json_new_document(plan.keys, SERVER_KEY, plan.shape, plan.slug)?
     }
-    json_apply(src, plan.keys, SERVER_KEY, entry, plan.shape, plan.slug)?
+    json_apply(src, plan.keys, SERVER_KEY, plan.shape, plan.slug)?
+}
+
+priv fn write_entry_object(mut w: std.json.Writer, shape: EntryShape, slug: str) {
+    w.object { ow =>
+        match shape {
+            EntryShape.Local => {
+                ow.field_str("type", "local")
+                ow.field_array("command") { aw =>
+                    aw.str("membox")
+                    aw.str("mcp")
+                }
+                ow.field_object("environment") { ew =>
+                    ew.field_str("MEMBOX_AGENT", slug)
+                }
+            },
+            EntryShape.Stdio => {
+                ow.field_str("type", "stdio")
+                ow.field_str("command", "membox")
+                ow.field_array("args") { aw =>
+                    aw.str("mcp")
+                }
+                ow.field_object("env") { ew =>
+                    ew.field_str("MEMBOX_AGENT", slug)
+                }
+            },
+        }
+    }
 }
 
 priv fn entry_json(shape: EntryShape, slug: str) -> str {
-    let agent: str = connect_json_quote(slug)
-    match shape {
-        EntryShape.Local => "{\"type\":\"local\",\"command\":[\"membox\",\"mcp\"],\"environment\":{\"MEMBOX_AGENT\":${agent}}}",
-        EntryShape.Stdio => "{\"type\":\"stdio\",\"command\":\"membox\",\"args\":[\"mcp\"],\"env\":{\"MEMBOX_AGENT\":${agent}}}",
-    }
+    let w = std.json.Writer.new()
+    write_entry_object(mut w, shape, slug)
+    w.finish()
 }
 
 priv fn entry_snippet(plan: AgentPlan) -> str {
@@ -797,8 +965,8 @@ priv fn json_parse_error(src: str) -> Option<str> {
     r
 }
 
-priv fn json_new_document(keys: Vec<str>, name: str, entry: str) -> TextEdit fails { ConnectError } {
-    let compact: str = json_wrap(keys, 0, name, entry)
+priv fn json_new_document(keys: Vec<str>, name: str, shape: EntryShape, slug: str) -> TextEdit fails { ConnectError } {
+    let compact: str = json_wrap(keys, 0, name, shape, slug)
     let pretty: str = try {
         std.json.format_pretty(compact)?
     } catch {
@@ -808,18 +976,22 @@ priv fn json_new_document(keys: Vec<str>, name: str, entry: str) -> TextEdit fai
 }
 
 // Wraps `{"<name>": <entry>}` in one object per key from `keys[from..]`, outermost first.
-priv fn json_wrap(keys: Vec<str>, from: u64, name: str, entry: str) -> str {
-    let inner: str = "{${connect_json_quote(name)}:${entry}}"
-    let i: u64 = keys.len()
-    loop {
-        if i <= from {
-            break
-        }
-        i -= 1
-        let key: str = keys.get_cloned(i) ?? ""
-        inner = "{${connect_json_quote(key)}:${inner}}"
+priv fn json_wrap(keys: Vec<str>, from: u64, name: str, shape: EntryShape, slug: str) -> str {
+    let w = std.json.Writer.new()
+    let depth: u64 = 0
+    for i in from..keys.len() {
+        w.begin_object()
+        w.key(keys.get_cloned(i) ?? "")
+        depth += 1
     }
-    inner
+    w.begin_object()
+    w.key(name)
+    write_entry_object(mut w, shape, slug)
+    w.end_object()
+    for _i in 0..depth {
+        w.end_object()
+    }
+    w.finish()
 }
 
 priv fn child_cursor(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
@@ -843,7 +1015,7 @@ priv fn is_object(c: std.json.Cursor) -> bool {
 // Navigates `keys` (one or two levels) with unrolled steps: a loop that indexes a `Vec<str>`
 // while reassigning a cursor keeps two lenders alive at once, which the ownership checker
 // refuses.
-priv fn json_apply(src: str, keys: Vec<str>, name: str, entry: str, shape: EntryShape, slug: str) -> TextEdit fails { ConnectError } {
+priv fn json_apply(src: str, keys: Vec<str>, name: str, shape: EntryShape, slug: str) -> TextEdit fails { ConnectError } {
     let perr = json_parse_error(src)
     if perr.is_some() {
         fail ConnectError.JsonParse(perr.unwrap_or("invalid JSON"))
@@ -886,10 +1058,11 @@ priv fn json_apply(src: str, keys: Vec<str>, name: str, entry: str, shape: Entry
     }
     if missing < keys.len() {
         // The member being inserted is `keys[missing]`, so the value wraps only the deeper keys.
-        let value: str = json_wrap(keys, missing + 1, name, entry)
+        let value: str = json_wrap(keys, missing + 1, name, shape, slug)
         let missing_key: str = keys.get_cloned(missing) ?? ""
         return json_insert_member(src, container, missing_key, value)?
     }
+    let entry: str = entry_json(shape, slug)
     let existing = child_cursor(container, name)
     if existing.is_none() {
         return json_insert_member(src, container, name, entry)?
@@ -1107,63 +1280,69 @@ priv fn toml_apply(src: str, slug: str) -> TextEdit fails { ConnectError } {
 // Instruction line
 // ---------------------------------------------------------------------------
 
-priv fn instruction_step(plan: AgentPlan, o: ConnectOptions) -> StepResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let label: str = pad(plan.name, NAME_WIDTH)
-    let resolved = connect_resolve_target(plan.instruction)
-    if !resolved.ok {
-        say_human(o, "  ${label} instruction skipped: ${resolved.message}")
-        return StepResult { ok: false, status: "skipped" }
-    }
-    let path: str = resolved.text
-    let existing: bool = path_exists(path)
-    let content: str = ""
-    if existing {
-        let rd = read_text_file(path)
-        if !rd.ok {
-            say_human(o, "  ${label} instruction skipped: cannot read ${path} (${rd.message})")
-            return StepResult { ok: false, status: "skipped" }
-        }
-        content = rd.text
+priv fn plan_instruction_edit(plan: AgentPlan, content: str, existed: bool) -> FilePlan<InstructionSkip> {
+    if existed {
         if content.contains(INSTRUCTION_LINE) {
-            say_human(o, "  ${label} instruction line already present in ${path}")
-            return StepResult { ok: true, status: "already_present" }
+            return .Unchanged
         }
         if !(plan.kind is .Cursor) && content.contains(MAGPIE_MARKER) {
-            say_human(o, "  ${label} instruction skipped: ${path} is magpie-managed; add the line in magpie's Library")
-            return StepResult { ok: true, status: "magpie_managed" }
+            return .Skip(.MagpieManaged)
         }
     }
-    let text: str = instruction_text(plan, content, existing)
-    let stamp: str = backup_stamp()
-    let bak: str = "${path}${BACKUP_TAG}${stamp}"
-    if o.dry_run {
-        if existing {
-            say_human(o, "  ${label} would back up ${path} to ${bak} and add the instruction line")
-        } else {
-            say_human(o, "  ${label} would create ${path} with the instruction line")
-        }
-        return StepResult { ok: true, status: "would_add" }
+    .Write(instruction_text(plan, content, existed))
+}
+
+priv fn instruction_step(plan: AgentPlan, o: ConnectOptions) -> InstructionStatus needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let label: str = pad(plan.name, NAME_WIDTH)
+    let outcome = mutate_backed_up_file(plan.instruction, o.dry_run) { content, existed =>
+        plan_instruction_edit(plan, content, existed)
     }
-    if existing {
-        let made = make_backup(path, stamp)
-        if !made.ok {
-            say_human(o, "  ${label} instruction skipped: cannot back up ${path} to ${bak} (${made.message})")
-            return StepResult { ok: false, status: "skipped" }
-        }
-    } else {
-        let parent = ensure_parent(path)
-        if !parent.ok {
-            say_human(o, "  ${label} instruction skipped: cannot create ${parent_of(path)} (${parent.message})")
-            return StepResult { ok: false, status: "skipped" }
-        }
+    match outcome {
+        BackedUpWrite.ResolveFailed { message } => {
+            say_human(o, "  ${label} instruction skipped: ${message}")
+            .SkippedError
+        },
+        BackedUpWrite.ReadFailed { path, message } => {
+            say_human(o, "  ${label} instruction skipped: cannot read ${path} (${message})")
+            .SkippedError
+        },
+        BackedUpWrite.Unchanged { path } => {
+            say_human(o, "  ${label} instruction line already present in ${path}")
+            .AlreadyPresent
+        },
+        BackedUpWrite.SkippedByPlan { path, reason } => {
+            match reason {
+                InstructionSkip.MagpieManaged => {
+                    say_human(o, "  ${label} instruction skipped: ${path} is magpie-managed; add the line in magpie's Library")
+                },
+            }
+            .MagpieManaged
+        },
+        BackedUpWrite.WouldWrite { path, backup, existed } => {
+            if existed {
+                say_human(o, "  ${label} would back up ${path} to ${backup} and add the instruction line")
+            } else {
+                say_human(o, "  ${label} would create ${path} with the instruction line")
+            }
+            .WouldAdd
+        },
+        BackedUpWrite.BackupFailed { path, backup, message } => {
+            say_human(o, "  ${label} instruction skipped: cannot back up ${path} to ${backup} (${message})")
+            .SkippedError
+        },
+        BackedUpWrite.ParentFailed { parent, message } => {
+            say_human(o, "  ${label} instruction skipped: cannot create ${parent} (${message})")
+            .SkippedError
+        },
+        BackedUpWrite.WriteFailed { path, message } => {
+            say_human(o, "  ${label} instruction failed: cannot write ${path} (${message})")
+            .WriteFailed
+        },
+        BackedUpWrite.Written { path, .. } => {
+            say_human(o, "  ${label} instruction line added to ${path}")
+            .Added
+        },
     }
-    let wrote = write_text_file(path, text)
-    if !wrote.ok {
-        say_human(o, "  ${label} instruction failed: cannot write ${path} (${wrote.message})")
-        return StepResult { ok: false, status: "failed" }
-    }
-    say_human(o, "  ${label} instruction line added to ${path}")
-    StepResult { ok: true, status: "added" }
 }
 
 priv fn instruction_text(plan: AgentPlan, content: str, existing: bool) -> str {
