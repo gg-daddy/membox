@@ -20,32 +20,64 @@ priv fn t2_remember_input(seq: u64, scope: str, label: str, topic: Option<str>, 
     }
 }
 
-test "search: CJK bigrams, reconstruction and query terms" {
-    let phrase = t2_scalars_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
-    let b1 = t2_scalars_str([0x90E8u32, 0x7F72u32])
-    let b2 = t2_scalars_str([0x7F72u32, 0x5206u32])
-    let b3 = t2_scalars_str([0x5206u32, 0x652Fu32])
-    let duan = t2_scalars_str([0x7AEFu32])
-    let duankou = t2_scalars_str([0x7AEFu32, 0x53E3u32])
-    let shu = t2_scalars_str([0x7F72u32])
+test "search: recall indexes CJK bigrams, 1-char CJK runs, mixed tokens and final-Latin prefix" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        prepare_db_path("/db/t2_search.db")?
+        let db = open_for_write("/db/t2_search.db")?
+        defer bsqlite.Database.close(move db)
 
-    assert cjk_bigrams(phrase) == "${b1} ${b2} ${b3}"
-    assert cjk_bigrams(duan) == duan
-    assert cjk_bigrams("deploy${duankou}branch") == duankou
-    let toks = cjk_bigram_list(phrase)
-    assert toks.len() == 3
-    assert reconstruct_cjk_run(toks.view_of()) == phrase
-    let one_tok: Vec<str> = [duan.clone()]
-    assert reconstruct_cjk_run(one_tok.view_of()) == duan
-    let t = query_terms("deploy ${phrase}")
-    assert t.len() == 4
-    assert term_expr(t[0]) == "\"deploy\"*"
-    assert term_expr(t[1]) == "\"${b1}\""
-    assert term_expr(t[3]) == "\"${b3}\""
-    let single = query_terms(shu)
-    assert single.len() == 1
-    assert is_single_char_term(single[0])
-    assert !is_single_char_term(query_terms(b1)[0])
+        let phrase = t2_scalars_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
+        let b1 = t2_scalars_str([0x90E8u32, 0x7F72u32])
+        let b2 = t2_scalars_str([0x7F72u32, 0x5206u32])
+        let b3 = t2_scalars_str([0x5206u32, 0x652Fu32])
+        let shu = t2_scalars_str([0x7F72u32])
+        let duan = t2_scalars_str([0x7AEFu32])
+        let qian_duan_kou = t2_scalars_str([0x524Du32, 0x7AEFu32, 0x53E3u32])
+        let duankou = t2_scalars_str([0x7AEFu32, 0x53E3u32])
+
+        let _ = store_remember(mut db, t2_remember_input(1, "repo:a", "demo", .Some("release-flow"), "deployment ${phrase} pipeline", .None), 1000)?
+        let _ = store_remember(mut db, t2_remember_input(2, "repo:a", "demo", .None, "port ${duan} active", .None), 2000)?
+        let _ = store_remember(mut db, t2_remember_input(3, "repo:a", "demo", .None, "check ${qian_duan_kou} status", .None), 3000)?
+        let _ = store_remember(mut db, t2_remember_input(4, "repo:a", "demo", .None, "deploy${duankou}branch", .None), 4000)?
+        let _ = store_remember(mut db, t2_remember_input(5, "repo:a", "demo", .None, "deployment fallback", .None), 5000)?
+
+        // Interior and suffix CJK bigrams hit via FTS index.
+        let r_b2 = store_recall(mut db, b2, "repo:a", "all", 8)?
+        assert r_b2.len() == 1
+        assert r_b2[0].id == make_memory_id(1)
+        let r_b3 = store_recall(mut db, b3, "repo:a", "all", 8)?
+        assert r_b3.len() == 1
+        assert r_b3[0].id == make_memory_id(1)
+
+        // Single-char CJK: 1-char run is indexed in FTS (rank < 0), interior char hits via LIKE (rank == 0).
+        let r_duan = store_recall(mut db, duan, "repo:a", "all", 8)?
+        assert r_duan.len() == 3
+        assert r_duan[0].id == make_memory_id(2)
+        assert r_duan[0].rank < 0.0
+        let r_shu = store_recall(mut db, shu, "repo:a", "all", 8)?
+        assert r_shu.len() == 1
+        assert r_shu[0].id == make_memory_id(1)
+
+        // Glued mixed-script tokens recall both CJK bigram and surrounding Latin words.
+        let r_dk = store_recall(mut db, duankou, "repo:a", "all", 8)?
+        assert r_dk.len() == 2
+        let r_br = store_recall(mut db, "branch", "repo:a", "all", 8)?
+        assert r_br.len() == 1
+        assert r_br[0].id == make_memory_id(4)
+
+        // Final Latin term carries prefix `*` even when followed by CJK terms; non-final Latin term does not.
+        let r_pref = store_recall(mut db, "deploy ${b1}", "repo:a", "all", 8)?
+        assert r_pref.len() == 3
+        assert r_pref[0].id == make_memory_id(1)
+        let r_nonfinal = store_recall(mut db, "deploy999 nomatch", "repo:a", "all", 8)?
+        assert r_nonfinal.len() == 0
+        let r_exact_first = store_recall(mut db, "deploymen nomatch", "repo:a", "all", 8)?
+        assert r_exact_first.len() == 0
+
+        // Single ASCII character does not trigger CJK LIKE substring fallback.
+        let r_ascii_mid = store_recall(mut db, "l", "repo:a", "all", 8)?
+        assert r_ascii_mid.len() == 0
+    }
 }
 
 test "paths: default path precedence, topic normalization and origin labels" {

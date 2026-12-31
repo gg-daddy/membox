@@ -408,41 +408,127 @@ test "store: target resolution trims whitespace and case-folds topic targets" {
     }
 }
 
-test "search: similarity_ratio and hints strip sentence punctuation while keeping internal punctuation" {
-    let terms = distinct_terms("Deploy, release, branch, green, checks!", .None)
-    let ratio = similarity_ratio(terms.view_of(), "Deploy from release branch after green checks")
-    assert ratio == 1.0
-
-    let terms_inner = distinct_terms("See (v0.1): 'deploy-branch', [src/store.blood]!", .None)
-    assert similarity_ratio(terms_inner.view_of(), "see v0.1 deploy-branch src/store.blood") == 1.0
-
+test "search: similarity hints strip sentence punctuation, keep internal punctuation and enforce threshold" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = t3_open("/db/sim_punct.db")?
         defer bsqlite.Database.close(move db)
+
         let _ = store_remember(
             mut db,
             t3_input(1, "repo:a", "a", .Some("deploy-branch"), "Deploy from release branch after green checks", .None),
             1000,
         )?
-        let r = store_remember(
+        let r1 = store_remember(
             mut db,
             t3_input(2, "repo:a", "a", .None, "Deploy, release, branch, green, checks!", .None),
             2000,
         )?
-        assert r.similar_topics.len() >= 1
-        assert r.similar_topics[0].topic == .Some("deploy-branch")
+        assert r1.similar_topics.len() == 1
+        assert r1.similar_topics[0].topic == .Some("deploy-branch")
+        assert r1.similar_topics[0].similarity == 1.0
+
+        // Topic-bearing candidates sort ahead of topicless candidates even when both match.
+        let r_order = store_remember(
+            mut db,
+            t3_input(3, "repo:a", "a", .Some("release-branch"), "Deploy release branch green checks", .None),
+            2500,
+        )?
+        assert r_order.similar_topics.len() >= 2
+        assert r_order.similar_topics[0].topic == .Some("deploy-branch")
+
+        // Outer sentence punctuation is stripped while internal '.', '-', '/' stay intact.
+        let _ = store_remember(
+            mut db,
+            t3_input(4, "repo:a", "a", .Some("arch-paths"), "see v0.1 deploy-branch src/store.blood", .None),
+            3000,
+        )?
+        let r2 = store_remember(
+            mut db,
+            t3_input(5, "repo:a", "a", .None, "See (v0.1): 'deploy-branch', [src/store.blood]!", .None),
+            4000,
+        )?
+        let found_arch = false
+        for i in 0..r2.similar_topics.len() {
+            if r2.similar_topics[i].topic == .Some("arch-paths") {
+                found_arch = true
+                assert r2.similar_topics[i].similarity == 1.0
+            }
+        }
+        assert found_arch
+
+        // Exact-term similarity probing does not prefix-wildcard probe terms or return < 0.5 matches.
+        let r_miss = store_remember(
+            mut db,
+            t3_input(6, "repo:a", "a", .None, "dep rel", .None),
+            5000,
+        )?
+        assert r_miss.similar_topics.len() == 0
+
+        // Exact 0.5 threshold boundary (2/4 included, 1/4 excluded), topic-first ordering, and top-5 cap.
+        let _ = store_remember(mut db, t3_input(10, "repo:cap", "cap", .None, "alpha beta one two", .None), 6000)?
+        let _ = store_remember(mut db, t3_input(11, "repo:cap", "cap", .None, "alpha beta gamma three", .None), 6100)?
+        let _ = store_remember(mut db, t3_input(12, "repo:cap", "cap", .Some("t-half"), "alpha beta four five", .None), 6200)?
+        let _ = store_remember(mut db, t3_input(13, "repo:cap", "cap", .Some("t-full"), "alpha beta gamma delta", .None), 6300)?
+        let _ = store_remember(mut db, t3_input(14, "repo:cap", "cap", .None, "alpha beta six seven", .None), 6400)?
+        let _ = store_remember(mut db, t3_input(15, "repo:cap", "cap", .None, "alpha beta eight nine", .None), 6500)?
+        let _ = store_remember(mut db, t3_input(16, "repo:cap", "cap", .Some("t-quarter"), "alpha ten eleven twelve", .None), 6600)?
+        let r_cap = store_remember(
+            mut db,
+            t3_input(17, "repo:cap", "cap", .None, "alpha beta gamma delta", .None),
+            7000,
+        )?
+        assert r_cap.similar_topics.len() == 5
+        assert r_cap.similar_topics[0].topic == .Some("t-full")
+        assert r_cap.similar_topics[0].similarity == 1.0
+        assert r_cap.similar_topics[1].topic == .Some("t-half")
+        assert r_cap.similar_topics[1].similarity == 0.5
+        assert r_cap.similar_topics[2].topic is .None
+        assert r_cap.similar_topics[2].similarity == 0.75
+        for i in 0..r_cap.similar_topics.len() {
+            assert r_cap.similar_topics[i].topic != .Some("t-quarter")
+            assert r_cap.similar_topics[i].similarity >= 0.5
+        }
     }
 }
 
-test "search: fts_cjk_and_mixed_tokens preserves cjk_bigrams and separates script boundaries" {
-    let pre = t3_scalars_str([0x542Fu32, 0x52A8u32])
-    let mid = t3_scalars_str([0x670Du32, 0x52A1u32])
-    let suf = t3_scalars_str([0x7AEFu32, 0x53E3u32])
-    assert cjk_bigrams("deploy${suf}branch") == suf
-    let mixed = fts_cjk_and_mixed_tokens("${pre}Postgres${mid}5433${suf}")
-    assert mixed == "${pre} ${mid} ${suf} Postgres 5433"
-    assert fts_cjk_and_mixed_tokens("deploy${suf}branch") == "${suf} deploy branch"
-    assert fts_cjk_and_mixed_tokens(suf) == suf
+test "search: mixed CJK and Latin script boundaries support multi-term recall and similarity hints" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = t3_open("/db/search_mixed_sim.db")?
+        defer bsqlite.Database.close(move db)
+
+        let pre = t3_scalars_str([0x542Fu32, 0x52A8u32])
+        let mid = t3_scalars_str([0x670Du32, 0x52A1u32])
+        let suf = t3_scalars_str([0x7AEFu32, 0x53E3u32])
+
+        let _ = store_remember(
+            mut db,
+            t3_input(1, "repo:r", "r", .Some("pg-port"), "${pre}Postgres${mid}5433${suf}", .None),
+            1000,
+        )?
+        let _ = store_remember(
+            mut db,
+            t3_input(2, "repo:r", "r", .Some("deploy-port"), "deploy${suf}branch", .None),
+            2000,
+        )?
+        let _ = store_remember(
+            mut db,
+            t3_input(3, "repo:r", "r", .None, "unrelated baseline rule", .None),
+            2500,
+        )?
+
+        let hits = store_recall(mut db, "Postgres ${suf}", "repo:r", "all", 8)?
+        assert hits.len() == 2
+        assert hits[0].id == make_memory_id(1)
+        assert hits[0].rank < hits[1].rank
+
+        let sim_res = store_remember(
+            mut db,
+            t3_input(4, "repo:r", "r", .None, "Postgres 5433 ${pre} ${mid} ${suf}", .None),
+            3000,
+        )?
+        assert sim_res.similar_topics.len() >= 1
+        assert sim_res.similar_topics[0].topic == .Some("pg-port")
+    }
 }
 
 test "store: effective_repo_label disambiguates duplicate repo basenames with parent dir" {
