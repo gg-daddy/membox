@@ -1,10 +1,455 @@
 namespace membox
 
 // ---------------------------------------------------------------------------
-// verify.Model binding + the Phase-0 measurements for the revised membox PRD.
+// Bounded 4-memory verify.Model harness, mutation probes, and lifecycle tests
+// (PRD section 11, ADR-0006, Ticket #10).
 //
-// `verify` is a `test_deps` entry, so everything that names it lives here.
+// `verify` is a test-only dependency. Both SQLite transactions in `src/store.blood`
+// and `membox_step` below invoke the exact same pure lifecycle transition planners
+// (`plan_remember`, `plan_forget`, `Status`) from `src/model.blood`.
+//
+// Bounds: 2 scopes, 2 real topics (+ topic 0 = null topic), 2 distinct notes,
+// at most 4 stored memories.
 // ---------------------------------------------------------------------------
+
+priv const SCOPES: u8 = 2u8
+priv const TOPICS: u8 = 2u8
+priv const NOTES: u8 = 2u8
+priv const SLOTS: u8 = 4u8
+priv const NO_SUP: u8 = 255u8
+
+/// One stored memory row. `topic == 0` is the null topic. `supersedes == NO_SUP` is SQL NULL.
+@derive(Copy, Eq, Hash)
+priv struct Mem {
+    pub scope: u8,
+    pub topic: u8,
+    pub note: u8,
+    pub pinned: bool,
+    pub status: Status,
+    pub supersedes: u8,
+}
+
+/// The whole machine: at most `SLOTS` rows; ids are slot indices in creation order.
+@derive(Copy, Eq, Hash)
+priv struct State {
+    pub n: u8,
+    pub m0: Mem,
+    pub m1: Mem,
+    pub m2: Mem,
+    pub m3: Mem,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Action {
+    Remember { scope: u8, topic: u8, note: u8, pin: Option<bool> },
+    /// A client retrying a remember whose response it lost: same request, same transition.
+    RememberRetry { scope: u8, topic: u8, note: u8, pin: Option<bool> },
+    Pin { id: u8, pinned: bool },
+    Forget { id: u8 },
+    Read { scope: u8, topic: u8 },
+}
+
+/// Test-only exploration harness and deliberately injectable defects used to prove
+/// non-vacuity and verify that every invariant audit is load-bearing.
+@derive(Copy)
+priv struct Membox {
+    pub cap: u8,
+    /// Emit only actions that move the machine (leaves the reachable state set identical).
+    pub prune: bool,
+    /// Defect: evolution inserts a new row without retiring the previous active row.
+    pub dup_active: bool,
+    /// Defect: read projections stop filtering terminal (`Superseded` / `Forgotten`) rows.
+    pub leak_invalid: bool,
+    /// Vacuity probe: drop the unique-active invariant check.
+    pub no_unique_check: bool,
+    /// Defect: `supersedes` is linked to a wrong row.
+    pub bad_chain: bool,
+}
+
+priv fn sound(cap: u8) -> Membox {
+    Membox { cap, prune: false, dup_active: false, leak_invalid: false, no_unique_check: false, bad_chain: false }
+}
+
+priv fn sound_pruned(cap: u8) -> Membox {
+    Membox { cap, prune: true, dup_active: false, leak_invalid: false, no_unique_check: false, bad_chain: false }
+}
+
+@derive(Copy, Eq)
+priv enum Breach {
+    UniqueActive,
+    ChainRevisit,
+    ChainTooLong,
+    ChainBadTarget,
+    InvalidVisible,
+}
+
+priv fn breach_op(b: Breach) -> str {
+    match b {
+        Breach.UniqueActive => "unique-active",
+        Breach.ChainRevisit => "version-chain",
+        Breach.ChainTooLong => "version-chain",
+        Breach.ChainBadTarget => "version-chain",
+        Breach.InvalidVisible => "invalid-invisible",
+    }
+}
+
+priv fn breach_kind(b: Breach) -> str {
+    match b {
+        Breach.UniqueActive => "two-active-same-topic",
+        Breach.ChainRevisit => "revisit",
+        Breach.ChainTooLong => "longer-than-table",
+        Breach.ChainBadTarget => "bad-supersedes-target",
+        Breach.InvalidVisible => "terminal-row-visible",
+    }
+}
+
+priv fn blank_mem() -> Mem {
+    Mem { scope: 0u8, topic: 0u8, note: 0u8, pinned: false, status: Status.Active, supersedes: NO_SUP }
+}
+
+priv fn empty_state() -> State {
+    State { n: 0u8, m0: blank_mem(), m1: blank_mem(), m2: blank_mem(), m3: blank_mem() }
+}
+
+priv fn mem_at(s: State, i: u8) -> Mem {
+    if i == 0u8 { s.m0 } else if i == 1u8 { s.m1 } else if i == 2u8 { s.m2 } else { s.m3 }
+}
+
+priv fn mem_set(s: State, i: u8, m: Mem) -> State {
+    if i == 0u8 {
+        State { n: s.n, m0: m, m1: s.m1, m2: s.m2, m3: s.m3 }
+    } else if i == 1u8 {
+        State { n: s.n, m0: s.m0, m1: m, m2: s.m2, m3: s.m3 }
+    } else if i == 2u8 {
+        State { n: s.n, m0: s.m0, m1: s.m1, m2: m, m3: s.m3 }
+    } else {
+        State { n: s.n, m0: s.m0, m1: s.m1, m2: s.m2, m3: m }
+    }
+}
+
+priv fn with_pinned(m: Mem, pinned: bool) -> Mem {
+    Mem { scope: m.scope, topic: m.topic, note: m.note, pinned, status: m.status, supersedes: m.supersedes }
+}
+
+priv fn with_status(m: Mem, status: Status) -> Mem {
+    Mem { scope: m.scope, topic: m.topic, note: m.note, pinned: m.pinned, status, supersedes: m.supersedes }
+}
+
+/// Active candidate matching `(scope, topic, note)`:
+/// - Topicless (`topic == 0`): active topicless row in `scope` with identical `note`.
+/// - Topical (`topic != 0`): active row for `(scope, topic)`.
+priv fn find_active_candidate(s: State, scope: u8, topic: u8, note: u8) -> Option<ActiveCandidate<u8>> {
+    for i: u8 in 0..s.n {
+        let row: Mem = mem_at(s, i)
+        if !status_is_active(row.status) || row.scope != scope || row.topic != topic {
+            continue
+        }
+        if topic == 0u8 && row.note != note {
+            continue
+        }
+        return .Some(ActiveCandidate {
+            row: i,
+            same_note: row.note == note,
+            pinned: row.pinned,
+            recall_count: 0,
+        })
+    }
+    .None
+}
+
+/// Latest historical slot for a non-null `(scope, topic)` (matching SQLite `ORDER BY rowid DESC LIMIT 1`).
+priv fn find_latest_topic_id(s: State, scope: u8, topic: u8) -> Option<u8> {
+    if topic == 0u8 { return .None }
+    let latest: Option<u8> = .None
+    for i: u8 in 0..s.n {
+        let row: Mem = mem_at(s, i)
+        if row.scope == scope && row.topic == topic {
+            latest = .Some(i)
+        }
+    }
+    latest
+}
+
+priv fn count_active(s: State, scope: u8, topic: u8) -> u64 {
+    let c: u64 = 0u64
+    for i: u8 in 0..s.n {
+        let m: Mem = mem_at(s, i)
+        if status_is_active(m.status) && m.scope == scope && m.topic == topic {
+            c = c + 1u64
+        }
+    }
+    c
+}
+
+priv fn insert_row(
+    s: State,
+    cap: u8,
+    scope: u8,
+    topic: u8,
+    note: u8,
+    pinned: bool,
+    status: Status,
+    sup: u8,
+) -> Option<State> {
+    if s.n >= cap || s.n >= SLOTS { return .None }
+    let row: Mem = Mem { scope, topic, note, pinned, status, supersedes: sup }
+    let t: State = mem_set(s, s.n, row)
+    .Some(State { n: s.n + 1u8, m0: t.m0, m1: t.m1, m2: t.m2, m3: t.m3 })
+}
+
+/// The `bad_chain` defect: `supersedes` is filled from the wrong row -- the first row with a
+/// different `(scope, topic)`, or the new row's own id when there is none.
+priv fn wrong_supersedes_target(s: State, scope: u8, topic: u8) -> u8 {
+    for i: u8 in 0..s.n {
+        let row: Mem = mem_at(s, i)
+        if row.scope != scope || row.topic != topic { return i }
+    }
+    s.n
+}
+
+/// Executes `remember` via `src/model.blood`'s `plan_remember`, covering topicless dedupe,
+/// post-`forgotten` topic version-chain continuation, idempotent retry, in-place pin update,
+/// and topic evolution with optional `Pinned` inheritance.
+priv fn remember_step(
+    m: Membox,
+    s: State,
+    scope: u8,
+    topic: u8,
+    note: u8,
+    pin: Option<bool>,
+) -> Option<State> {
+    let active = find_active_candidate(s, scope, topic, note)
+    let latest_prior = find_latest_topic_id(s, scope, topic)
+    let plan = plan_remember(topic != 0u8, active, latest_prior, pin)
+    match plan {
+        RememberPlan.Unchanged { .. } => .Some(s),
+        RememberPlan.PinUpdate { existing, pinned, .. } => {
+            .Some(mem_set(s, existing, with_pinned(mem_at(s, existing), pinned)))
+        }
+        RememberPlan.Insert { pinned, status, supersedes_id, .. } => {
+            let sup: u8 = match supersedes_id {
+                .Some(prev) => if m.bad_chain { wrong_supersedes_target(s, scope, topic) } else { prev },
+                .None => NO_SUP,
+            }
+            insert_row(s, m.cap, scope, topic, note, pinned, status, sup)
+        }
+        RememberPlan.Supersede { retired, retired_status, pinned, status, .. } => {
+            let after_retire: State = if m.dup_active {
+                s
+            } else {
+                mem_set(s, retired, with_status(mem_at(s, retired), retired_status))
+            }
+            let sup: u8 = if m.bad_chain { wrong_supersedes_target(s, scope, topic) } else { retired }
+            insert_row(after_retire, m.cap, scope, topic, note, pinned, status, sup)
+        }
+    }
+}
+
+priv fn pin_step(s: State, id: u8, pinned: bool) -> Option<State> {
+    if id >= s.n { return .None }
+    let cur: Mem = mem_at(s, id)
+    if !status_is_active(cur.status) { return .None }
+    let active = ActiveCandidate { row: id, same_note: true, pinned: cur.pinned, recall_count: 0 }
+    let plan: RememberPlan<u8, u8> = plan_remember(cur.topic != 0u8, .Some(active), .None, .Some(pinned))
+    match plan {
+        RememberPlan.Unchanged { .. } => .Some(s),
+        RememberPlan.PinUpdate { existing, pinned: next_pin, .. } => {
+            .Some(mem_set(s, existing, with_pinned(cur, next_pin)))
+        }
+        _ => .None,
+    }
+}
+
+/// Executes `forget` via `src/model.blood`'s `plan_forget`.
+priv fn forget_step(s: State, id: u8) -> Option<State> {
+    if id >= s.n { return .None }
+    let cur: Mem = mem_at(s, id)
+    match plan_forget(cur.status) {
+        ForgetPlan.Transition { next_status } => .Some(mem_set(s, id, with_status(cur, next_status))),
+        ForgetPlan.Unchanged { .. } => .Some(s),
+        ForgetPlan.Rejected => .None,
+    }
+}
+
+priv fn read_step(s: State, scope: u8, topic: u8) -> Option<State> {
+    if scope >= SCOPES || topic > TOPICS { return .None }
+    .Some(s)
+}
+
+priv fn membox_step(m: Membox, s: State, a: Action) -> Option<State> {
+    match a {
+        Action.Remember { scope, topic, note, pin } => remember_step(m, s, scope, topic, note, pin),
+        Action.RememberRetry { scope, topic, note, pin } => remember_step(m, s, scope, topic, note, pin),
+        Action.Pin { id, pinned } => pin_step(s, id, pinned),
+        Action.Forget { id } => forget_step(s, id),
+        Action.Read { scope, topic } => read_step(s, scope, topic),
+    }
+}
+
+priv fn pin_opt_label(pin: Option<bool>) -> str {
+    match pin {
+        .None => "auto",
+        .Some(true) => "true",
+        .Some(false) => "false",
+    }
+}
+
+priv fn act_name(a: Action) -> str {
+    match a {
+        Action.Remember { scope, topic, note, pin } => "remember s${scope} t${topic} n${note} p:${pin_opt_label(pin)}",
+        Action.RememberRetry { scope, topic, note, pin } => "retry s${scope} t${topic} n${note} p:${pin_opt_label(pin)}",
+        Action.Pin { id, pinned } => "pin ${id} p${pinned}",
+        Action.Forget { id } => "forget ${id}",
+        Action.Read { scope, topic } => "read s${scope} t${topic}",
+    }
+}
+
+/// The full alphabet at `s`. `Remember` covers all three `Option<bool>` pin modes
+/// (`.None`, `.Some(false)`, `.Some(true)`) so optional pin inheritance and explicit
+/// overrides are explored from every reachable state; `RememberRetry` emits `pin: .None`
+/// across all `(scope, topic, note)` triples to verify retry idempotence without tripling
+/// redundant self-loop edges.
+priv fn membox_actions(m: Membox, s: State, mut out: Vec<Action>) {
+    for scope: u8 in 0..SCOPES {
+        for topic: u8 in 0..(TOPICS + 1u8) {
+            for note: u8 in 0..NOTES {
+                emit(m, s, Action.Remember { scope, topic, note, pin: .None }, mut out)
+                emit(m, s, Action.Remember { scope, topic, note, pin: .Some(false) }, mut out)
+                emit(m, s, Action.Remember { scope, topic, note, pin: .Some(true) }, mut out)
+                emit(m, s, Action.RememberRetry { scope, topic, note, pin: .None }, mut out)
+            }
+            // `Read` is always kept so `deadlock: true` stays active across all states.
+            out.push(Action.Read { scope, topic })
+        }
+    }
+    for id: u8 in 0..s.n {
+        emit(m, s, Action.Pin { id, pinned: false }, mut out)
+        emit(m, s, Action.Pin { id, pinned: true }, mut out)
+        emit(m, s, Action.Forget { id }, mut out)
+    }
+}
+
+priv fn emit(m: Membox, s: State, a: Action, mut out: Vec<Action>) {
+    if !m.prune { out.push(a); return }
+    let r: Option<State> = membox_step(m, s, a)
+    if r is .Some(t) && t != s { out.push(a) }
+}
+
+priv fn recall_proj(m: Membox, s: State, scope: u8, topic: u8, mut out: Vec<u8>) {
+    let leak: bool = m.leak_invalid
+    for i: u8 in 0..s.n {
+        let row: Mem = mem_at(s, i)
+        if row.scope != scope || row.topic != topic { continue }
+        if !leak && !status_is_active(row.status) { continue }
+        out.push(i)
+    }
+}
+
+priv fn brief_proj(m: Membox, s: State, scope: u8, mut out: Vec<u8>) {
+    let leak: bool = m.leak_invalid
+    for i: u8 in 0..s.n {
+        let row: Mem = mem_at(s, i)
+        if row.scope != scope { continue }
+        if !leak && !status_is_active(row.status) { continue }
+        out.push(i)
+    }
+}
+
+/// Following `supersedes` from `start`: never revisits a node, never runs longer than the
+/// table, never originates on a topicless row, and only ever points at an earlier row with
+/// the same `(scope, topic)`.
+priv fn chain_defect(s: State, start: u8) -> Option<Breach> {
+    let seen: u32 = 0u32
+    let hops: u64 = 0u64
+    let cur: u8 = start
+    let defect: Option<Breach> = .None
+    for _round in 0..8u64 {
+        let bit: u32 = 1u32 << cur.to_u32()
+        if (seen & bit) != 0u32 { defect = .Some(Breach.ChainRevisit); break }
+        seen = seen | bit
+        hops = hops + 1u64
+        if hops > s.n.to_u64() { defect = .Some(Breach.ChainTooLong); break }
+        let row: Mem = mem_at(s, cur)
+        if row.supersedes == NO_SUP { break }
+        if row.topic == 0u8 { defect = .Some(Breach.ChainBadTarget); break }
+        let nxt: u8 = row.supersedes
+        if nxt >= cur || nxt >= s.n { defect = .Some(Breach.ChainBadTarget); break }
+        let target: Mem = mem_at(s, nxt)
+        if target.scope != row.scope || target.topic != row.topic { defect = .Some(Breach.ChainBadTarget); break }
+        cur = nxt
+    }
+    defect
+}
+
+priv fn canonical_state(s: State) -> State {
+    let t: State = s
+    let scope_map: Vec<u8> = Vec.filled(2u64, 255u8)
+    let note_map: Vec<u8> = Vec.filled(2u64, 255u8)
+    let topic_map: Vec<u8> = Vec.filled(2u64, 255u8)
+    let next_scope: u8 = 0u8
+    let next_note: u8 = 0u8
+    let next_topic: u8 = 1u8
+    for i: u8 in 0..s.n {
+        let row: Mem = mem_at(t, i)
+        let si: u64 = row.scope.to_u64()
+        let ni: u64 = row.note.to_u64()
+        if scope_map[si] == 255u8 {
+            scope_map[si] = next_scope
+            next_scope = next_scope + 1u8
+        }
+        if note_map[ni] == 255u8 {
+            note_map[ni] = next_note
+            next_note = next_note + 1u8
+        }
+        let new_topic: u8 = row.topic
+        if row.topic != 0u8 {
+            let ti: u64 = (row.topic - 1u8).to_u64()
+            if topic_map[ti] == 255u8 {
+                topic_map[ti] = next_topic
+                next_topic = next_topic + 1u8
+            }
+            new_topic = topic_map[ti]
+        }
+        t = mem_set(t, i, Mem {
+            scope: scope_map[si],
+            topic: new_topic,
+            note: note_map[ni],
+            pinned: row.pinned,
+            status: row.status,
+            supersedes: row.supersedes,
+        })
+    }
+    t
+}
+
+priv fn membox_breaches(m: Membox, s: State, mut out: Vec<Breach>) {
+    if !m.no_unique_check {
+        for scope: u8 in 0..SCOPES {
+            for topic: u8 in 1..=(TOPICS) {
+                if count_active(s, scope, topic) > 1u64 { out.push(Breach.UniqueActive) }
+            }
+        }
+    }
+    for i: u8 in 0..s.n {
+        let defect: Option<Breach> = chain_defect(s, i)
+        if defect is .Some(b) { out.push(b) }
+    }
+    let hits: Vec<u8> = []
+    for scope: u8 in 0..SCOPES {
+        hits.clear()
+        brief_proj(m, s, scope, mut hits)
+        for k in 0..hits.len() {
+            if !status_is_active(mem_at(s, hits[k]).status) { out.push(Breach.InvalidVisible) }
+        }
+        for topic: u8 in 0..(TOPICS + 1u8) {
+            hits.clear()
+            recall_proj(m, s, scope, topic, mut hits)
+            for k in 0..hits.len() {
+                if !status_is_active(mem_at(s, hits[k]).status) { out.push(Breach.InvalidVisible) }
+            }
+        }
+    }
+}
 
 impl verify.Model<State, Action> for Membox {
     fn init(_m: Self, mut out: Vec<State>) { out.push(empty_state()) }
@@ -70,7 +515,7 @@ fn verdict_text(p: verify.Proof<Action>) -> str {
     }
 }
 
-/// Proof options per ADR-0006: 4-memory model reaches 4.26M states, so 20M ceiling.
+/// Proof options per ADR-0006: 4-memory model reaches ~4.26M states, so 20M ceiling.
 fn prd_options() -> verify.ExploreOptions {
     verify.ExploreOptions {
         name: "membox-model",
@@ -80,8 +525,8 @@ fn prd_options() -> verify.ExploreOptions {
     }
 }
 
-/// Explores `m` and prints one report line: verdict, space shape, wall time.
-fn measure(m: Membox, options: verify.ExploreOptions, tag: str) -> verify.Proof<Action> {
+/// Explores `m` and emits one report line: verdict, space shape, wall time.
+fn measure(m: Membox, options: verify.ExploreOptions, tag: str) -> verify.Proof<Action> needs { std.sys.Stdio } {
     let sp = verify.spec<Membox, State, Action>(m)
     let t0: u64 = std.perf.now_ns()
     let found = sp.try_explore(options)
@@ -89,62 +534,295 @@ fn measure(m: Membox, options: verify.ExploreOptions, tag: str) -> verify.Proof<
     let states: u64 = found.space.states_len()
     let edges: u64 = found.space.generated_edges()
     let exhausted: bool = found.space.is_exhausted()
-    let _ = dbg("[${tag}] verdict=${verdict_text(found.verdict)} space_states=${states} space_edges=${edges} exhausted=${exhausted} elapsed_ms=${(t1 - t0) / 1000000u64}")
+    std.sys.Stdio.eprintln("[${tag}] verdict=${verdict_text(found.verdict)} space_states=${states} space_edges=${edges} exhausted=${exhausted} elapsed_ms=${(t1 - t0) / 1000000u64}")
     found.verdict
 }
 
+test "pure lifecycle planners cover status, remember branches, pin inheritance, post-forgotten chains, and forget" {
+    // Status round-trip and predicates.
+    assert status_as_str(Status.Active) == "active"
+    assert status_as_str(Status.Superseded) == "superseded"
+    assert status_as_str(Status.Forgotten) == "forgotten"
+    assert status_from_str("active") == .Some(Status.Active)
+    assert status_from_str("superseded") == .Some(Status.Superseded)
+    assert status_from_str("forgotten") == .Some(Status.Forgotten)
+    assert status_from_str("unknown") is .None
+    assert status_is_active(Status.Active)
+    assert !status_is_active(Status.Superseded)
+    assert !status_is_active(Status.Forgotten)
+
+    // Fresh topical insert: defaults unpinned, recall_count 0, no predecessor.
+    let fresh: RememberPlan<u8, str> = plan_remember(true, .None, .None, .None)
+    assert fresh == RememberPlan.Insert {
+        pinned: false,
+        recall_count: 0,
+        status: Status.Active,
+        supersedes_id: .None,
+    }
+
+    // Post-forgotten topical insert: links supersedes_id to latest historical row, does not inherit pin.
+    let post_forgotten: RememberPlan<u8, str> = plan_remember(true, .None, .Some("mb_prev"), .None)
+    assert post_forgotten == RememberPlan.Insert {
+        pinned: false,
+        recall_count: 0,
+        status: Status.Active,
+        supersedes_id: .Some("mb_prev"),
+    }
+    let post_forgotten_pinned: RememberPlan<u8, str> = plan_remember(true, .None, .Some("mb_prev"), .Some(true))
+    assert post_forgotten_pinned == RememberPlan.Insert {
+        pinned: true,
+        recall_count: 0,
+        status: Status.Active,
+        supersedes_id: .Some("mb_prev"),
+    }
+
+    // Topicless insert never links supersedes_id even if a prior id is supplied.
+    let topicless_new: RememberPlan<u8, str> = plan_remember(false, .None, .Some("mb_ignored"), .Some(true))
+    assert topicless_new == RememberPlan.Insert {
+        pinned: true,
+        recall_count: 0,
+        status: Status.Active,
+        supersedes_id: .None,
+    }
+
+    // Idempotent retry: same note with .None or matching pin stays Unchanged.
+    let act_pinned = ActiveCandidate { row: 7u8, same_note: true, pinned: true, recall_count: 3 }
+    let retry_auto: RememberPlan<u8, u8> = plan_remember(true, .Some(act_pinned), .Some(7u8), .None)
+    assert retry_auto == RememberPlan.Unchanged { existing: 7u8, pinned: true, status: Status.Active }
+    let retry_same: RememberPlan<u8, u8> = plan_remember(true, .Some(act_pinned), .Some(7u8), .Some(true))
+    assert retry_same == RememberPlan.Unchanged { existing: 7u8, pinned: true, status: Status.Active }
+
+    // In-place pin update: same note with changed explicit pin updates pinned without superseding.
+    let unpin: RememberPlan<u8, u8> = plan_remember(true, .Some(act_pinned), .Some(7u8), .Some(false))
+    assert unpin == RememberPlan.PinUpdate { existing: 7u8, pinned: false, status: Status.Active }
+
+    // Evolution: different note retires old row to Superseded, bumps recall_count + 1, and inherits pin when .None.
+    let evo_inherit_true: RememberPlan<u8, u8> = plan_remember(
+        true,
+        .Some(ActiveCandidate { row: 7u8, same_note: false, pinned: true, recall_count: 4 }),
+        .Some(7u8),
+        .None,
+    )
+    assert evo_inherit_true == RememberPlan.Supersede {
+        retired: 7u8,
+        retired_status: Status.Superseded,
+        pinned: true,
+        recall_count: 5,
+        status: Status.Active,
+    }
+    let evo_override_false: RememberPlan<u8, u8> = plan_remember(
+        true,
+        .Some(ActiveCandidate { row: 7u8, same_note: false, pinned: true, recall_count: 4 }),
+        .Some(7u8),
+        .Some(false),
+    )
+    assert evo_override_false == RememberPlan.Supersede {
+        retired: 7u8,
+        retired_status: Status.Superseded,
+        pinned: false,
+        recall_count: 5,
+        status: Status.Active,
+    }
+
+    // Forget transitions: active -> forgotten, forgotten -> idempotent unchanged, superseded -> rejected.
+    assert plan_forget(Status.Active) == ForgetPlan.Transition { next_status: Status.Forgotten }
+    assert plan_forget(Status.Forgotten) == ForgetPlan.Unchanged { status: Status.Forgotten }
+    assert plan_forget(Status.Superseded) == ForgetPlan.Rejected
+}
+
+test "store and formal model agree on post-forgotten chain continuation, pin inheritance, and forget rejection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        prepare_db_path("/db/lifecycle_parity.db")?
+        let db = open_for_write("/db/lifecycle_parity.db")?
+        defer bsqlite.Database.close(move db)
+
+        // 1. Insert pinned v1, evolve to v2 with pin = .None (inherits pinned = true, recall_count = 1).
+        let v1 = store_remember(
+            mut db,
+            RememberInput {
+                id: make_memory_id(1),
+                scope: "repo:p",
+                scope_label: "p",
+                topic: .Some("deploy"),
+                note: "v1",
+                pin: .Some(true),
+                source_agent: "test",
+            },
+            1000,
+        )?
+        assert v1.pinned == true
+        assert v1.supersedes_id is .None
+
+        let v2 = store_remember(
+            mut db,
+            RememberInput {
+                id: make_memory_id(2),
+                scope: "repo:p",
+                scope_label: "p",
+                topic: .Some("deploy"),
+                note: "v2",
+                pin: .None,
+                source_agent: "test",
+            },
+            2000,
+        )?
+        assert v2.pinned == true
+        assert v2.supersedes_id == .Some(v1.id.clone())
+        assert v2.superseded_id == .Some(v1.id.clone())
+
+        // Superseded v1 cannot be forgotten by internal id.
+        let reject_sup = store_forget(mut db, v1.id, "repo:p", "p", 2500)?
+        assert reject_sup is .None
+
+        // Forget active v2, then repeat forget idempotently.
+        let f1 = store_forget(mut db, "deploy", "repo:p", "p", 3000)?
+        assert f1 is .Some(fo1) && fo1.id == v2.id && fo1.status == "forgotten" && !fo1.unchanged
+        let f2 = store_forget(mut db, v2.id, "repo:p", "p", 3500)?
+        assert f2 is .Some(fo2) && fo2.id == v2.id && fo2.status == "forgotten" && fo2.unchanged
+
+        // Re-remembering the forgotten topic with pin = .None links supersedes_id to v2 and starts unpinned.
+        let v3 = store_remember(
+            mut db,
+            RememberInput {
+                id: make_memory_id(3),
+                scope: "repo:p",
+                scope_label: "p",
+                topic: .Some("deploy"),
+                note: "v3",
+                pin: .None,
+                source_agent: "test",
+            },
+            4000,
+        )?
+        assert v3.pinned == false
+        assert v3.supersedes_id == .Some(v2.id.clone())
+        assert v3.superseded_id is .None
+
+        let hist = store_history(mut db, "deploy", "repo:p", "p", 5000)
+        assert hist is .Some
+        let chain = match hist { .Some(c) => c, .None => [] }
+        assert chain.len() == 3
+        assert chain[0].id == v1.id && chain[0].status == "superseded"
+        assert chain[1].id == v2.id && chain[1].status == "forgotten"
+        assert chain[2].id == v3.id && chain[2].status == "active"
+        assert chain[2].supersedes_id == .Some(v2.id)
+    }
+}
+
+test "explored space exercises post-forgotten chain links and optional pin inheritance" {
+    let m = sound(3u8)
+    let found = verify.spec<Membox, State, Action>(m).try_explore(prd_options())
+    assert found.verdict is .Proved { .. }
+
+    let post_forgotten_chains: u64 = 0u64
+    let inherited_pins: u64 = 0u64
+    for idx in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(idx) else { continue }
+        for i: u8 in 0..s.n {
+            let row: Mem = mem_at(s, i)
+            if row.topic == 0u8 {
+                assert row.supersedes == NO_SUP
+                continue
+            }
+            // Every topical slot must point to the latest earlier slot of the same (scope, topic).
+            let expected_prev: u8 = NO_SUP
+            for j: u8 in 0..i {
+                let earlier: Mem = mem_at(s, j)
+                if earlier.scope == row.scope && earlier.topic == row.topic {
+                    expected_prev = j
+                }
+            }
+            assert row.supersedes == expected_prev
+            if expected_prev != NO_SUP {
+                let prev_row: Mem = mem_at(s, expected_prev)
+                if prev_row.status == Status.Forgotten {
+                    post_forgotten_chains = post_forgotten_chains + 1u64
+                }
+            }
+            // Check pin inheritance from every pinned active topical state with room left.
+            if status_is_active(row.status) && row.pinned && s.n < m.cap {
+                let alt_note: u8 = if row.note == 0u8 { 1u8 } else { 0u8 }
+                let evolved = remember_step(m, s, row.scope, row.topic, alt_note, .None)
+                if evolved is .Some(t) {
+                    let newest: Mem = mem_at(t, t.n - 1u8)
+                    assert newest.pinned == true
+                    assert newest.supersedes == i
+                    inherited_pins = inherited_pins + 1u64
+                }
+            }
+        }
+    }
+    provide { std.sys.SystemStdio } {
+        std.sys.Stdio.eprintln("[coverage-cap3] post_forgotten_chains=${post_forgotten_chains} inherited_pins=${inherited_pins}")
+    }
+    assert post_forgotten_chains > 0u64
+    assert inherited_pins > 0u64
+}
+
 test "full alphabet proves at 2 and 3 memories" {
-    let small = measure(sound(2u8), prd_options(), "full-cap2")
-    let mid = measure(sound(3u8), prd_options(), "full-cap3")
-    assert small is .Proved { .. }
-    assert mid is .Proved { .. }
+    provide { std.sys.SystemStdio } {
+        let small = measure(sound(2u8), prd_options(), "full-cap2")
+        let mid = measure(sound(3u8), prd_options(), "full-cap3")
+        assert small is .Proved { .. }
+        assert mid is .Proved { .. }
+    }
 }
 
 @timeout(ms: 200000)
 test "full alphabet at 4 memories proves at 20M state ceiling" {
-    let verdict = measure(sound(4u8), prd_options(), "full-cap4-proved")
-    assert verdict is .Proved { .. }
+    provide { std.sys.SystemStdio } {
+        let verdict = measure(sound(4u8), prd_options(), "full-cap4-proved")
+        assert verdict is .Proved { .. }
+    }
 }
 
 test "symmetry folding shrinks the reported graph at 2 memories" {
-    let sp = verify.spec<Membox, State, Action>(sound(2u8))
-    let folded = sp.fold()
-    let t0: u64 = std.perf.now_ns()
-    let found = folded.try_explore(prd_options())
-    let t1: u64 = std.perf.now_ns()
-    let _ = dbg("[folded-cap2] verdict=${verdict_text(found.verdict)} space_states=${found.space.states_len()} space_edges=${found.space.generated_edges()} elapsed_ms=${(t1 - t0) / 1000000u64}")
-    assert found.verdict is .Proved { .. }
+    provide { std.sys.SystemStdio } {
+        let sp = verify.spec<Membox, State, Action>(sound(2u8))
+        let folded = sp.fold()
+        let t0: u64 = std.perf.now_ns()
+        let found = folded.try_explore(prd_options())
+        let t1: u64 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("[folded-cap2] verdict=${verdict_text(found.verdict)} space_states=${found.space.states_len()} space_edges=${found.space.generated_edges()} elapsed_ms=${(t1 - t0) / 1000000u64}")
+        assert found.verdict is .Proved { .. }
+    }
 }
 
 test "folded walk cannot certify the 3-memory model: 32768 concrete-state ceiling" {
-    let sp = verify.spec<Membox, State, Action>(sound(3u8))
-    let folded = sp.fold()
-    let t0: u64 = std.perf.now_ns()
-    let found = folded.try_explore(prd_options())
-    let t1: u64 = std.perf.now_ns()
-    let _ = dbg("[folded-cap3] verdict=${verdict_text(found.verdict)} space_states=${found.space.states_len()} elapsed_ms=${(t1 - t0) / 1000000u64}")
-    assert found.verdict is .Unknown { reason, .. } && reason is .BudgetExceeded
+    provide { std.sys.SystemStdio } {
+        let sp = verify.spec<Membox, State, Action>(sound(3u8))
+        let folded = sp.fold()
+        let t0: u64 = std.perf.now_ns()
+        let found = folded.try_explore(prd_options())
+        let t1: u64 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("[folded-cap3] verdict=${verdict_text(found.verdict)} space_states=${found.space.states_len()} elapsed_ms=${(t1 - t0) / 1000000u64}")
+        assert found.verdict is .Unknown { reason, .. } && reason is .BudgetExceeded
+    }
 }
 
+@timeout(ms: 200000)
 test "pruned alphabet proves at 4 memories" {
-    let verdict = measure(sound_pruned(4u8), prd_options(), "pruned-cap4")
-    assert verdict is .Proved { .. }
+    provide { std.sys.SystemStdio } {
+        let verdict = measure(sound_pruned(4u8), prd_options(), "pruned-cap4")
+        assert verdict is .Proved { .. }
+    }
 }
 
 test "pruning does not change the reachable state set" {
-    let full2 = verify.spec<Membox, State, Action>(sound(2u8)).try_explore(prd_options())
-    let pruned2 = verify.spec<Membox, State, Action>(sound_pruned(2u8)).try_explore(prd_options())
-    let full3 = verify.spec<Membox, State, Action>(sound(3u8)).try_explore(prd_options())
-    let pruned3 = verify.spec<Membox, State, Action>(sound_pruned(3u8)).try_explore(prd_options())
-    let _ = dbg("[prune] cap2 full=${full2.space.states_len()}/${full2.space.generated_edges()} pruned=${pruned2.space.states_len()}/${pruned2.space.generated_edges()} cap3 full=${full3.space.states_len()}/${full3.space.generated_edges()} pruned=${pruned3.space.states_len()}/${pruned3.space.generated_edges()}")
-    assert full2.space.states_len() == pruned2.space.states_len()
-    assert full3.space.states_len() == pruned3.space.states_len()
-    assert pruned2.space.generated_edges() < full2.space.generated_edges()
-    assert pruned3.space.generated_edges() < full3.space.generated_edges()
+    provide { std.sys.SystemStdio } {
+        let full2 = verify.spec<Membox, State, Action>(sound(2u8)).try_explore(prd_options())
+        let pruned2 = verify.spec<Membox, State, Action>(sound_pruned(2u8)).try_explore(prd_options())
+        let full3 = verify.spec<Membox, State, Action>(sound(3u8)).try_explore(prd_options())
+        let pruned3 = verify.spec<Membox, State, Action>(sound_pruned(3u8)).try_explore(prd_options())
+        std.sys.Stdio.eprintln("[prune] cap2 full=${full2.space.states_len()}/${full2.space.generated_edges()} pruned=${pruned2.space.states_len()}/${pruned2.space.generated_edges()} cap3 full=${full3.space.states_len()}/${full3.space.generated_edges()} pruned=${pruned3.space.states_len()}/${pruned3.space.generated_edges()}")
+        assert full2.space.states_len() == pruned2.space.states_len()
+        assert full3.space.states_len() == pruned3.space.states_len()
+        assert pruned2.space.generated_edges() < full2.space.generated_edges()
+        assert pruned3.space.generated_edges() < full3.space.generated_edges()
+    }
 }
 
-/// What pruning gave up: every action the pruned alphabet dropped must be illegal or a
-/// self-loop at that state. Checked exhaustively over the whole explored space.
+/// Every action dropped by the pruned alphabet must be illegal or a self-loop at that state.
 fn audit_pruned(m: Membox, g: verify.Space<State, Action, verify.Exact<Membox, State>>) -> (u64, u64) {
     let dropped: u64 = 0u64
     let illegal: u64 = 0u64
@@ -173,88 +851,96 @@ fn audit_pruned(m: Membox, g: verify.Space<State, Action, verify.Exact<Membox, S
 }
 
 test "pruning only ever drops illegal or idempotent actions" {
-    let m = sound_pruned(3u8)
-    let sp = verify.spec<Membox, State, Action>(m)
-    let found = sp.try_explore(prd_options())
-    assert found.verdict is .Proved { .. }
-    let counts = audit_pruned(m, found.space)
-    let _ = dbg("[prune-audit] cap3 dropped=${counts.0} of which illegal=${counts.1} states=${found.space.states_len()}")
-    assert counts.0 > 0u64
+    provide { std.sys.SystemStdio } {
+        let m = sound_pruned(3u8)
+        let sp = verify.spec<Membox, State, Action>(m)
+        let found = sp.try_explore(prd_options())
+        assert found.verdict is .Proved { .. }
+        let counts = audit_pruned(m, found.space)
+        std.sys.Stdio.eprintln("[prune-audit] cap3 dropped=${counts.0} of which illegal=${counts.1} states=${found.space.states_len()}")
+        assert counts.0 > 0u64
+    }
 }
 
 test "bounded walk reports Bounded with its reason" {
-    let sp = verify.spec<Membox, State, Action>(sound(4u8))
-    let found = sp.try_explore(verify.ExploreOptions { name: "membox-bounded", max_states: .Some(64u64), deadlock: true })
-    let _ = dbg("[bounded] verdict=${verdict_text(found.verdict)}")
-    assert found.verdict is .Bounded { reason, .. } && reason is .MaxStates
+    provide { std.sys.SystemStdio } {
+        let sp = verify.spec<Membox, State, Action>(sound(4u8))
+        let found = sp.try_explore(verify.ExploreOptions { name: "membox-bounded", max_states: .Some(64u64), deadlock: true })
+        std.sys.Stdio.eprintln("[bounded] verdict=${verdict_text(found.verdict)}")
+        assert found.verdict is .Bounded { reason, .. } && reason is .MaxStates
+    }
 }
 
-/// States where every action is illegal or a self-loop once `Read` is set aside. Because
-/// `Read` is always legal, `deadlock: true` can never fire on this model, so this is the
-/// check that actually looks for a stuck store.
 test "the memory cap can leave the store with no mutating action left" {
-    let m = sound(3u8)
-    let sp = verify.spec<Membox, State, Action>(m)
-    let found = sp.try_explore(prd_options())
-    assert found.verdict is .Proved { .. }
-    let full: Vec<Action> = []
-    let stuck: u64 = 0u64
-    for idx in 0..found.space.states_len() {
-        let .Some(s) = found.space.get_cloned(idx) else { continue }
-        full.clear()
-        membox_actions(m, s, mut full)
-        let mutating: u64 = 0u64
-        for k in 0..full.len() {
-            let a: Action = full[k]
-            let is_read: bool = match a {
-                Action.Read { .. } => true,
-                _ => false,
+    provide { std.sys.SystemStdio } {
+        let m = sound(3u8)
+        let sp = verify.spec<Membox, State, Action>(m)
+        let found = sp.try_explore(prd_options())
+        assert found.verdict is .Proved { .. }
+        let full: Vec<Action> = []
+        let stuck: u64 = 0u64
+        for idx in 0..found.space.states_len() {
+            let .Some(s) = found.space.get_cloned(idx) else { continue }
+            full.clear()
+            membox_actions(m, s, mut full)
+            let mutating: u64 = 0u64
+            for k in 0..full.len() {
+                let a: Action = full[k]
+                let is_read: bool = match a {
+                    Action.Read { .. } => true,
+                    _ => false,
+                }
+                if is_read { continue }
+                let r: Option<State> = membox_step(m, s, a)
+                if r is .Some(t) && t != s { mutating = mutating + 1u64 }
             }
-            if is_read { continue }
-            let r: Option<State> = membox_step(m, s, a)
-            if r is .Some(t) && t != s { mutating = mutating + 1u64 }
+            if mutating == 0u64 { stuck = stuck + 1u64 }
         }
-        if mutating == 0u64 { stuck = stuck + 1u64 }
+        std.sys.Stdio.eprintln("[stuck] cap3 states=${found.space.states_len()} states_with_no_mutating_action=${stuck}")
+        assert stuck > 0u64
     }
-    let _ = dbg("[stuck] cap3 states=${found.space.states_len()} states_with_no_mutating_action=${stuck}")
-    // Every row terminal and the table full: a real property of a hard cap, not a bug.
-    assert stuck > 0u64
 }
 
 test "mutant: a remember that skips retiring the old row is caught" {
-    let m = Membox { cap: 4u8, prune: false, dup_active: true, leak_invalid: false, no_unique_check: false, bad_chain: false }
-    let verdict = measure(m, prd_options(), "mutant-dup-active")
-    assert verdict is .Violated { id, .. } && id.op == "unique-active"
-    let caught = verify.breaks("dup-active", verdict, .{})
-    let _ = dbg("[mutant-dup-active] breaks=${caught.render()}")
-    assert caught is .Caught { .. }
+    provide { std.sys.SystemStdio } {
+        let m = Membox { cap: 4u8, prune: false, dup_active: true, leak_invalid: false, no_unique_check: false, bad_chain: false }
+        let verdict = measure(m, prd_options(), "mutant-dup-active")
+        assert verdict is .Violated { id, .. } && id.op == "unique-active"
+        let caught = verify.breaks("dup-active", verdict, .{})
+        std.sys.Stdio.eprintln("[mutant-dup-active] breaks=${caught.render()}")
+        assert caught is .Caught { .. }
+    }
 }
 
 test "mutant: a read path that stops filtering terminal rows is caught" {
-    let m = Membox { cap: 4u8, prune: false, dup_active: false, leak_invalid: true, no_unique_check: false, bad_chain: false }
-    let verdict = measure(m, prd_options(), "mutant-leak-invalid")
-    assert verdict is .Violated { id, .. } && id.op == "invalid-invisible"
-    let caught = verify.breaks("leak-invalid", verdict, .{})
-    let _ = dbg("[mutant-leak-invalid] breaks=${caught.render()}")
-    assert caught is .Caught { .. }
+    provide { std.sys.SystemStdio } {
+        let m = Membox { cap: 4u8, prune: false, dup_active: false, leak_invalid: true, no_unique_check: false, bad_chain: false }
+        let verdict = measure(m, prd_options(), "mutant-leak-invalid")
+        assert verdict is .Violated { id, .. } && id.op == "invalid-invisible"
+        let caught = verify.breaks("leak-invalid", verdict, .{})
+        std.sys.Stdio.eprintln("[mutant-leak-invalid] breaks=${caught.render()}")
+        assert caught is .Caught { .. }
+    }
 }
 
 test "mutant: a supersedes pointer written from the wrong row is caught" {
-    let m = Membox { cap: 4u8, prune: false, dup_active: false, leak_invalid: false, no_unique_check: false, bad_chain: true }
-    let verdict = measure(m, prd_options(), "mutant-bad-chain")
-    assert verdict is .Violated { id, .. } && id.op == "version-chain"
-    let caught = verify.breaks("bad-chain", verdict, .{})
-    let _ = dbg("[mutant-bad-chain] breaks=${caught.render()}")
-    assert caught is .Caught { .. }
+    provide { std.sys.SystemStdio } {
+        let m = Membox { cap: 4u8, prune: false, dup_active: false, leak_invalid: false, no_unique_check: false, bad_chain: true }
+        let verdict = measure(m, prd_options(), "mutant-bad-chain")
+        assert verdict is .Violated { id, .. } && id.op == "version-chain"
+        let caught = verify.breaks("bad-chain", verdict, .{})
+        std.sys.Stdio.eprintln("[mutant-bad-chain] breaks=${caught.render()}")
+        assert caught is .Caught { .. }
+    }
 }
 
 test "vacuity probe: the same step mutant survives once the unique-active audit is dropped" {
-    // Kept at 3 memories: with the step bug the reachable set grows, and this probe only has
-    // to show that dropping the audit is what makes the mutant survive.
-    let m = Membox { cap: 3u8, prune: false, dup_active: true, leak_invalid: false, no_unique_check: true, bad_chain: false }
-    let verdict = measure(m, prd_options(), "mutant-dup-active-without-unique-audit")
-    assert verdict is .Proved { .. }
-    let survived = verify.breaks("dup-active-without-unique-audit", verdict, .{})
-    let _ = dbg("[vacuity] breaks=${survived.render()}")
-    assert survived is .Survived { .. }
+    provide { std.sys.SystemStdio } {
+        let m = Membox { cap: 3u8, prune: false, dup_active: true, leak_invalid: false, no_unique_check: true, bad_chain: false }
+        let verdict = measure(m, prd_options(), "mutant-dup-active-without-unique-audit")
+        assert verdict is .Proved { .. }
+        let survived = verify.breaks("dup-active-without-unique-audit", verdict, .{})
+        std.sys.Stdio.eprintln("[vacuity] breaks=${survived.render()}")
+        assert survived is .Survived { .. }
+    }
 }
