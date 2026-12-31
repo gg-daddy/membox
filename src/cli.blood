@@ -70,6 +70,9 @@ priv fn emit_error(command: str, json_mode: bool, code: str, message: str, exit_
         emit_out(js)
     } else {
         emit_err("membox: ${message}")
+        if code == "not_found" {
+            emit_err("Tip: run 'membox' to view the current list.")
+        }
     }
     exit_code
 }

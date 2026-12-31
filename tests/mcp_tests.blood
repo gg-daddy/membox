@@ -1084,3 +1084,26 @@ test "finding 11b: cli --agent validation, long MEMBOX_AGENT truncation parity, 
         assert std.json.Value.parse(cli_ws_env.out)?.get("data")?.get("source_agent")?.as_str() == .Some("unknown")
     }
 }
+
+test "cli: forget and history not_found exit 3 with hint to run membox in human mode" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        mcp_test_seed_repo()?
+
+        let fg_h = mcp_test_exec(["forget", "missing-topic", "--db", "/db/nf.db"], [], .None)?
+        assert fg_h.code == 3
+        assert fg_h.out == ""
+        assert fg_h.err.contains("no active memory matches target: missing-topic")
+        assert fg_h.err.contains("run 'membox'")
+
+        let hi_h = mcp_test_exec(["history", "9", "--db", "/db/nf.db"], [], .None)?
+        assert hi_h.code == 3
+        assert hi_h.out == ""
+        assert hi_h.err.contains("no history matches target: 9")
+        assert hi_h.err.contains("run 'membox'")
+
+        let fg_j = mcp_test_exec(["forget", "missing-topic", "--db", "/db/nf.db", "--json"], [], .None)?
+        assert fg_j.code == 3
+        assert fg_j.err == ""
+        assert std.json.Value.parse(fg_j.out)?.get("error")?.get("message")?.as_str() == .Some("no active memory matches target: missing-topic")
+    }
+}

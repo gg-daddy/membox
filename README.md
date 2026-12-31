@@ -109,10 +109,10 @@ Reference 10k `remember` baselines (`SIM_PROBE_CAP = 2`, `SIM_CANDIDATE_K = 16`)
 - **8 writers x 100 `remember` stress (`PRD §14.2`, `scripts/verify_e2e.py`)**: `800/800` concurrent OS writes succeeded (`0` lost writes, ~1.96 s wall time) across a hot 8-way shared topic (200 evolutions), 2 squad topics (100 evolutions each), 8 per-worker topics (25 evolutions each), and 200 unique topicless notes; verified `memories` count = `800`, `active` count = `memories_fts` count = `211`, `<= 1` active row per `(scope, topic)`, all 11 `membox history <topic> --json` chains linear/acyclic/complete, and `PRAGMA integrity_check=ok`.
 - **WAL write-lock contention (`scripts/verify_e2e.py`)**: ~400 ms external `BEGIN IMMEDIATE` write lock absorbed cleanly via `busy_timeout` + retry (`0` partial writes); external lock held past timeout + 5 backoff retries (~31.6 s) exits `4` (`database busy, retry`) with `0` partial writes.
 - **Binary-level E2E contracts (`scripts/verify_e2e.py`)**: `10/10` end-to-end flows passing (CJK interior bigram & bilingual recall with ID/hash-free human output, topic evolution & idempotent retry, topic-drift hints, 1 pinned + 40 loose brief prioritization, 512-byte CJK UTF-8 truncation, target resolution, zero-config auto-creation, isolated `membox connect`, real `git init` + `git worktree add` shared scope, and live `membox mcp` stdio across `2025-06-18` / `2025-11-25` / `2026-07-28` + clean EOF & broken stdout pipe).
-- **Blood test suite (`94/94` passing)**:
+- **Blood test suite (`95/95` passing)**:
   - `13` `verify.Model` tests (`tests/model_tests.blood`), including exhaustive 4-memory state-space proof (`4,258,449` states / `89,169,494` edges -> `Proved`), pruned-alphabet equivalence, 3 invariant mutation checks (`Violated`), and 1 vacuity control (`Survived`).
   - `10` `std.Tape` property-based tests (`tests/property_tests.blood`, `716` deterministic trials across all 8 `PRD §14.3` invariants).
-  - `6` integrated Blood acceptance tests (`tests/acceptance_tests.blood`) + `65` unit/component tests across `search`, `paths`, `store`, `brief`, `cli`, `mcp_server`, and `connect`.
+  - `6` integrated Blood acceptance tests (`tests/acceptance_tests.blood`) + `66` unit/component tests across `search`, `paths`, `store`, `brief`, `cli`, `mcp_server`, and `connect`.
 
 ## Verified on Blood 0.0.27
 
