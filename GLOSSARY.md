@@ -7,7 +7,7 @@ Single bounded context. Use these terms in code, issues, tests, and docs.
 - **Topic**: optional normalized anchor (`lowercase`, trimmed, 1–64 bytes, letters/digits/`-_.`/`/`/CJK; not purely numeric) that makes memories of the same subject supersede each other.
 - **Topicless memory**: a memory with `topic IS NULL`. Remember dedupes identical active notes within a scope and never supersedes between different notes.
 - **Scope**: internal ownership key: `global` or `repo:<id>`. The id is the first 16 hex chars of a stable hash (Xxh64) of the canonical repository root path (or canonical cwd fallback), shared by all worktrees of the repository.
-- **Scope label**: human-readable name for a scope: `global`, or the repository name derived from the `origin` remote URL, falling back to the repository directory name.
+- **Scope label**: human-readable name for a **Scope**: `global`, or the repository name derived from the `origin` remote URL (falling back to the checkout directory name), prefixed with `<parent>/` when the name is `global` or collides with another repository.
 - **Pinned**: `pinned = 1`; a memory that sorts first in the brief and survives recent loose notes.
 - **Recall count**: `recall_count`; incremented when the memory is returned by `recall` and when a new version evolves from it.
 - **Version chain**: rows sharing `(scope, topic)` linked by `supersedes_id` from newer to older. Newer rows point to the preceding row for that topic; chains are linear and acyclic.
