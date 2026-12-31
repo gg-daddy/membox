@@ -210,23 +210,53 @@ test "store: similarity hints find nearby topic and respect scope" {
     }
 }
 
+priv fn t3_cli_in(args: Vec<str>, cwd: str) -> (u8, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = cli_run_in(args, cwd)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        (code, out, err)
+    }
+}
+
 test "cli: recall and target argument parsing" {
-    let rec = parse_recall_args(["deploy", "--limit", "10", "--repo-only", "--json"])?
-    assert rec.query == "deploy"
-    assert rec.limit == 10
-    assert rec.mode == "repo"
-    assert rec.json == true
-    let rec_bad = try parse_recall_args(["deploy", "--limit", "0"])
-    assert rec_bad is .Err(_)
-    let rec_bad2 = try parse_recall_args(["deploy", "--global-only", "--repo-only"])
-    assert rec_bad2 is .Err(_)
-    let rec_bad3 = try parse_recall_args([""])
-    assert rec_bad3 is .Err(_)
-    let tgt = parse_target_args(["deploy-branch", "--json"])?
-    assert tgt.target == "deploy-branch"
-    assert tgt.json == true
-    let tgt_bad = try parse_target_args([])
-    assert tgt_bad is .Err(_)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/repos/t3-cli/.git")?
+        let db = "/db/t3_cli_args.db"
+
+        let (c_seed_r, _, _) = t3_cli_in(["remember", "Deploy repo rule.", "--topic", "deploy-branch", "--db", db.clone()], "/repos/t3-cli")?
+        assert c_seed_r == 0
+        let (c_seed_g, _, _) = t3_cli_in(["remember", "Deploy global rule.", "--topic", "global-deploy", "--global", "--db", db.clone()], "/repos/t3-cli")?
+        assert c_seed_g == 0
+
+        let (c_rec, out_rec, _) = t3_cli_in(["recall", "deploy", "--limit", "10", "--repo-only", "--db", db.clone(), "--json"], "/repos/t3-cli")?
+        assert c_rec == 0
+        let rec_data = std.json.Value.parse(out_rec)?.get("data")?
+        assert rec_data.get("query")?.as_str() == .Some("deploy")
+        assert rec_data.get("results")?.len() == 1
+        assert rec_data.get("results")?.at(0)?.get("topic")?.as_str() == .Some("deploy-branch")
+
+        let (c_bad_lim0, _, _) = t3_cli_in(["recall", "deploy", "--limit", "0", "--db", db.clone()], "/repos/t3-cli")?
+        assert c_bad_lim0 == 2
+        let (c_bad_lim21, _, _) = t3_cli_in(["recall", "deploy", "--limit", "21", "--db", db.clone()], "/repos/t3-cli")?
+        assert c_bad_lim21 == 2
+        let (c_bad_modes, _, _) = t3_cli_in(["recall", "deploy", "--global-only", "--repo-only", "--db", db.clone()], "/repos/t3-cli")?
+        assert c_bad_modes == 2
+        let (c_bad_empty, _, _) = t3_cli_in(["recall", "", "--db", db.clone()], "/repos/t3-cli")?
+        assert c_bad_empty == 2
+
+        let (c_fg_ok, out_fg, _) = t3_cli_in(["forget", "deploy-branch", "--db", db.clone(), "--json"], "/repos/t3-cli")?
+        assert c_fg_ok == 0
+        assert std.json.Value.parse(out_fg)?.get("data")?.get("status")?.as_str() == .Some("forgotten")
+
+        let (c_fg_missing_arg, _, _) = t3_cli_in(["forget", "--db", db.clone()], "/repos/t3-cli")?
+        assert c_fg_missing_arg == 2
+        let (c_fg_blank_arg, _, _) = t3_cli_in(["forget", "   ", "--db", db.clone()], "/repos/t3-cli")?
+        assert c_fg_blank_arg == 2
+        let (c_hi_missing_arg, _, _) = t3_cli_in(["history", "--db", db], "/repos/t3-cli")?
+        assert c_hi_missing_arg == 2
+    }
 }
 
 test "store: recall scoped FTS avoids cross-repo and repo-vs-global LIMIT 64 starvation" {

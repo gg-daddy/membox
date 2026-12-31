@@ -1,0 +1,525 @@
+namespace membox
+
+// ---------------------------------------------------------------------------
+// Shared command validation, store execution, canonical human text formatting,
+// and std.json.Writer structured JSON presentation beneath CLI and stdio MCP.
+// ---------------------------------------------------------------------------
+
+priv const BRIEF_MIN_BYTES: u64 = 512
+priv const BRIEF_MAX_BYTES: u64 = 8192
+priv const BRIEF_MIN_ITEMS: u64 = 1
+priv const BRIEF_MAX_ITEMS: u64 = 50
+priv const NOTE_MIN_BYTES: u64 = 1
+priv const NOTE_MAX_BYTES: u64 = 2000
+priv const RECALL_MIN_LIMIT: u64 = 1
+priv const RECALL_MAX_LIMIT: u64 = 20
+priv const RECALL_DEFAULT_LIMIT: u64 = 8
+priv const AGENT_MAX_BYTES: u64 = 64
+
+priv struct ValidationError {
+    pub field: str
+    pub message: str
+}
+
+priv fn validation_err(field: str, message: str) -> ValidationError {
+    ValidationError {
+        field: field.clone(),
+        message: message.clone(),
+    }
+}
+
+@derive(Copy)
+priv struct BriefCommand {
+    pub max_bytes: u64
+    pub max_items: u64
+}
+
+priv struct RememberCommand {
+    pub note: str
+    pub topic: Option<str>
+    pub global: bool
+    pub pin: Option<bool>
+    pub source_agent: str
+}
+
+priv struct RecallCommand {
+    pub query: str
+    pub mode: str
+    pub limit: u64
+}
+
+priv struct TargetCommand {
+    pub target: str
+}
+
+// ---------------------------------------------------------------------------
+// Domain parameter validation
+// ---------------------------------------------------------------------------
+
+/// Normalizes a topic: trim, ASCII lowercase, 1-64 bytes, allowed chars, not pure digits, no leading '-'.
+priv fn normalize_topic(raw: str) -> Option<str> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t.len() < 1 || t.len() > 64 { return .None }
+    if t.byte(0) == 0x2d { return .None }
+    let pure_digits: bool = true
+    let at: u64 = 0
+    while at < t.len() {
+        let d = std.text.decode_char(t, at)
+        let cp: u32 = d.c
+        let digit = cp >= 0x30 && cp <= 0x39
+        let alpha = cp >= 0x61 && cp <= 0x7a
+        let punct = cp == 0x2d || cp == 0x5f || cp == 0x2e || cp == 0x2f
+        if !(digit || alpha || punct || is_cjk(cp)) { return .None }
+        if !digit { pure_digits = false }
+        at += d.len
+    }
+    if pure_digits { return .None }
+    .Some(t)
+}
+
+/// Resolves source agent attribution:
+/// - Explicit `--agent` is trimmed; empty or `> 64` bytes is a usage error.
+/// - Otherwise `MEMBOX_AGENT` is trimmed; empty/unset becomes `"unknown"`, and `> 64` bytes
+///   truncates cleanly at a UTF-8 scalar boundary (`utf8_truncate(..., 64)`).
+priv fn resolve_source_agent(explicit_agent: Option<str>) -> Result<str, ValidationError> needs { std.sys.Env } {
+    match explicit_agent {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.len() == 0 {
+                return .Err(validation_err("agent", "empty value for --agent"))
+            }
+            if trimmed.len() > AGENT_MAX_BYTES {
+                return .Err(validation_err("agent", "agent must be at most 64 bytes"))
+            }
+            .Ok(trimmed)
+        }
+        .None => match std.sys.Env.var("MEMBOX_AGENT") {
+            .Some(raw_env) => {
+                let trimmed = raw_env.trim()
+                if trimmed.len() == 0 {
+                    .Ok("unknown")
+                } else if trimmed.len() > AGENT_MAX_BYTES {
+                    .Ok(utf8_truncate(trimmed, AGENT_MAX_BYTES))
+                } else {
+                    .Ok(trimmed)
+                }
+            }
+            .None => .Ok("unknown"),
+        },
+    }
+}
+
+priv fn validate_brief_command(max_bytes: u64, max_items: u64) -> Result<BriefCommand, ValidationError> {
+    if max_bytes < BRIEF_MIN_BYTES || max_bytes > BRIEF_MAX_BYTES {
+        return .Err(validation_err("max_bytes", "max_bytes must be between 512 and 8192"))
+    }
+    if max_items < BRIEF_MIN_ITEMS || max_items > BRIEF_MAX_ITEMS {
+        return .Err(validation_err("max_items", "max_items must be between 1 and 50"))
+    }
+    .Ok(BriefCommand { max_bytes, max_items })
+}
+
+priv fn validate_remember_command(
+    note: str,
+    topic_raw: Option<str>,
+    scope_mode: str,
+    pin: Option<bool>,
+    explicit_agent: Option<str>,
+) -> Result<RememberCommand, ValidationError> needs { std.sys.Env } {
+    if note.len() < NOTE_MIN_BYTES || note.len() > NOTE_MAX_BYTES {
+        return .Err(validation_err("note", "note must be 1-2000 bytes"))
+    }
+    let topic: Option<str> = match topic_raw {
+        .Some(raw) => match normalize_topic(raw) {
+            .Some(norm) => .Some(norm),
+            .None => return .Err(validation_err("topic", "invalid topic")),
+        },
+        .None => .None,
+    }
+    if scope_mode != "repo" && scope_mode != "global" {
+        return .Err(validation_err("scope", "scope must be repo or global"))
+    }
+    let source_agent = match resolve_source_agent(explicit_agent) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(RememberCommand {
+        note: note.clone(),
+        topic,
+        global: scope_mode == "global",
+        pin,
+        source_agent,
+    })
+}
+
+priv fn validate_recall_command(query: str, mode: str, limit: u64) -> Result<RecallCommand, ValidationError> {
+    if query.trim().len() == 0 {
+        return .Err(validation_err("query", "query must not be empty"))
+    }
+    if mode != "all" && mode != "repo" && mode != "global" {
+        return .Err(validation_err("scope", "scope must be all, repo, or global"))
+    }
+    if limit < RECALL_MIN_LIMIT || limit > RECALL_MAX_LIMIT {
+        return .Err(validation_err("limit", "limit must be between 1 and 20"))
+    }
+    .Ok(RecallCommand {
+        query: query.clone(),
+        mode: mode.clone(),
+        limit,
+    })
+}
+
+priv fn validate_target_command(target: str) -> Result<TargetCommand, ValidationError> {
+    if target.trim().len() == 0 {
+        return .Err(validation_err("target", "target must not be empty"))
+    }
+    .Ok(TargetCommand {
+        target: target.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shared Store execution
+// ---------------------------------------------------------------------------
+
+priv fn exec_brief(
+    db_path: str,
+    info: ScopeInfo,
+    cmd: BriefCommand,
+) -> Result<BriefRender, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    try store_brief(db_path, info, cmd.max_bytes, cmd.max_items)
+}
+
+priv fn exec_remember(
+    db_path: str,
+    info: ScopeInfo,
+    cmd: RememberCommand,
+) -> Result<RememberResult, StoreError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let input = RememberInput {
+        topic: cmd.topic.clone(),
+        note: cmd.note.clone(),
+        global: cmd.global,
+        pin: cmd.pin,
+        source_agent: cmd.source_agent.clone(),
+        id_override: .None,
+    }
+    try store_remember(db_path, info, input)
+}
+
+priv fn exec_recall(
+    db_path: str,
+    info: ScopeInfo,
+    cmd: RecallCommand,
+) -> Result<Vec<RecallRow>, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    try store_recall(db_path, info, cmd.query, cmd.mode, cmd.limit)
+}
+
+priv fn exec_forget(
+    db_path: str,
+    info: ScopeInfo,
+    cmd: TargetCommand,
+) -> Result<Option<ForgetResult>, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    try store_forget(db_path, info, cmd.target)
+}
+
+priv fn exec_history(
+    db_path: str,
+    info: ScopeInfo,
+    cmd: TargetCommand,
+) -> Result<Option<Vec<MemoryRow>>, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    try store_history(db_path, info, cmd.target)
+}
+
+// ---------------------------------------------------------------------------
+// Shared canonical human text formatting
+// ---------------------------------------------------------------------------
+
+priv fn format_brief_human(rendered: BriefRender) -> str {
+    rendered.text.clone()
+}
+
+priv fn format_remember_human(res: RememberResult) -> str {
+    let prefix = if res.unchanged { "unchanged" } else { "remembered" }
+    let topic_text = match res.topic {
+        .Some(t) => t.clone(),
+        .None => "-",
+    }
+    let pin_text = if res.pinned { "  *" } else { "" }
+    let text = "${prefix}  (${res.scope_label})\n  ${topic_text}${pin_text}  ${res.note}\n"
+    if res.similar_topics.len() > 0 {
+        text.push("Similar memories already exist:\n")
+        for i in 0..res.similar_topics.len() {
+            let s = res.similar_topics[i]
+            let t = match s.topic {
+                .Some(tv) => tv.clone(),
+                .None => "-",
+            }
+            text.push("  ${t}  ${s.note}  (${s.scope_label}, ${s.similarity})\n")
+        }
+        text.push("Tip: reuse an existing topic so all agents share one name.\n")
+    }
+    text
+}
+
+priv fn any_recall_row_truncated(rows: [RecallRow]) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].truncated {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_recall_human(query: str, rows: [RecallRow]) -> str {
+    let out = "recall \"${query}\"\n"
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let topic_text = match r.topic {
+            .Some(t) => t.clone(),
+            .None => "-",
+        }
+        let mark = if r.pinned { "* " } else { "  " }
+        out.push("${mark}${topic_text}  ${r.note}  [${r.scope_label}]\n")
+    }
+    out.push("${rows.len()} results\n")
+    out
+}
+
+priv fn format_forget_human(target: str, out: ForgetResult) -> str {
+    if out.unchanged {
+        "already forgotten  ${target}\n"
+    } else {
+        "forgotten  ${target}\n"
+    }
+}
+
+priv fn format_history_human(target: str, rows: [MemoryRow]) -> str {
+    let out = "history  ${target}\n"
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let topic_text = match r.topic {
+            .Some(t) => t.clone(),
+            .None => "-",
+        }
+        out.push("  ${r.status}  ${topic_text}  ${r.note}  [${r.scope_label}, ${r.source_agent}]\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Shared std.json.Writer presentation
+// ---------------------------------------------------------------------------
+
+priv fn write_opt_str(mut w: std.json.Writer, key: str, v: Option<str>) {
+    match v {
+        .Some(s) => w.field_str(key, s),
+        .None => w.field_null(key),
+    }
+}
+
+priv fn write_brief_data(mut w: std.json.Writer, rendered: BriefRender) {
+    w.field_str("repo", rendered.repo)
+    w.field_array("items") { aw =>
+        for i in 0..rendered.items.len() {
+            let it = rendered.items[i]
+            aw.object { iw =>
+                iw.field_u64("n", it.n)
+                iw.field_str("id", it.id)
+                iw.field_str("scope", it.scope)
+                write_opt_str(mut iw, "topic", it.topic)
+                iw.field_str("note", it.note)
+                iw.field_bool("pinned", it.pinned)
+            }
+        }
+    }
+    w.field_array("topics_in_use") { aw =>
+        for i in 0..rendered.topics_in_use.len() {
+            aw.str(rendered.topics_in_use[i])
+        }
+    }
+    w.field_u64("omitted", rendered.omitted)
+    w.field_u64("bytes", rendered.bytes)
+}
+
+priv fn write_remember_data(mut w: std.json.Writer, res: RememberResult) {
+    w.field_str("id", res.id)
+    w.field_str("scope", res.scope)
+    w.field_str("scope_label", res.scope_label)
+    write_opt_str(mut w, "topic", res.topic)
+    w.field_str("note", res.note)
+    w.field_bool("pinned", res.pinned)
+    w.field_str("status", res.status)
+    write_opt_str(mut w, "supersedes_id", res.supersedes_id)
+    write_opt_str(mut w, "superseded_id", res.superseded_id)
+    w.field_bool("unchanged", res.unchanged)
+    w.field_str("source_agent", res.source_agent)
+    w.field_i64("created_at", res.created_at)
+    w.field_array("similar_topics") { aw =>
+        for i in 0..res.similar_topics.len() {
+            let s = res.similar_topics[i]
+            aw.object { sw =>
+                write_opt_str(mut sw, "topic", s.topic)
+                sw.field_str("note", s.note)
+                sw.field_str("scope_label", s.scope_label)
+                sw.field_f64("similarity", s.similarity)
+            }
+        }
+    }
+}
+
+priv fn write_recall_data(mut w: std.json.Writer, query: str, rows: [RecallRow], truncated: bool) {
+    w.field_str("query", query)
+    w.field_array("results") { aw =>
+        for i in 0..rows.len() {
+            let r = rows[i]
+            aw.object { rw =>
+                rw.field_str("id", r.id)
+                rw.field_str("scope", r.scope)
+                rw.field_str("scope_label", r.scope_label)
+                write_opt_str(mut rw, "topic", r.topic)
+                rw.field_str("note", r.note)
+                rw.field_bool("pinned", r.pinned)
+                rw.field_i64("created_at", r.created_at)
+            }
+        }
+    }
+    w.field_bool("truncated", truncated)
+}
+
+priv fn write_forget_data(mut w: std.json.Writer, out: ForgetResult) {
+    w.field_str("id", out.id)
+    w.field_str("status", out.status)
+    w.field_bool("unchanged", out.unchanged)
+}
+
+priv fn write_history_data(mut w: std.json.Writer, target: str, rows: [MemoryRow]) {
+    w.field_str("target", target)
+    w.field_array("items") { aw =>
+        for i in 0..rows.len() {
+            let r = rows[i]
+            aw.object { hw =>
+                hw.field_str("id", r.id)
+                hw.field_str("scope", r.scope)
+                hw.field_str("scope_label", r.scope_label)
+                write_opt_str(mut hw, "topic", r.topic)
+                hw.field_str("note", r.note)
+                hw.field_bool("pinned", r.pinned)
+                hw.field_str("status", r.status)
+                write_opt_str(mut hw, "supersedes_id", r.supersedes_id)
+                hw.field_str("source_agent", r.source_agent)
+                hw.field_i64("created_at", r.created_at)
+            }
+        }
+    }
+}
+
+priv fn format_cli_error_json(command: str, code: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { root =>
+        root.field_bool("ok", false)
+        root.field_str("command", command)
+        root.field_object("error") { ew =>
+            ew.field_str("code", code)
+            ew.field_str("message", message)
+        }
+    }
+    w.newline()
+    w.finish()
+}
+
+priv fn format_brief_cli_json(rendered: BriefRender) -> str {
+    let w = std.json.Writer.new()
+    w.object { root =>
+        root.field_bool("ok", true)
+        root.field_str("command", "membox")
+        root.field_object("data") { dw =>
+            write_brief_data(mut dw, rendered)
+        }
+    }
+    w.newline()
+    w.finish()
+}
+
+priv fn format_brief_mcp_json(rendered: BriefRender) -> str {
+    let w = std.json.Writer.new()
+    w.object { root =>
+        write_brief_data(mut root, rendered)
+    }
+    w.finish()
+}
+
+priv fn format_remember_cli_json(res: RememberResult) -> str {
+    let w = std.json.Writer.new()
+    w.object { root =>
+        root.field_bool("ok", true)
+        root.field_str("command", "remember")
+        root.field_object("data") { dw =>
+            write_remember_data(mut dw, res)
+        }
+    }
+    w.newline()
+    w.finish()
+}
+
+priv fn format_remember_mcp_json(res: RememberResult) -> str {
+    let w = std.json.Writer.new()
+    w.object { root =>
+        write_remember_data(mut root, res)
+    }
+    w.finish()
+}
+
+priv fn format_recall_cli_json(query: str, rows: [RecallRow], truncated: bool) -> str {
+    let w = std.json.Writer.new()
+    w.object { root =>
+        root.field_bool("ok", true)
+        root.field_str("command", "recall")
+        root.field_object("data") { dw =>
+            write_recall_data(mut dw, query, rows, truncated)
+        }
+    }
+    w.newline()
+    w.finish()
+}
+
+priv fn format_recall_mcp_json(query: str, rows: [RecallRow], truncated: bool) -> str {
+    let w = std.json.Writer.new()
+    w.object { root =>
+        write_recall_data(mut root, query, rows, truncated)
+    }
+    w.finish()
+}
+
+priv fn format_forget_cli_json(out: ForgetResult) -> str {
+    let w = std.json.Writer.new()
+    w.object { root =>
+        root.field_bool("ok", true)
+        root.field_str("command", "forget")
+        root.field_object("data") { dw =>
+            write_forget_data(mut dw, out)
+        }
+    }
+    w.newline()
+    w.finish()
+}
+
+priv fn format_forget_mcp_json(out: ForgetResult) -> str {
+    let w = std.json.Writer.new()
+    w.object { root =>
+        write_forget_data(mut root, out)
+    }
+    w.finish()
+}
+
+priv fn format_history_cli_json(target: str, rows: [MemoryRow]) -> str {
+    let w = std.json.Writer.new()
+    w.object { root =>
+        root.field_bool("ok", true)
+        root.field_str("command", "history")
+        root.field_object("data") { dw =>
+            write_history_data(mut dw, target, rows)
+        }
+    }
+    w.newline()
+    w.finish()
+}

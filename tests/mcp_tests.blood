@@ -70,7 +70,7 @@ priv fn mcp_test_collect_lines(out: str) -> Vec<str> {
     lines
 }
 
-priv fn mcp_test_exec(args: Vec<str>, stdin_lines: Vec<str>, agent: Option<str>) -> McpTestRun needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+priv fn mcp_test_exec_in(args: Vec<str>, cwd: str, stdin_lines: Vec<str>, agent: Option<str>) -> McpTestRun needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.unset("XDG_DATA_HOME")
@@ -87,7 +87,7 @@ priv fn mcp_test_exec(args: Vec<str>, stdin_lines: Vec<str>, agent: Option<str>)
         if feed.len() > 0 {
             std.sys.Stdio.Capture.feed_text(feed)
         }
-        let code = cli_run(args)
+        let code = cli_run_in(args, cwd)
         let out = std.sys.Stdio.Capture.stdout_text()?
         let err = std.sys.Stdio.Capture.stderr_text()?
         let lines = mcp_test_collect_lines(out)
@@ -95,8 +95,37 @@ priv fn mcp_test_exec(args: Vec<str>, stdin_lines: Vec<str>, agent: Option<str>)
     }
 }
 
+priv fn mcp_test_server_in(args: Vec<str>, cwd: str, stdin_lines: Vec<str>, agent: Option<str>) -> McpTestRun needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        std.sys.Env.Test.unset("MEMBOX_DB")
+        match agent {
+            .Some(a) => std.sys.Env.Test.set("MEMBOX_AGENT", a),
+            .None => std.sys.Env.Test.unset("MEMBOX_AGENT"),
+        }
+        let feed = ""
+        for i in 0..stdin_lines.len() {
+            feed.push(stdin_lines[i])
+            feed.push("\n")
+        }
+        if feed.len() > 0 {
+            std.sys.Stdio.Capture.feed_text(feed)
+        }
+        let code = mcp_run_in(args, cwd)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        let lines = mcp_test_collect_lines(out)
+        McpTestRun { code, out, err, lines }
+    }
+}
+
+priv fn mcp_test_exec(args: Vec<str>, stdin_lines: Vec<str>, agent: Option<str>) -> McpTestRun needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    mcp_test_exec_in(args, ".", stdin_lines, agent)?
+}
+
 priv fn mcp_test_init_req(id: i64, proto: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"initialize\",\"params\":{\"protocolVersion\":${json_quote(proto)},\"capabilities\":{},\"clientInfo\":{\"name\":\"test-client\",\"version\":\"0.1.0\"}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"initialize\",\"params\":{\"protocolVersion\":${mcp_test_manual_json_str(proto)},\"capabilities\":{},\"clientInfo\":{\"name\":\"test-client\",\"version\":\"0.1.0\"}}}"
 }
 
 priv fn mcp_test_inited_note() -> str {
@@ -104,7 +133,7 @@ priv fn mcp_test_inited_note() -> str {
 }
 
 priv fn mcp_test_call_req(id: i64, tool: str, args_json: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":${json_quote(tool)},\"arguments\":${args_json}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":${mcp_test_manual_json_str(tool)},\"arguments\":${args_json}}}"
 }
 
 priv fn mcp_test_modern_meta() -> str {
@@ -495,8 +524,8 @@ test "mcp: forget by topic, brief list number, and mb_ id; repeat unchanged; mis
             mcp_test_call_req(2, "forget", "{\"target\":\"deploy-branch\"}"),
             mcp_test_call_req(3, "forget", "{\"target\":\"deploy-branch\"}"),
             mcp_test_call_req(4, "forget", "{\"target\":\"1\"}"),
-            mcp_test_call_req(5, "forget", "{\"target\":${json_quote(id_loose)}}"),
-            mcp_test_call_req(6, "forget", "{\"target\":${json_quote(id_loose)}}"),
+            mcp_test_call_req(5, "forget", "{\"target\":${mcp_test_manual_json_str(id_loose)}}"),
+            mcp_test_call_req(6, "forget", "{\"target\":${mcp_test_manual_json_str(id_loose)}}"),
             mcp_test_call_req(7, "forget", "{\"target\":\"missing-topic\"}"),
             mcp_test_call_req(8, "brief", "{}"),
         ]
@@ -554,7 +583,7 @@ test "mcp: strict parameter validation and JSON-RPC -32602 / -32700 errors" {
             ("remember", "{}", "invalid parameter: note"),
             ("remember", "{\"note\":123}", "invalid parameter: note"),
             ("remember", "{\"note\":\"\"}", "invalid parameter: note"),
-            ("remember", "{\"note\":${json_quote(over2000)}}", "invalid parameter: note"),
+            ("remember", "{\"note\":${mcp_test_manual_json_str(over2000)}}", "invalid parameter: note"),
             ("remember", "{\"note\":\"ok\",\"topic\":\"123\"}", "invalid parameter: topic"),
             ("remember", "{\"note\":\"ok\",\"topic\":99}", "invalid parameter: topic"),
             ("remember", "{\"note\":\"ok\",\"scope\":\"all\"}", "invalid parameter: scope"),
@@ -615,7 +644,7 @@ test "mcp: strict parameter validation and JSON-RPC -32602 / -32700 errors" {
         }
         assert e_malformed.get("error")?.get("code")?.as_i64() == .Some(-32700)
 
-        let busy_res = mcp_db_error(.Busy)
+        let busy_res = mcp_store_error(StoreError.Sqlite(.Busy))
         assert busy_res.is_error()
         assert busy_res == mcp.Tool.Result.error("database busy, retry")
     }
@@ -630,7 +659,7 @@ priv fn mcp_test_hex_digit(n: u8) -> u8 {
 }
 
 /// Independently encodes an arbitrary UTF-8 string as a JSON string literal using `\u00XX`
-/// for every byte `< 0x20` plus `\"` and `\\`, without calling `json_quote`.
+/// for every byte `< 0x20` plus `\"` and `\\`, serving as an independent test oracle.
 priv fn mcp_test_manual_json_str(s: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_byte(0x22)
@@ -673,59 +702,106 @@ priv fn mcp_test_repeat_scalar(cp: u32, count: u64) -> str {
     b.to_str() ?? ""
 }
 
-test "finding 3: json_quote and CLI/MCP roundtrip all control bytes 0x00..0x1F" {
-    // 1. Direct per-byte roundtrip across every control byte 0x00..0x1F.
+test "finding 3: std.json.Writer CLI and MCP roundtrip all control bytes 0x00..0x1F, quotes, backslashes and UTF-8" {
     let all_ctrl_bytes = std.bytes.Bytes.new()
     all_ctrl_bytes.push_str("ctrl[")
     for code in 0..32 {
-        let c = code.to_u8()
-        let single_b = std.bytes.Bytes.new()
-        single_b.push_byte(c)
-        let single = single_b.to_str()?
-        let quoted = json_quote(single)
-        let decoded = std.json.Value.parse(quoted)?
-        assert decoded.as_str() == .Some(single)
-        all_ctrl_bytes.push_byte(c)
+        all_ctrl_bytes.push_byte(code.to_u8())
     }
-    all_ctrl_bytes.push_str("] ctrlroundtrip")
+    all_ctrl_bytes.push_str("] quote:\" slash:\\\\ utf8:")
+    let _ = all_ctrl_bytes.push_scalar(0x00E9u32)
+    let _ = all_ctrl_bytes.push_scalar(0x90E8u32)
+    let _ = all_ctrl_bytes.push_scalar(0x20000u32)
+    all_ctrl_bytes.push_str(" ctrlroundtrip")
     let ctrl_note = all_ctrl_bytes.to_str()?
 
-    // Explicit spot check on ESC (0x1B): must never become \u008B.
-    let esc_b = std.bytes.Bytes.new()
-    esc_b.push_byte(0x1bu8)
-    let esc_s = esc_b.to_str()?
-    assert json_quote(esc_s) == "\"\\u001B\""
-
-    // 2. End-to-end CLI --json roundtrip (remember, brief, recall, history).
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Clock.Test.set_step(std.time.millis(1000))
-        mcp_test_seed_repo()?
+        let repo_dir = "/repos/ctrl-demo"
+        std.sys.Fs.make_dir_all("${repo_dir}/.git")?
+        std.sys.Fs.write(
+            "${repo_dir}/.git/config",
+            std.bytes.of_str("[remote \"origin\"]\nurl = https://github.com/acme/ctrl-demo.git\n"),
+        )?
 
-        let c_rem = mcp_test_exec(
+        // 1. Per-byte roundtrip across every control byte 0x00..0x1F (including NUL 0x00 and ESC 0x1B)
+        // through top-level cli_run_in --json and mcp_run_in stdio.
+        for code in 0..32 {
+            let single_b = std.bytes.Bytes.new()
+            single_b.push_str("b")
+            single_b.push_byte(code.to_u8())
+            single_b.push_str("z")
+            let single_note = single_b.to_str()?
+            let topic = "byte-${code}"
+
+            let c_one = mcp_test_exec_in(
+                ["remember", single_note.clone(), "--topic", topic.clone(), "--db", "/db/ctrl_each.db", "--json"],
+                repo_dir,
+                [],
+                .Some("codex"),
+            )?
+            assert c_one.code == 0
+            let c_parsed = std.json.Value.parse(c_one.out)?
+            assert c_parsed.get("data")?.get("note")?.as_str() == .Some(single_note.clone())
+            assert c_parsed.get("data")?.get("scope_label")?.as_str() == .Some("ctrl-demo")
+            if code == 0x1b {
+                assert !c_one.out.contains("\\u008B") && !c_one.out.contains("\\u008b")
+            }
+
+            let m_one_js = mcp_test_manual_json_str(single_note)
+            let m_one = mcp_test_server_in(
+                ["--db", "/db/ctrl_each_mcp.db"],
+                repo_dir,
+                [
+                    mcp_test_init_req(1, "2025-11-25"),
+                    mcp_test_inited_note(),
+                    mcp_test_call_req(2, "remember", "{\"note\":${m_one_js},\"topic\":${mcp_test_manual_json_str(topic)}}"),
+                ],
+                .Some("opencode"),
+            )?
+            assert m_one.code == 0
+            let m_sc = mcp_test_parse_line(m_one.lines[1])?.get("result")?.get("structuredContent")?
+            assert m_sc.get("note")?.as_str() == .Some(single_note)
+            assert m_sc.get("scope_label")?.as_str() == .Some("ctrl-demo")
+        }
+
+        // 2. End-to-end CLI --json roundtrip (remember, brief, recall, history, forget, and error JSON).
+        let c_rem = mcp_test_exec_in(
             ["remember", ctrl_note.clone(), "--topic", "ctrl-cli", "--db", "/db/ctrl.db", "--json"],
+            repo_dir,
             [],
             .Some("codex"),
         )?
         assert c_rem.code == 0
-        let c_rem_note = std.json.Value.parse(c_rem.out)?.get("data")?.get("note")?.as_str() ?? ""
-        assert c_rem_note == ctrl_note
+        let c_rem_data = std.json.Value.parse(c_rem.out)?.get("data")?
+        assert (c_rem_data.get("note")?.as_str() ?? "") == ctrl_note
+        assert c_rem_data.get("scope_label")?.as_str() == .Some("ctrl-demo")
 
-        let c_brief = mcp_test_exec(["--db", "/db/ctrl.db", "--json"], [], .None)?
+        let c_brief = mcp_test_exec_in(["--db", "/db/ctrl.db", "--json"], repo_dir, [], .None)?
         assert c_brief.code == 0
-        let c_brief_note = std.json.Value.parse(c_brief.out)?.get("data")?.get("items")?.at(0)?.get("note")?.as_str() ?? ""
+        let c_brief_data = std.json.Value.parse(c_brief.out)?.get("data")?
+        assert c_brief_data.get("repo")?.as_str() == .Some("ctrl-demo")
+        let c_brief_note = c_brief_data.get("items")?.at(0)?.get("note")?.as_str() ?? ""
         assert c_brief_note == ctrl_note
 
-        let c_rec = mcp_test_exec(["recall", "ctrlroundtrip", "--db", "/db/ctrl.db", "--json"], [], .None)?
+        let c_rec = mcp_test_exec_in(["recall", "ctrlroundtrip", "--db", "/db/ctrl.db", "--json"], repo_dir, [], .None)?
         assert c_rec.code == 0
         let c_rec_note = std.json.Value.parse(c_rec.out)?.get("data")?.get("results")?.at(0)?.get("note")?.as_str() ?? ""
         assert c_rec_note == ctrl_note
 
-        let c_hist = mcp_test_exec(["history", "ctrl-cli", "--db", "/db/ctrl.db", "--json"], [], .None)?
+        let c_hist = mcp_test_exec_in(["history", "ctrl-cli", "--db", "/db/ctrl.db", "--json"], repo_dir, [], .None)?
         assert c_hist.code == 0
         let c_hist_note = std.json.Value.parse(c_hist.out)?.get("data")?.get("items")?.at(0)?.get("note")?.as_str() ?? ""
         assert c_hist_note == ctrl_note
 
-        // 3. End-to-end MCP structuredContent roundtrip (remember, brief, recall).
+        let bad_cmd = "bad\"cmd\\ctrl"
+        let c_err = mcp_test_exec_in([bad_cmd.clone(), "--json"], repo_dir, [], .None)?
+        assert c_err.code == 2
+        let c_err_val = std.json.Value.parse(c_err.out)?
+        assert c_err_val.get("ok")?.as_bool() == .Some(false)
+        assert (c_err_val.get("command")?.as_str() ?? "") == bad_cmd
+
+        // 3. End-to-end MCP structuredContent roundtrip via mcp_run_in (remember, brief, recall, forget).
         let manual_note_js = mcp_test_manual_json_str(ctrl_note)
         let mcp_reqs: Vec<str> = [
             mcp_test_init_req(1, "2025-11-25"),
@@ -733,19 +809,26 @@ test "finding 3: json_quote and CLI/MCP roundtrip all control bytes 0x00..0x1F" 
             mcp_test_call_req(2, "remember", "{\"note\":${manual_note_js},\"topic\":\"ctrl-mcp\",\"pin\":true}"),
             mcp_test_call_req(3, "brief", "{}"),
             mcp_test_call_req(4, "recall", "{\"query\":\"ctrlroundtrip\"}"),
+            mcp_test_call_req(5, "forget", "{\"target\":\"ctrl-mcp\"}"),
         ]
-        let m_run = mcp_test_exec(["mcp", "--db", "/db/ctrl_mcp.db"], mcp_reqs, .Some("opencode"))?
+        let m_run = mcp_test_server_in(["--db", "/db/ctrl_mcp.db"], repo_dir, mcp_reqs, .Some("opencode"))?
         assert m_run.code == 0
-        assert m_run.lines.len() == 4
+        assert m_run.lines.len() == 5
 
         let m_rem_note = mcp_test_parse_line(m_run.lines[1])?.get("result")?.get("structuredContent")?.get("note")?.as_str() ?? ""
         assert m_rem_note == ctrl_note
 
-        let m_brief_note = mcp_test_parse_line(m_run.lines[2])?.get("result")?.get("structuredContent")?.get("items")?.at(0)?.get("note")?.as_str() ?? ""
+        let m_brief_sc = mcp_test_parse_line(m_run.lines[2])?.get("result")?.get("structuredContent")?
+        assert m_brief_sc.get("repo")?.as_str() == .Some("ctrl-demo")
+        let m_brief_note = m_brief_sc.get("items")?.at(0)?.get("note")?.as_str() ?? ""
         assert m_brief_note == ctrl_note
 
         let m_rec_note = mcp_test_parse_line(m_run.lines[3])?.get("result")?.get("structuredContent")?.get("results")?.at(0)?.get("note")?.as_str() ?? ""
         assert m_rec_note == ctrl_note
+
+        let m_fg_sc = mcp_test_parse_line(m_run.lines[4])?.get("result")?.get("structuredContent")?
+        assert m_fg_sc.get("status")?.as_str() == .Some("forgotten")
+        assert m_fg_sc.get("unchanged")?.as_bool() == .Some(false)
     }
 }
 
@@ -887,27 +970,23 @@ test "finding 8c: store_brief tail-drops Topics in use and avoids starving topic
 }
 
 test "finding 11b: cli --agent validation, long MEMBOX_AGENT truncation parity, and connect --json help" {
-    // 1. parse_remember_args rejects whitespace-only --agent and >64B --agent, trims valid --agent.
-    let ws_err = try parse_remember_args(["hello", "--agent", "   \t  "])
-    assert ws_err is .Err(e1) && e1.msg == "empty value for --agent"
-
     let a65 = mcp_test_repeat_ascii(0x61u8, 65)
-    let len_err = try parse_remember_args(["hello", "--agent", a65.clone()])
-    assert len_err is .Err(e2) && e2.msg == "agent must be at most 64 bytes"
-
-    let ok_parsed = parse_remember_args(["hello", "--agent", "  opencode  "])?
-    assert ok_parsed.agent == .Some("opencode")
 
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         mcp_test_seed_repo()?
+
+        // 1. CLI --agent trims surrounding whitespace on valid values.
+        let trimmed_ag = mcp_test_exec(["remember", "hello", "--agent", "  opencode  ", "--db", "/db/ag_ok.db", "--json"], [], .None)?
+        assert trimmed_ag.code == 0
+        assert std.json.Value.parse(trimmed_ag.out)?.get("data")?.get("source_agent")?.as_str() == .Some("opencode")
 
         // 2. CLI --help advertises [--json] on membox connect.
         let help_run = mcp_test_exec(["--help"], [], .None)?
         assert help_run.code == 0
         assert help_run.out.contains("  membox connect [--dry-run] [--yes] [--json]\n")
 
-        // 3. CLI remember --agent "   " exits 2 without writing empty source_agent.
-        let bad_ws = mcp_test_exec(["remember", "note", "--agent", "   ", "--db", "/db/ag.db", "--json"], [], .None)?
+        // 3. CLI remember --agent "   " and >64B --agent exit 2 without writing empty/overlong source_agent.
+        let bad_ws = mcp_test_exec(["remember", "note", "--agent", "   \t  ", "--db", "/db/ag.db", "--json"], [], .None)?
         assert bad_ws.code == 2
         assert std.json.Value.parse(bad_ws.out)?.get("error")?.get("message")?.as_str() == .Some("empty value for --agent")
 
@@ -966,5 +1045,76 @@ test "cli: forget and history not_found exit 3 with hint to run membox in human 
         assert fg_j.code == 3
         assert fg_j.err == ""
         assert std.json.Value.parse(fg_j.out)?.get("error")?.get("message")?.as_str() == .Some("no active memory matches target: missing-topic")
+    }
+}
+
+test "command: CLI human output and MCP content text match across remember, similar_topics, brief, recall and forget" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let repo_cli = "/repos/parity-cli/demo"
+        let repo_mcp = "/repos/parity-mcp/demo"
+        std.sys.Fs.make_dir_all("${repo_cli}/.git")?
+        std.sys.Fs.make_dir_all("${repo_mcp}/.git")?
+
+        // 1. Seed initial memory + overlapping memory (triggering Similar memories + Tip) in separate DBs for CLI and MCP.
+        let c_r1 = mcp_test_exec_in(
+            ["remember", "Deploy from the release branch only.", "--topic", "deploy-branch", "--pin", "--db", "/db/par_cli.db"],
+            repo_cli,
+            [],
+            .Some("codex"),
+        )?
+        assert c_r1.code == 0
+
+        let c_r2 = mcp_test_exec_in(
+            ["remember", "Deploy from the release branch after checks.", "--topic", "deployment-branch", "--db", "/db/par_cli.db"],
+            repo_cli,
+            [],
+            .Some("codex"),
+        )?
+        assert c_r2.code == 0
+        assert c_r2.out.contains("Similar memories already exist:\n")
+        assert c_r2.out.contains("Tip: reuse an existing topic so all agents share one name.\n")
+
+        let c_brief = mcp_test_exec_in(["--db", "/db/par_cli.db"], repo_cli, [], .Some("codex"))?
+        assert c_brief.code == 0
+
+        let c_rec = mcp_test_exec_in(["recall", "release", "--db", "/db/par_cli.db"], repo_cli, [], .Some("codex"))?
+        assert c_rec.code == 0
+
+        let c_fg1 = mcp_test_exec_in(["forget", "deployment-branch", "--db", "/db/par_cli.db"], repo_cli, [], .Some("codex"))?
+        assert c_fg1.code == 0
+        let c_fg2 = mcp_test_exec_in(["forget", "deployment-branch", "--db", "/db/par_cli.db"], repo_cli, [], .Some("codex"))?
+        assert c_fg2.code == 0
+
+        let m_run = mcp_test_server_in(
+            ["--db", "/db/par_mcp.db"],
+            repo_mcp,
+            [
+                mcp_test_init_req(1, "2025-11-25"),
+                mcp_test_inited_note(),
+                mcp_test_call_req(2, "remember", "{\"note\":\"Deploy from the release branch only.\",\"topic\":\"deploy-branch\",\"pin\":true}"),
+                mcp_test_call_req(3, "remember", "{\"note\":\"Deploy from the release branch after checks.\",\"topic\":\"deployment-branch\"}"),
+                mcp_test_call_req(4, "brief", "{}"),
+                mcp_test_call_req(5, "recall", "{\"query\":\"release\"}"),
+                mcp_test_call_req(6, "forget", "{\"target\":\"deployment-branch\"}"),
+                mcp_test_call_req(7, "forget", "{\"target\":\"deployment-branch\"}"),
+            ],
+            .Some("codex"),
+        )?
+        assert m_run.code == 0
+        assert m_run.lines.len() == 7
+
+        let m_r1_txt = mcp_test_parse_line(m_run.lines[1])?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let m_r2_txt = mcp_test_parse_line(m_run.lines[2])?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let m_brief_txt = mcp_test_parse_line(m_run.lines[3])?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let m_rec_txt = mcp_test_parse_line(m_run.lines[4])?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let m_fg1_txt = mcp_test_parse_line(m_run.lines[5])?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let m_fg2_txt = mcp_test_parse_line(m_run.lines[6])?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+
+        assert m_r1_txt == c_r1.out
+        assert m_r2_txt == c_r2.out
+        assert m_brief_txt == c_brief.out
+        assert m_rec_txt == c_rec.out
+        assert m_fg1_txt == c_fg1.out
+        assert m_fg2_txt == c_fg2.out
     }
 }
