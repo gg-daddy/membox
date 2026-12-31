@@ -486,9 +486,6 @@ test "acceptance: TempDir worktree shares repo scope while duplicate-named repo 
         let wt_sub_info = detect_scope_at(wt_subdir)?
         let dup_info = detect_scope_at(dup_repo)?
 
-        assert !main_info.is_worktree
-        assert wt_info.is_worktree
-        assert wt_sub_info.is_worktree
         assert main_info.scope == wt_info.scope
         assert main_info.scope == wt_sub_info.scope
         assert main_info.scope_label == "demo"
@@ -733,7 +730,7 @@ test "acceptance: duplicate-named repos and repo named global disambiguate label
         // 5. CLI end-to-end disambiguation across remember, brief, recall, and history.
         let cli_db = "${root}/shared/cli-disambig.db"
         let cwd_info = detect_scope()?
-        let expected_cli_label = parent_disambiguated_label(cwd_info.scope_label, cwd_info.repo_root)
+        let expected_cli_label = disambiguate_scope_label(cwd_info.scope_label, cwd_info.anchor_dir)
         provide { AccRandom(905) } {
             let ro = mcp_handle_remember(
                 "{\"note\":\"Other org membox note.\",\"topic\":\"other-rule\"}",

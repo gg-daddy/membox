@@ -574,9 +574,9 @@ priv fn store_remember(mut db: bsqlite.Database, input: RememberInput, now_ms: i
 }
 
 /// Disambiguates duplicate repository labels across distinct repo scopes by
-/// prepending the parent directory name of `repo_root` when another repo in
+/// prepending the parent directory name of `anchor_dir` when another repo in
 /// `memories` already uses `base_label` (PRD 5.2).
-priv fn effective_repo_label(mut db: bsqlite.Database, scope: str, base_label: str, repo_root: str) -> str needs { std.sys.Fs } {
+priv fn effective_repo_label(mut db: bsqlite.Database, scope: str, base_label: str, anchor_dir: str) -> str needs { std.sys.Fs } {
     if scope == "global" || base_label.len() == 0 {
         return base_label.clone()
     }
@@ -593,31 +593,7 @@ priv fn effective_repo_label(mut db: bsqlite.Database, scope: str, base_label: s
     if !has_collision {
         return base_label.clone()
     }
-    let clean_root = repo_root.clone()
-    while clean_root.len() > 1 && clean_root.byte(clean_root.len() - 1) == 0x2f {
-        clean_root = clean_root[0..(clean_root.len() - 1)].clone()
-    }
-    let parent_dir = match try std.path.parent(clean_root) {
-        .Ok(p) => p,
-        .Err(_) => return base_label.clone(),
-    }
-    if parent_dir.len() == 0 || parent_dir == "/" || parent_dir == "." {
-        return base_label.clone()
-    }
-    let parent_name = basename(parent_dir)
-    if parent_name.len() == 0 || parent_name == "/" || parent_name == "." {
-        return base_label.clone()
-    }
-    if base_label.starts_with("${parent_name}/") {
-        if (try std.path.parent(parent_dir)) is .Ok(gp) {
-            let gp_name = basename(gp)
-            if gp_name.len() > 0 && gp_name != "/" && gp_name != "." {
-                return "${gp_name}/${base_label}"
-            }
-        }
-        return base_label.clone()
-    }
-    "${parent_name}/${base_label}"
+    disambiguate_scope_label(base_label, anchor_dir)
 }
 
 priv fn apply_repo_label_brief(move rows: Vec<BriefRow>, repo_scope: str, repo_label: str) -> Vec<BriefRow> {

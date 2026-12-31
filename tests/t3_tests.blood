@@ -560,6 +560,74 @@ test "store: effective_repo_label disambiguates duplicate repo basenames with pa
     }
 }
 
+test "store: colliding git submodules and separate-git-dir checkouts disambiguate with checkout parent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("membox-submod-collision")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db = t3_open("${root}/shared.db")?
+        defer bsqlite.Database.close(move db)
+
+        // 1. Two superprojects with identically named git submodules (`../.git/modules/sub`).
+        let sup_a = "${root}/super-a"
+        let sup_b = "${root}/super-b"
+        std.sys.Fs.make_dir_all("${sup_a}/.git/modules/sub")?
+        std.sys.Fs.make_dir_all("${sup_b}/.git/modules/sub")?
+        std.sys.Fs.make_dir_all("${sup_a}/sub/pkg")?
+        std.sys.Fs.make_dir_all("${sup_b}/sub")?
+        std.sys.Fs.write("${sup_a}/sub/.git", std.bytes.of_str("gitdir: ../.git/modules/sub\n"))?
+        std.sys.Fs.write("${sup_b}/sub/.git", std.bytes.of_str("gitdir: ../.git/modules/sub\n"))?
+
+        let sub_a = detect_scope_at("${sup_a}/sub/pkg")?
+        let sub_b = detect_scope_at("${sup_b}/sub")?
+        assert sub_a.scope != sub_b.scope
+        assert sub_a.scope_label == "sub"
+        assert sub_b.scope_label == "sub"
+
+        let lbl_a0 = effective_repo_label(mut db, sub_a.scope, sub_a.scope_label, sub_a.anchor_dir)
+        assert lbl_a0 == "sub"
+        let _ = store_remember(mut db, t3_input(10, sub_a.scope, lbl_a0, .Some("build"), "Super A submodule build.", .None), 1000)?
+
+        let lbl_b = effective_repo_label(mut db, sub_b.scope, sub_b.scope_label, sub_b.anchor_dir)
+        assert lbl_b == "super-b/sub"
+        let _ = store_remember(mut db, t3_input(11, sub_b.scope, lbl_b, .Some("build"), "Super B submodule build.", .None), 2000)?
+
+        let lbl_a1 = effective_repo_label(mut db, sub_a.scope, sub_a.scope_label, sub_a.anchor_dir)
+        assert lbl_a1 == "super-a/sub"
+
+        // 2. Two `--separate-git-dir` checkouts sharing an external gitdirs folder.
+        let gd_a = "${root}/gitdirs/a.git"
+        let gd_b = "${root}/gitdirs/b.git"
+        let co_a = "${root}/team-a/shared-lib"
+        let co_b = "${root}/team-b/shared-lib"
+        std.sys.Fs.make_dir_all(gd_a)?
+        std.sys.Fs.make_dir_all(gd_b)?
+        std.sys.Fs.make_dir_all(co_a)?
+        std.sys.Fs.make_dir_all(co_b)?
+        std.sys.Fs.write("${gd_a}/config", std.bytes.of_str("[remote \"origin\"]\nurl = https://github.com/org-a/shared-lib.git\n"))?
+        std.sys.Fs.write("${gd_b}/config", std.bytes.of_str("[remote \"origin\"]\nurl = https://github.com/org-b/shared-lib.git\n"))?
+        std.sys.Fs.write("${co_a}/.git", std.bytes.of_str("gitdir: ${gd_a}\n"))?
+        std.sys.Fs.write("${co_b}/.git", std.bytes.of_str("gitdir: ${gd_b}\n"))?
+
+        let sep_a = detect_scope_at(co_a)?
+        let sep_b = detect_scope_at(co_b)?
+        assert sep_a.scope != sep_b.scope
+        assert sep_a.scope_label == "shared-lib"
+        assert sep_b.scope_label == "shared-lib"
+
+        let sep_lbl_a0 = effective_repo_label(mut db, sep_a.scope, sep_a.scope_label, sep_a.anchor_dir)
+        assert sep_lbl_a0 == "shared-lib"
+        let _ = store_remember(mut db, t3_input(12, sep_a.scope, sep_lbl_a0, .Some("api"), "Team A shared-lib.", .None), 3000)?
+
+        let sep_lbl_b = effective_repo_label(mut db, sep_b.scope, sep_b.scope_label, sep_b.anchor_dir)
+        assert sep_lbl_b == "team-b/shared-lib"
+        let _ = store_remember(mut db, t3_input(13, sep_b.scope, sep_lbl_b, .Some("api"), "Team B shared-lib.", .None), 4000)?
+
+        let sep_lbl_a1 = effective_repo_label(mut db, sep_a.scope, sep_a.scope_label, sep_a.anchor_dir)
+        assert sep_lbl_a1 == "team-a/shared-lib"
+    }
+}
+
 test "store: init_db_fresh short-circuits when concurrent writer already initialized schema" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         prepare_db_path("/db/raced_init.db")?

@@ -263,7 +263,7 @@ priv fn mcp_handle_brief(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.To
         .Err(e) => return mcp_db_error(e),
     }
     defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
+    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
     let raw_rows = match try brief_rows(mut db, info.scope) {
         .Ok(v) => v,
         .Err(e) => return mcp_db_error(e),
@@ -309,7 +309,7 @@ priv fn mcp_handle_remember(raw_args: str, db_path: str, info: ScopeInfo) -> mcp
     let (scope, scope_label) = if params.scope == "global" {
         ("global", "global")
     } else {
-        let lbl = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
+        let lbl = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
         (info.scope.clone(), lbl)
     }
     let agent = mcp_source_agent()
@@ -365,7 +365,7 @@ priv fn mcp_handle_recall(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.T
         .Err(e) => return mcp_db_error(e),
     }
     defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
+    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
     let raw_rows = match try store_recall(mut db, params.query, info.scope, params.scope, params.limit) {
         .Ok(v) => v,
         .Err(e) => return mcp_db_error(e),
@@ -416,7 +416,7 @@ priv fn mcp_handle_forget(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.T
         .Err(e) => return mcp_db_error(e),
     }
     defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.repo_root)
+    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
     let out = match try store_forget(mut db, params.target, info.scope, repo_label, now_ms) {
         .Ok(.Some(v)) => v,
