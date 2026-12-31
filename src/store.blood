@@ -602,11 +602,43 @@ priv fn escape_like_literal(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
+priv fn query_has_row(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bool needs { std.sys.Fs } {
+    match try db.query_params(sql, params) {
+        .Ok(rs) => !rs.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+/// Checks via O(log N) range seeks on `ix_scope_status(scope, ...)` whether any
+/// row exists outside `(repo_scope, 'global')`, avoiding a full heap scan in the
+/// common single-repo + global case.
+priv fn has_third_scope(mut db: bsqlite.Database, repo_scope: str) -> bool needs { std.sys.Fs } {
+    let (s_lo, s_hi) = if repo_scope < "global" {
+        (repo_scope.clone(), "global")
+    } else {
+        ("global", repo_scope.clone())
+    }
+    if query_has_row(mut db, "SELECT 1 FROM memories WHERE scope < ? LIMIT 1", [bsqlite.OwnedVal.text(s_lo)]) {
+        return true
+    }
+    if query_has_row(
+        mut db,
+        "SELECT 1 FROM memories WHERE scope > ? AND scope < ? LIMIT 1",
+        [bsqlite.OwnedVal.text(s_lo), bsqlite.OwnedVal.text(s_hi)],
+    ) {
+        return true
+    }
+    query_has_row(mut db, "SELECT 1 FROM memories WHERE scope > ? LIMIT 1", [bsqlite.OwnedVal.text(s_hi)])
+}
+
 /// Disambiguates duplicate repository labels across distinct repo scopes by
 /// prepending the parent directory name of `info.anchor_dir` when another repo in
 /// `memories` already uses `info.scope_label` (PRD 5.2).
 priv fn effective_repo_label(mut db: bsqlite.Database, info: ScopeInfo) -> str needs { std.sys.Fs } {
     if info.scope == "global" || info.scope_label.len() == 0 {
+        return info.scope_label.clone()
+    }
+    if !has_third_scope(mut db, info.scope) {
         return info.scope_label.clone()
     }
     let escaped = escape_like_literal(info.scope_label)
@@ -616,10 +648,7 @@ priv fn effective_repo_label(mut db: bsqlite.Database, info: ScopeInfo) -> str n
         bsqlite.OwnedVal.text(info.scope_label),
         bsqlite.OwnedVal.text("%/${escaped}"),
     ]
-    let has_collision = match try db.query_params(sql, params.view_of()) {
-        .Ok(rs) => !rs.is_empty(),
-        .Err(_) => false,
-    }
+    let has_collision = query_has_row(mut db, sql, params.view_of())
     if !has_collision {
         return info.scope_label.clone()
     }
@@ -651,15 +680,23 @@ priv fn brief_line_suffix(source_agent: str, created_at: i64, scope_label: str, 
     "  [${source_agent}, ${age_label(now_ms, created_at)}, ${scope_label}]\n"
 }
 
-/// Loads active repo+global memories with disambiguated `repo_label`, computes
-/// version-chain depth, and sorts per ADR-0004:
+/// Loads up to `max_items` prioritized active repo+global memories together with
+/// `total_active` count, computing multi-hop version-chain depth only when needed
+/// and sorting per ADR-0004:
 /// tier (pinned, topic rules by signal, loose notes) primary; repo before global within tier.
-priv fn brief_rows(mut db: bsqlite.Database, repo_scope: str, repo_label: str) -> Vec<BriefRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn brief_rows(
+    mut db: bsqlite.Database,
+    repo_scope: str,
+    repo_label: str,
+    max_items: u64,
+) -> (Vec<BriefRow>, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params(
-        "SELECT id, scope, scope_label, topic, note, pinned, recall_count, source_agent, created_at FROM memories WHERE status = 'active' AND scope IN (?, 'global')",
+        "SELECT id, scope, scope_label, topic, note, pinned, recall_count, source_agent, created_at, supersedes_id FROM memories WHERE status = 'active' AND scope IN (?, 'global') AND (pinned = 1 OR topic IS NOT NULL)",
         [bsqlite.OwnedVal.text(repo_scope)],
     )?
     let rows: Vec<BriefRow> = []
+    let first_prevs: Vec<Option<str>> = []
+    let need_chain_walk: bool = false
     for r in 0..rs.len() {
         let row_scope = st_cell_str(rs, r, 1) ?? ""
         let row_label = if row_scope == repo_scope {
@@ -667,47 +704,61 @@ priv fn brief_rows(mut db: bsqlite.Database, repo_scope: str, repo_label: str) -
         } else {
             st_cell_str(rs, r, 2) ?? ""
         }
+        let topic = st_cell_opt_str(rs, r, 3)
+        let pinned = st_cell_i64(rs, r, 5) != 0
+        let sup_opt = st_cell_opt_str(rs, r, 9)
+        let is_tier1_chained = !pinned && topic.is_some() && sup_opt.is_some()
+        if is_tier1_chained {
+            need_chain_walk = true
+            first_prevs.push(sup_opt)
+        } else {
+            first_prevs.push(.None)
+        }
         rows.push(BriefRow {
             id: st_cell_str(rs, r, 0) ?? "",
             scope: row_scope,
             scope_label: row_label,
-            topic: st_cell_opt_str(rs, r, 3),
+            topic,
             note: st_cell_str(rs, r, 4) ?? "",
-            pinned: st_cell_i64(rs, r, 5) != 0,
+            pinned,
             recall_count: st_cell_i64(rs, r, 6),
             source_agent: st_cell_str(rs, r, 7) ?? "",
             created_at: st_cell_i64(rs, r, 8),
-            depth: 0,
+            depth: if is_tier1_chained { 1 } else { 0 },
         })
     }
-    let chain_rs = db.query_params(
-        "SELECT id, supersedes_id FROM memories WHERE scope IN (?, 'global') AND topic IS NOT NULL",
-        [bsqlite.OwnedVal.text(repo_scope)],
-    )?
-    let prev_map: Map<str, Option<str>> = Map.new()
-    for r in 0..chain_rs.len() {
-        let id = st_cell_str(chain_rs, r, 0) ?? ""
-        prev_map.insert(id, st_cell_opt_str(chain_rs, r, 1))
-    }
-    for i in 0..rows.len() {
-        if rows[i].topic is .Some(_) {
-            let depth: i64 = 0
-            let cur = rows[i].id.clone()
-            let guard: u64 = 0
-            while guard <= prev_map.len() {
-                guard += 1
-                match prev_map.get_view(cur) {
-                    .Some(next_opt) => match next_opt {
-                        .Some(next_id) => {
-                            depth = depth + 1
-                            cur = next_id.clone()
-                        }
-                        .None => break,
-                    },
-                    .None => break,
+    if need_chain_walk {
+        let chain_rs = db.query_params(
+            "SELECT id, supersedes_id FROM memories WHERE scope IN (?, 'global') AND status IN ('superseded', 'forgotten') AND topic IS NOT NULL AND supersedes_id IS NOT NULL",
+            [bsqlite.OwnedVal.text(repo_scope)],
+        )?
+        if !chain_rs.is_empty() {
+            let prev_map: Map<str, str> = Map.new()
+            for r in 0..chain_rs.len() {
+                let id = st_cell_str(chain_rs, r, 0) ?? ""
+                if st_cell_opt_str(chain_rs, r, 1) is .Some(prev_id) {
+                    let _ = prev_map.insert(id, prev_id)
                 }
             }
-            rows[i].depth = depth
+            let max_hops = prev_map.len() + 1
+            for i in 0..rows.len() {
+                if first_prevs[i] is .Some(first_id) {
+                    let depth: i64 = 1
+                    let cur = first_id.clone()
+                    let guard: u64 = 0
+                    while guard <= max_hops {
+                        guard += 1
+                        match prev_map.get_view(cur) {
+                            .Some(next_id) => {
+                                depth += 1
+                                cur = next_id.to_owned()
+                            }
+                            .None => break,
+                        }
+                    }
+                    rows[i].depth = depth
+                }
+            }
         }
     }
     rows.sort_by { a, b =>
@@ -733,11 +784,68 @@ priv fn brief_rows(mut db: bsqlite.Database, repo_scope: str, repo_label: str) -
         if a.id > b.id { return Ordering.Greater }
         Ordering.Equal
     }
-    rows
+    let tier01_count = rows.len()
+    let count_rs = db.query_params(
+        "SELECT COUNT(*) FROM memories WHERE status = 'active' AND scope IN (?, 'global')",
+        [bsqlite.OwnedVal.text(repo_scope)],
+    )?
+    let total_raw = st_cell_i64(count_rs, 0, 0)
+    let total_active: u64 = if total_raw > 0 { total_raw.to_u64() } else { 0 }
+    let loose_count: u64 = if total_active > tier01_count { total_active - tier01_count } else { 0 }
+    if tier01_count > max_items {
+        rows.truncate(max_items)
+    } else if tier01_count < max_items && loose_count > 0 {
+        let need: u64 = max_items - tier01_count
+        let got: u64 = 0
+        if repo_scope != "global" {
+            let repo_loose_rs = db.query_params(
+                "SELECT id, scope, scope_label, note, source_agent, created_at FROM memories WHERE status = 'active' AND scope = ? AND pinned = 0 AND topic IS NULL ORDER BY created_at DESC, id ASC LIMIT ?",
+                [bsqlite.OwnedVal.text(repo_scope), bsqlite.OwnedVal.Int(need.to_i64())],
+            )?
+            for r in 0..repo_loose_rs.len() {
+                rows.push(BriefRow {
+                    id: st_cell_str(repo_loose_rs, r, 0) ?? "",
+                    scope: st_cell_str(repo_loose_rs, r, 1) ?? "",
+                    scope_label: repo_label.clone(),
+                    topic: .None,
+                    note: st_cell_str(repo_loose_rs, r, 3) ?? "",
+                    pinned: false,
+                    recall_count: 0,
+                    source_agent: st_cell_str(repo_loose_rs, r, 4) ?? "",
+                    created_at: st_cell_i64(repo_loose_rs, r, 5),
+                    depth: 0,
+                })
+            }
+            got = repo_loose_rs.len()
+        }
+        if got < need {
+            let rem = need - got
+            let glob_loose_rs = db.query_params(
+                "SELECT id, scope, scope_label, note, source_agent, created_at FROM memories WHERE status = 'active' AND scope = 'global' AND pinned = 0 AND topic IS NULL ORDER BY created_at DESC, id ASC LIMIT ?",
+                [bsqlite.OwnedVal.Int(rem.to_i64())],
+            )?
+            for r in 0..glob_loose_rs.len() {
+                rows.push(BriefRow {
+                    id: st_cell_str(glob_loose_rs, r, 0) ?? "",
+                    scope: st_cell_str(glob_loose_rs, r, 1) ?? "",
+                    scope_label: st_cell_str(glob_loose_rs, r, 2) ?? "",
+                    topic: .None,
+                    note: st_cell_str(glob_loose_rs, r, 3) ?? "",
+                    pinned: false,
+                    recall_count: 0,
+                    source_agent: st_cell_str(glob_loose_rs, r, 4) ?? "",
+                    created_at: st_cell_i64(glob_loose_rs, r, 5),
+                    depth: 0,
+                })
+            }
+        }
+    }
+    (rows, total_active)
 }
 
 priv fn render_brief(
     rows: Vec<BriefRow>,
+    total_active: u64,
     repo_label: str,
     max_bytes: u64,
     max_items: u64,
@@ -752,7 +860,7 @@ priv fn render_brief(
             text: t,
             items: [],
             topics_in_use: [],
-            omitted: rows.len(),
+            omitted: total_active,
             bytes: t_len,
         }
     }
@@ -766,7 +874,7 @@ priv fn render_brief(
         let prefix = brief_line_prefix(n, r.pinned, r.topic)
         let suffix = brief_line_suffix(r.source_agent, r.created_at, r.scope_label, now_ms)
         let full_line = "${prefix}${r.note}${suffix}"
-        let rem_if_included: u64 = rows.len() - (included + 1)
+        let rem_if_included: u64 = if total_active > included + 1 { total_active - (included + 1) } else { 0 }
         let footer_if_included: u64 = if rem_if_included > 0 {
             "(+${rem_if_included} more, use recall)\n".len()
         } else {
@@ -838,7 +946,7 @@ priv fn render_brief(
             stopped = true
         }
     }
-    let omitted: u64 = if rows.len() > included { rows.len() - included } else { 0 }
+    let omitted: u64 = if total_active > included { total_active - included } else { 0 }
     if omitted > 0 {
         let footer = "(+${omitted} more, use recall)\n"
         if text.len() + footer.len() <= max_bytes {
@@ -887,8 +995,8 @@ priv fn render_brief_on_db(
     now_ms: i64,
 ) -> BriefRender needs { std.sys.Fs } fails { bsqlite.Error } {
     let repo_label = effective_repo_label(mut db, info)
-    let rows = brief_rows(mut db, info.scope, repo_label)?
-    render_brief(rows, repo_label, max_bytes, max_items, now_ms)
+    let (rows, total_active) = brief_rows(mut db, info.scope, repo_label, max_items)?
+    render_brief(rows, total_active, repo_label, max_bytes, max_items, now_ms)
 }
 
 /// Returns the prioritized, byte-budgeted opening brief for `info` + `global`.
@@ -1301,11 +1409,11 @@ priv fn resolve_target(
             .None => return .None,
         }
         if n == 0 { return .None }
-        let rows = match try brief_rows(mut db, repo_scope, repo_label) {
+        let (rows, total_active) = match try brief_rows(mut db, repo_scope, repo_label, DEFAULT_MAX_ITEMS) {
             .Ok(v) => v,
             .Err(_) => return .None,
         }
-        let rendered = render_brief(rows, repo_label, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, now_ms)
+        let rendered = render_brief(rows, total_active, repo_label, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, now_ms)
         if n > rendered.items.len() { return .None }
         let id = rendered.items[(n - 1)].id.clone()
         return load_row_by_id(mut db, id)
