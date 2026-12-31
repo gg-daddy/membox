@@ -1048,3 +1048,58 @@ test "search: similar_topics tie-breaks by bm25 rank then topic then note and st
         assert res_early.similar_topics[4].note == "sapphire emerald e-note"
     }
 }
+
+test "store: brief multi-hop chain depth, bounded tier-2 loose notes, and third-scope range seeks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/brief_perf_invariants.db"
+        // Exercise scope < "global" ("arepo:1") as well as scope > "global" ("zrepo:2").
+        let early_scope = t3_scope("arepo:1", "svc", "/work/team-a/svc")
+        let late_scope = t3_scope("zrepo:2", "svc", "/work/team-b/svc")
+
+        // Single-repo + global (0 third scopes): returns bare "svc".
+        t3_set_clock(1000)
+        let _ = store_remember(db_path, early_scope, t3_req(1, .Some("hop3"), "v1", false, .None))?
+        t3_set_clock(1100)
+        let _ = store_remember(db_path, early_scope, t3_req(2, .Some("hop3"), "v2", false, .None))?
+        t3_set_clock(1200)
+        let _ = store_forget(db_path, early_scope, "hop3")?
+        t3_set_clock(1300)
+        let _ = store_remember(db_path, early_scope, t3_req(3, .Some("hop3"), "v3", false, .None))?
+        t3_set_clock(1400)
+        let _ = store_remember(db_path, early_scope, t3_req(4, .Some("hop3"), "v4", false, .None))?
+
+        // Newer topic with depth 2 (v1 -> v2 -> v3) has signal 2 < hop3's signal 4 (recall 1 from supersede + depth 3).
+        t3_set_clock(2000)
+        let _ = store_remember(db_path, early_scope, t3_req(5, .Some("hop2"), "w1", false, .None))?
+        t3_set_clock(2100)
+        let _ = store_remember(db_path, early_scope, t3_req(6, .Some("hop2"), "w2", false, .None))?
+
+        // Add repo and global loose notes exceeding max_items = 4.
+        for i in 0..4 {
+            t3_set_clock(3000 + (i.to_i64() * 100))
+            let _ = store_remember(db_path, early_scope, t3_req(10 + i, .None, "repo loose ${i}", false, .None))?
+            let _ = store_remember(db_path, early_scope, t3_req(20 + i, .None, "global loose ${i}", true, .None))?
+        }
+
+        t3_set_clock(5000)
+        let b_single = store_brief(db_path, early_scope, DEFAULT_MAX_BYTES, 4)?
+        assert b_single.repo == "svc"
+        assert b_single.items.len() == 4
+        assert b_single.omitted == 6
+        assert b_single.items[0].topic == .Some("hop3")
+        assert b_single.items[1].topic == .Some("hop2")
+        assert b_single.items[2].note == "repo loose 3"
+        assert b_single.items[3].note == "repo loose 2"
+
+        // Global-scope brief never double-counts or duplicates global loose rows.
+        let b_glob = store_brief(db_path, global_scope_info(), DEFAULT_MAX_BYTES, 10)?
+        assert b_glob.repo == "global"
+        assert b_glob.items.len() == 4
+        assert b_glob.omitted == 0
+
+        // Adding a third scope ("zrepo:2" > "global") triggers disambiguation for both scopes.
+        let r_late = store_remember(db_path, late_scope, t3_req(30, .Some("late"), "late note", false, .None))?
+        assert r_late.scope_label == "team-b/svc"
+        assert store_brief(db_path, early_scope, DEFAULT_MAX_BYTES, 4)?.repo == "team-a/svc"
+    }
+}
