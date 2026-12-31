@@ -89,21 +89,7 @@ priv fn acc_run_mcp_in(args: Vec<str>, cwd: str, stdin_lines: Vec<str>, seed: u6
 }
 
 priv fn acc_run_mcp(args: Vec<str>, stdin_lines: Vec<str>, seed: u64) -> AccRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed } {
-    provide { std.sys.Stdio.Capture, AccRandom(seed) } {
-        let feed = ""
-        for i in 0..stdin_lines.len() {
-            feed.push(stdin_lines[i])
-            feed.push("\n")
-        }
-        if feed.len() > 0 {
-            std.sys.Stdio.Capture.feed_text(feed)
-        }
-        let code = cli_run(args)
-        let out = std.sys.Stdio.Capture.stdout_text()?
-        let err = std.sys.Stdio.Capture.stderr_text()?
-        let lines = acc_nonempty_lines(out)
-        AccRun { code, out, err, lines }
-    }
+    acc_run_mcp_in(args, ".", stdin_lines, seed)?
 }
 
 priv fn acc_mcp_init(id: i64, proto: str) -> str {
@@ -186,9 +172,14 @@ test "acceptance: zero-config cold start auto-creates nested DB directory and ex
         assert std.sys.Fs.exists(default_dir)?
         assert std.sys.Fs.exists(default_db)?
 
-        let db = open_for_read(default_db)?
+        let db = bsqlite.Database.open(default_db)?
         defer bsqlite.Database.close(move db)
-        assert schema_ready(mut db)
+        let meta = db.query("SELECT value FROM meta WHERE key = 'schema_version'")?
+        assert (match meta.cell(0, 0) { .Some(v) => v.as_str() ?? "", .None => "" }) == "1"
+
+        provide { std.sys.Stdio.Capture, AccRandom(4) } {
+            assert cli_run(["--json"]) == 0
+        }
     }
 
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
@@ -275,7 +266,7 @@ test "acceptance: CLI and MCP cross-visibility, CJK recall, forget targets and h
             acc_mcp_call(7, "remember", "{\"note\":\"Deploy from the release branch only.\",\"topic\":\"deploy-branch\"}"),
             acc_mcp_call(8, "remember", "{\"note\":\"Loose note written from MCP.\"}"),
         ]
-        let m1 = acc_run_mcp(["mcp"], mcp_reqs, 201)?
+        let m1 = acc_run_mcp([], mcp_reqs, 201)?
         assert m1.code == 0
         assert m1.err == ""
         assert m1.lines.len() == 8
@@ -370,7 +361,7 @@ test "acceptance: CLI and MCP cross-visibility, CJK recall, forget targets and h
             acc_mcp_call(3, "forget", "{\"target\":\"1\"}"),
             acc_mcp_call(4, "forget", "{\"target\":\"no-such-target\"}"),
         ]
-        let m2 = acc_run_mcp(["mcp"], mcp_forget_reqs, 401)?
+        let m2 = acc_run_mcp([], mcp_forget_reqs, 401)?
         assert m2.code == 0
         assert m2.lines.len() == 4
         let mf_repeat = acc_parse_jsonrpc(m2.lines[1])?.get("result")?.get("structuredContent")?
@@ -461,7 +452,7 @@ test "acceptance: early pinned rule survives 40 newer loose notes at #1 in CLI a
         assert cfirst.get("pinned")?.as_bool() == .Some(true)
 
         // MCP brief with default budget
-        let m = acc_run_mcp(["mcp"], [
+        let m = acc_run_mcp([], [
             acc_mcp_init(1, "2025-11-25"),
             acc_mcp_inited(),
             acc_mcp_call(2, "brief", "{}"),
@@ -819,5 +810,244 @@ test "acceptance: duplicate-named repos, repo named global, and colliding git su
         let vsa = std.json.Value.parse(c_sub_a_brief.out)?.get("data")?
         assert vsa.get("repo")?.as_str() == .Some("super-a/sub")
         assert vsa.get("items")?.at(0)?.get("scope")?.as_str() == .Some("super-a/sub")
+    }
+}
+
+test "acceptance: disambiguated byte-budget-edge numeric list targets match across CLI and MCP" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(0))
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.millis(10_000))
+        std.sys.Env.Test.set("HOME", "/home/budget-tester")
+        std.sys.Env.Test.set("MEMBOX_AGENT", "codex")
+
+        let repo_a = "/work/organization-alpha/app"
+        let repo_b = "/work/organization-beta/app"
+        std.sys.Fs.make_dir_all("${repo_a}/.git")?
+        std.sys.Fs.make_dir_all("${repo_b}/.git")?
+        let db_path = "/db/acc_budget_disambig.db"
+
+        let pad = ""
+        for _ in 0..18 { pad.push("0123456789") }
+
+        // Seed 20 pinned memories in Repo A via cli_run_in while label is still "app" (3 bytes).
+        for i in 0..20 {
+            let idx = i + 1
+            let topic = if idx < 10 { "p0${idx}" } else { "p${idx}" }
+            let r_a = acc_run_cli_in(
+                ["remember", pad.clone(), "--topic", topic, "--pin", "--agent", "codex", "--db", db_path.clone(), "--json"],
+                repo_a,
+                1000 + idx,
+            )?
+            assert r_a.code == 0
+            assert std.json.Value.parse(r_a.out)?.get("data")?.get("scope_label")?.as_str() == .Some("app")
+        }
+
+        // Repo B writes via mcp_run_in, shifting Repo A's effective label to "organization-alpha/app" (22 bytes).
+        let m_b = acc_run_mcp_in(
+            ["--db", db_path.clone()],
+            repo_b,
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "remember", "{\"note\":\"Beta repo rule.\",\"topic\":\"b-rule\"}"),
+            ],
+            1100,
+        )?
+        assert m_b.code == 0
+        assert acc_parse_jsonrpc(m_b.lines[1])?.get("result")?.get("structuredContent")?.get("scope_label")?.as_str() == .Some("organization-beta/app")
+
+        // Bare CLI brief and default MCP brief both include 18 items and omit #19 and #20 under the 4096-byte budget.
+        let cli_brief = acc_run_cli_in(["--db", db_path.clone(), "--json"], repo_a, 1101)?
+        assert cli_brief.code == 0
+        let cli_data = std.json.Value.parse(cli_brief.out)?.get("data")?
+        assert cli_data.get("repo")?.as_str() == .Some("organization-alpha/app")
+        assert cli_data.get("items")?.len() == 18
+        assert cli_data.get("omitted")?.as_u64() == .Some(2)
+        let id_18 = cli_data.get("items")?.at(17)?.get("id")?.as_str() ?? ""
+
+        let mcp_brief = acc_run_mcp_in(
+            ["--db", db_path.clone()],
+            repo_a,
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "brief", "{}"),
+                acc_mcp_call(3, "forget", "{\"target\":\"19\"}"),
+            ],
+            1102,
+        )?
+        assert mcp_brief.code == 0
+        let mcp_sc = acc_parse_jsonrpc(mcp_brief.lines[1])?.get("result")?.get("structuredContent")?
+        assert mcp_sc.get("repo")?.as_str() == .Some("organization-alpha/app")
+        assert mcp_sc.get("items")?.len() == 18
+        assert (mcp_sc.get("items")?.at(17)?.get("id")?.as_str() ?? "") == id_18
+        assert acc_parse_jsonrpc(mcp_brief.lines[2])?.get("result")?.get("isError")?.as_bool() == .Some(true)
+
+        // CLI history and forget reject omitted list number 19, while history 18 and MCP forget 18 resolve id_18.
+        let hist_19 = acc_run_cli_in(["history", "19", "--db", db_path.clone(), "--json"], repo_a, 1103)?
+        assert hist_19.code == 3
+        let fg_19 = acc_run_cli_in(["forget", "19", "--db", db_path.clone(), "--json"], repo_a, 1104)?
+        assert fg_19.code == 3
+
+        let hist_18 = acc_run_cli_in(["history", "18", "--db", db_path.clone(), "--json"], repo_a, 1105)?
+        assert hist_18.code == 0
+        let h18_item = std.json.Value.parse(hist_18.out)?.get("data")?.get("items")?.at(0)?
+        assert (h18_item.get("id")?.as_str() ?? "") == id_18
+        assert h18_item.get("scope_label")?.as_str() == .Some("organization-alpha/app")
+
+        let mcp_fg_18 = acc_run_mcp_in(
+            ["--db", db_path],
+            repo_a,
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "forget", "{\"target\":\"18\"}"),
+            ],
+            1106,
+        )?
+        assert mcp_fg_18.code == 0
+        let fg18_sc = acc_parse_jsonrpc(mcp_fg_18.lines[1])?.get("result")?.get("structuredContent")?
+        assert (fg18_sc.get("id")?.as_str() ?? "") == id_18
+        assert fg18_sc.get("unchanged")?.as_bool() == .Some(false)
+    }
+}
+
+test "acceptance: symlinked workspaces and linked worktrees of separate-git-dir and submodules share scope across CLI and MCP" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(1000))
+        let tmp = std.r#test.TempDir.with_prefix("membox-acc-sym-linked")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db_path = "${root}/shared/sym_linked.db"
+        std.sys.Env.Test.set("HOME", "${root}/home")
+        std.sys.Env.Test.set("MEMBOX_AGENT", "opencode")
+
+        // 1. Colliding --separate-git-dir checkouts + linked worktree + symlinked workspace directory.
+        let gd_a = "${root}/gitdirs/a.git"
+        let gd_b = "${root}/gitdirs/b.git"
+        let sep_a = "${root}/team-a/service"
+        let sep_a_wt = "${root}/wt-pool/service-wt"
+        let sep_a_link = "${root}/links/service-link"
+        let sep_b = "${root}/team-b/service"
+        std.sys.Fs.make_dir_all("${gd_a}/worktrees/service-wt")?
+        std.sys.Fs.make_dir_all(gd_b)?
+        std.sys.Fs.make_dir_all(sep_a)?
+        std.sys.Fs.make_dir_all("${sep_a_wt}/sub")?
+        std.sys.Fs.make_dir_all("${root}/links")?
+        std.sys.Fs.make_dir_all(sep_b)?
+        std.sys.Fs.write("${gd_a}/config", std.bytes.of_str("[core]\n\tbare = false\n\tworktree = ../../team-a/service\n"))?
+        std.sys.Fs.write("${sep_a}/.git", std.bytes.of_str("gitdir: ${gd_a}\n"))?
+        std.sys.Fs.write("${gd_a}/worktrees/service-wt/commondir", std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write("${sep_a_wt}/.git", std.bytes.of_str("gitdir: ${gd_a}/worktrees/service-wt\n"))?
+        std.sys.Fs.symlink(sep_a, sep_a_link)?
+        std.sys.Fs.write("${sep_b}/.git", std.bytes.of_str("gitdir: ${gd_b}\n"))?
+
+        // Write from linked worktree via MCP before collision ("service"), then collide from sep_b via CLI ("team-b/service").
+        let m_sep_wt = acc_run_mcp_in(
+            ["--db", db_path.clone()],
+            "${sep_a_wt}/sub",
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "remember", "{\"note\":\"Team A service rule.\",\"topic\":\"svc-rule\",\"pin\":true}"),
+            ],
+            1201,
+        )?
+        assert m_sep_wt.code == 0
+        let sep_wt_sc = acc_parse_jsonrpc(m_sep_wt.lines[1])?.get("result")?.get("structuredContent")?
+        let sep_a_scope = sep_wt_sc.get("scope")?.as_str() ?? ""
+        assert sep_wt_sc.get("scope_label")?.as_str() == .Some("service")
+
+        let c_sep_b = acc_run_cli_in(
+            ["remember", "Team B service rule.", "--topic", "svc-rule", "--db", db_path.clone(), "--json"],
+            sep_b,
+            1202,
+        )?
+        assert c_sep_b.code == 0
+        assert std.json.Value.parse(c_sep_b.out)?.get("data")?.get("scope_label")?.as_str() == .Some("team-b/service")
+
+        // Read from symlinked workspace via CLI and from linked worktree via MCP: both report "team-a/service".
+        let c_sep_link = acc_run_cli_in(["--db", db_path.clone(), "--json"], sep_a_link, 1203)?
+        assert c_sep_link.code == 0
+        let sep_link_data = std.json.Value.parse(c_sep_link.out)?.get("data")?
+        assert sep_link_data.get("repo")?.as_str() == .Some("team-a/service")
+        assert sep_link_data.get("items")?.len() == 1
+        assert sep_link_data.get("items")?.at(0)?.get("scope")?.as_str() == .Some("team-a/service")
+
+        let m_sep_check = acc_run_mcp_in(
+            ["--db", db_path.clone()],
+            sep_a_wt,
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "brief", "{}"),
+                acc_mcp_call(3, "recall", "{\"query\":\"service\",\"scope\":\"repo\"}"),
+            ],
+            1204,
+        )?
+        assert m_sep_check.code == 0
+        assert acc_parse_jsonrpc(m_sep_check.lines[1])?.get("result")?.get("structuredContent")?.get("repo")?.as_str() == .Some("team-a/service")
+        let sep_rec = acc_parse_jsonrpc(m_sep_check.lines[2])?.get("result")?.get("structuredContent")?.get("results")?
+        assert sep_rec.len() == 1
+        assert (sep_rec.at(0)?.get("scope")?.as_str() ?? "") == sep_a_scope
+        assert sep_rec.at(0)?.get("scope_label")?.as_str() == .Some("team-a/service")
+
+        // 2. Colliding git submodules + linked worktree + symlinked workspace directory.
+        let sup_a = "${root}/super-a"
+        let sup_b = "${root}/super-b"
+        let sub_a_wt = "${root}/wt-pool/sub-a-wt"
+        let sub_a_link = "${root}/links/sub-a-link"
+        std.sys.Fs.make_dir_all("${sup_a}/.git/modules/sub/worktrees/sub-a-wt")?
+        std.sys.Fs.make_dir_all("${sup_b}/.git/modules/sub")?
+        std.sys.Fs.make_dir_all("${sup_a}/sub")?
+        std.sys.Fs.make_dir_all(sub_a_wt)?
+        std.sys.Fs.make_dir_all("${sup_b}/sub")?
+        std.sys.Fs.write("${sup_a}/.git/modules/sub/config", std.bytes.of_str("[core]\n\tbare = false\n\tworktree = ../../../sub\n"))?
+        std.sys.Fs.write("${sup_b}/.git/modules/sub/config", std.bytes.of_str("[core]\n\tbare = false\n\tworktree = ../../../sub\n"))?
+        std.sys.Fs.write("${sup_a}/sub/.git", std.bytes.of_str("gitdir: ../.git/modules/sub\n"))?
+        std.sys.Fs.write("${sup_a}/.git/modules/sub/worktrees/sub-a-wt/commondir", std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write("${sub_a_wt}/.git", std.bytes.of_str("gitdir: ${sup_a}/.git/modules/sub/worktrees/sub-a-wt\n"))?
+        std.sys.Fs.symlink("${sup_a}/sub", sub_a_link)?
+        std.sys.Fs.write("${sup_b}/sub/.git", std.bytes.of_str("gitdir: ../.git/modules/sub\n"))?
+
+        let c_sub_link = acc_run_cli_in(
+            ["remember", "Super A submodule v1.", "--topic", "mod-build", "--db", db_path.clone(), "--json"],
+            sub_a_link,
+            1205,
+        )?
+        assert c_sub_link.code == 0
+        assert std.json.Value.parse(c_sub_link.out)?.get("data")?.get("scope_label")?.as_str() == .Some("sub")
+
+        let c_sub_b = acc_run_cli_in(
+            ["remember", "Super B submodule v1.", "--topic", "mod-build", "--db", db_path.clone(), "--json"],
+            "${sup_b}/sub",
+            1206,
+        )?
+        assert c_sub_b.code == 0
+        assert std.json.Value.parse(c_sub_b.out)?.get("data")?.get("scope_label")?.as_str() == .Some("super-b/sub")
+
+        // Evolve from submodule's linked worktree via MCP and inspect history from primary checkout via CLI.
+        let m_sub_wt = acc_run_mcp_in(
+            ["--db", db_path.clone()],
+            sub_a_wt,
+            [
+                acc_mcp_init(1, "2025-11-25"),
+                acc_mcp_inited(),
+                acc_mcp_call(2, "remember", "{\"note\":\"Super A submodule v2 from linked wt.\",\"topic\":\"mod-build\"}"),
+                acc_mcp_call(3, "brief", "{}"),
+            ],
+            1207,
+        )?
+        assert m_sub_wt.code == 0
+        assert acc_parse_jsonrpc(m_sub_wt.lines[1])?.get("result")?.get("structuredContent")?.get("scope_label")?.as_str() == .Some("super-a/sub")
+        assert acc_parse_jsonrpc(m_sub_wt.lines[2])?.get("result")?.get("structuredContent")?.get("repo")?.as_str() == .Some("super-a/sub")
+
+        let c_sub_hist = acc_run_cli_in(["history", "mod-build", "--db", db_path, "--json"], "${sup_a}/sub", 1208)?
+        assert c_sub_hist.code == 0
+        let sub_hist_items = std.json.Value.parse(c_sub_hist.out)?.get("data")?.get("items")?
+        assert sub_hist_items.len() == 2
+        assert sub_hist_items.at(0)?.get("scope_label")?.as_str() == .Some("super-a/sub")
+        assert sub_hist_items.at(1)?.get("note")?.as_str() == .Some("Super A submodule v2 from linked wt.")
     }
 }

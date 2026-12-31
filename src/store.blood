@@ -41,7 +41,6 @@ priv struct RememberInput {
     pub global: bool
     pub pin: Option<bool>
     pub source_agent: str
-    pub id_override: Option<str>
 }
 
 priv struct RememberResult {
@@ -98,7 +97,6 @@ priv struct RecallRow {
     pub topic: Option<str>
     pub note: str
     pub pinned: bool
-    pub recall_count: Option<i64>
     pub created_at: i64
     pub rank: f64
     pub truncated: bool
@@ -145,18 +143,9 @@ priv fn utf8_truncate_ellipsis(s: str, max_bytes: u64) -> str {
     "${head}..."
 }
 
-/// Truncates `s` to `max_bytes` without an ellipsis (used for hard response caps).
-priv fn utf8_truncate(s: str, max_bytes: u64) -> str {
-    utf8_prefix(s, max_bytes)
-}
-
 // ---------------------------------------------------------------------------
 // Database path, 0700/0600 permissions, and mb_ ID allocation (ADR-0002)
 // ---------------------------------------------------------------------------
-
-priv fn make_memory_id(seq: u64) -> str {
-    "mb_${hex16_u64(seq)}"
-}
 
 priv fn random_memory_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
     let raw = std.sys.Random.bytes(8)?
@@ -268,7 +257,7 @@ priv fn ensure_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoEr
 
 priv fn prepare_db_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if path.len() == 0 || path == ":memory:" {
-        return ()
+        return
     }
     let dir = dirname_resolved(path)
     ensure_private_dir(dir)?
@@ -276,7 +265,8 @@ priv fn prepare_db_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError 
     ensure_private_file(resolved)?
 }
 
-priv fn prepare_store_path(path: str) needs { std.sys.Fs } fails { StoreError } {
+/// Ensures the database parent directory (`0700`) and file (`0600`) exist and are usable.
+priv fn store_prepare(path: str) needs { std.sys.Fs } fails { StoreError } {
     match try prepare_db_path(path) {
         .Ok(_) => (),
         .Err(e) => fail StoreError.PrepareDb(e),
@@ -334,7 +324,7 @@ priv fn memory_row_from_rs(rs: bsqlite.RowSet, r: u64) -> MemoryRow {
     }
 }
 
-const MEMORY_COLS: str = "rowid, id, scope, scope_label, topic, note, pinned, recall_count, status, supersedes_id, source_agent, created_at"
+priv const MEMORY_COLS: str = "rowid, id, scope, scope_label, topic, note, pinned, recall_count, status, supersedes_id, source_agent, created_at"
 
 priv fn load_row_by_id(mut db: bsqlite.Database, id: str) -> Option<MemoryRow> needs { std.sys.Fs } {
     let sql = "SELECT ${MEMORY_COLS} FROM memories WHERE id = ?"
@@ -351,7 +341,7 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqli
     db.set_busy_timeout(std.time.millis(5000))
     let _ = db.exec("PRAGMA journal_mode=WAL;")?
     let _ = db.exec("PRAGMA foreign_keys=ON;")?
-    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| {
+    db.transaction_immediate { tx =>
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, scope TEXT NOT NULL, scope_label TEXT NOT NULL, topic TEXT, note TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)), recall_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'forgotten')), supersedes_id TEXT REFERENCES memories(id), source_agent TEXT NOT NULL DEFAULT 'unknown', created_at INTEGER NOT NULL);")?
         let _ = tx.exec("CREATE UNIQUE INDEX IF NOT EXISTS ux_active_topic ON memories(scope, topic) WHERE topic IS NOT NULL AND status = 'active';")?
@@ -359,8 +349,7 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqli
         let _ = tx.exec("CREATE INDEX IF NOT EXISTS ix_supersedes ON memories(supersedes_id);")?
         let _ = tx.exec("CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(topic, note, cjk, tokenize = 'unicode61');")?
         let _ = tx.exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');")?
-        ()
-    })?
+    }?
 }
 
 priv fn is_uninitialized_db_file(path: str) -> bool needs { std.sys.Fs } {
@@ -431,7 +420,7 @@ priv fn init_db_once(path: str, attempt: u64) needs { std.sys.Fs, std.sys.Clock 
     db.set_busy_timeout(std.time.millis(5000))
     if schema_ready(mut db) {
         bsqlite.Database.close(move db)
-        return ()
+        return
     }
     let init_res = try init_schema(mut db)
     bsqlite.Database.close(move db)
@@ -449,7 +438,7 @@ priv fn init_db_once(path: str, attempt: u64) needs { std.sys.Fs, std.sys.Clock 
 
 priv fn ensure_db_initialized(path: str, attempt: u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if path.len() == 0 || path == ":memory:" {
-        return ()
+        return
     }
     let lock_file = "${path}.init.lock"
     try {
@@ -520,7 +509,7 @@ priv fn open_for_write(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sy
 }
 
 priv fn open_store_read(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    prepare_store_path(path)?
+    store_prepare(path)?
     match try open_for_read(path) {
         .Ok(db) => db,
         .Err(e) => fail StoreError.Sqlite(e),
@@ -528,10 +517,68 @@ priv fn open_store_read(path: str) -> bsqlite.Database needs { std.sys.Fs, std.s
 }
 
 priv fn open_store_write(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    prepare_store_path(path)?
+    store_prepare(path)?
     match try open_for_write(path) {
         .Ok(db) => db,
         .Err(e) => fail StoreError.Sqlite(e),
+    }
+}
+
+priv fn rollback_if_active(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if db.is_in_transaction() {
+        match try db.exec("ROLLBACK") {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Runs `body` inside an immediate write transaction (`BEGIN IMMEDIATE` / `COMMIT`,
+/// rolling back on error) and retries `bsqlite.Error.Busy` up to 5 times with
+/// exponential backoff (50ms, 100ms, 200ms, 400ms, 800ms).
+@inline
+priv fn with_immediate_tx_retry<T>(
+    mut db: bsqlite.Database,
+    body: |mut bsqlite.Database| -> Result<T, bsqlite.Error> from { body },
+) -> T needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    defer rollback_if_active(mut db)
+    let attempt: u64 = 0
+    let done: Option<T> = .None
+    while done.is_none() && attempt <= 5 {
+        let step_err: Option<bsqlite.Error> = match try db.exec("BEGIN IMMEDIATE") {
+            .Err(e) => .Some(e),
+            .Ok(_) => match move body(mut db) {
+                .Err(e) => {
+                    rollback_if_active(mut db)
+                    .Some(e)
+                }
+                .Ok(val) => match try db.exec("COMMIT") {
+                    .Ok(_) => {
+                        done = .Some(val)
+                        .None
+                    }
+                    .Err(ce) => {
+                        rollback_if_active(mut db)
+                        .Some(ce)
+                    }
+                },
+            },
+        }
+        if step_err is .Some(err) {
+            match err {
+                .Busy => {
+                    attempt += 1
+                    if attempt > 5 { fail bsqlite.Error.Busy }
+                    let factor: u64 = 1 << (attempt - 1)
+                    std.time.sleep(std.time.millis((50 * factor).to_i64()))
+                }
+                e => fail e,
+            }
+        }
+    }
+    match move done {
+        .Some(v) => v,
+        .None => fail bsqlite.Error.Busy,
     }
 }
 
@@ -543,27 +590,40 @@ priv fn store_now_ms() -> i64 needs { std.sys.Clock } {
 // Dynamic Scope label disambiguation (PRD 5.2)
 // ---------------------------------------------------------------------------
 
-/// Disambiguates duplicate repository labels across distinct repo scopes by
-/// prepending the parent directory name of `anchor_dir` when another repo in
-/// `memories` already uses `base_label` (PRD 5.2).
-priv fn effective_repo_label(mut db: bsqlite.Database, scope: str, base_label: str, anchor_dir: str) -> str needs { std.sys.Fs } {
-    if scope == "global" || base_label.len() == 0 {
-        return base_label.clone()
+priv fn escape_like_literal(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b == '%' || b == '_' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
     }
-    let sql = "SELECT 1 FROM memories WHERE scope != ? AND scope != 'global' AND (scope_label = ? OR scope_label LIKE ?) LIMIT 1"
+    out.to_str() ?? s.clone()
+}
+
+/// Disambiguates duplicate repository labels across distinct repo scopes by
+/// prepending the parent directory name of `info.anchor_dir` when another repo in
+/// `memories` already uses `info.scope_label` (PRD 5.2).
+priv fn effective_repo_label(mut db: bsqlite.Database, info: ScopeInfo) -> str needs { std.sys.Fs } {
+    if info.scope == "global" || info.scope_label.len() == 0 {
+        return info.scope_label.clone()
+    }
+    let escaped = escape_like_literal(info.scope_label)
+    let sql = "SELECT 1 FROM memories WHERE scope != ? AND scope != 'global' AND (scope_label = ? OR scope_label LIKE ? ESCAPE '\\') LIMIT 1"
     let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(scope),
-        bsqlite.OwnedVal.text(base_label),
-        bsqlite.OwnedVal.text("%/${base_label}"),
+        bsqlite.OwnedVal.text(info.scope),
+        bsqlite.OwnedVal.text(info.scope_label),
+        bsqlite.OwnedVal.text("%/${escaped}"),
     ]
     let has_collision = match try db.query_params(sql, params.view_of()) {
         .Ok(rs) => !rs.is_empty(),
         .Err(_) => false,
     }
     if !has_collision {
-        return base_label.clone()
+        return info.scope_label.clone()
     }
-    disambiguate_scope_label(base_label, anchor_dir)
+    disambiguate_scope_label(info.scope_label, info.anchor_dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -624,7 +684,7 @@ priv fn brief_rows(mut db: bsqlite.Database, repo_scope: str, repo_label: str) -
         "SELECT id, supersedes_id FROM memories WHERE scope IN (?, 'global') AND topic IS NOT NULL",
         [bsqlite.OwnedVal.text(repo_scope)],
     )?
-    let prev_map: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    let prev_map: Map<str, Option<str>> = Map.new()
     for r in 0..chain_rs.len() {
         let id = st_cell_str(chain_rs, r, 0) ?? ""
         prev_map.insert(id, st_cell_opt_str(chain_rs, r, 1))
@@ -650,9 +710,9 @@ priv fn brief_rows(mut db: bsqlite.Database, repo_scope: str, repo_label: str) -
             rows[i].depth = depth
         }
     }
-    rows.sort_by(|a: BriefRow, b: BriefRow| -> Ordering {
-        let a_topic = match a.topic { .Some(_) => true, .None => false }
-        let b_topic = match b.topic { .Some(_) => true, .None => false }
+    rows.sort_by { a, b =>
+        let a_topic = a.topic.is_some()
+        let b_topic = b.topic.is_some()
         let a_tier: u64 = if a.pinned { 0 } else if a_topic { 1 } else { 2 }
         let b_tier: u64 = if b.pinned { 0 } else if b_topic { 1 } else { 2 }
         if a_tier < b_tier { return Ordering.Less }
@@ -672,7 +732,7 @@ priv fn brief_rows(mut db: bsqlite.Database, repo_scope: str, repo_label: str) -
         if a.id < b.id { return Ordering.Less }
         if a.id > b.id { return Ordering.Greater }
         Ordering.Equal
-    })
+    }
     rows
 }
 
@@ -685,7 +745,7 @@ priv fn render_brief(
 ) -> BriefRender {
     let text = "membox  repo: ${repo_label}  +  global\n"
     if text.len() > max_bytes {
-        let t = utf8_truncate(text, max_bytes)
+        let t = utf8_prefix(text, max_bytes)
         let t_len = t.len()
         return BriefRender {
             repo: repo_label.clone(),
@@ -807,7 +867,7 @@ priv fn render_brief(
             k -= 1
         }
     }
-    let final_text = if text.len() > max_bytes { utf8_truncate(text, max_bytes) } else { text }
+    let final_text = if text.len() > max_bytes { utf8_prefix(text, max_bytes) } else { text }
     let final_bytes = final_text.len()
     BriefRender {
         repo: repo_label.clone(),
@@ -826,7 +886,7 @@ priv fn render_brief_on_db(
     max_items: u64,
     now_ms: i64,
 ) -> BriefRender needs { std.sys.Fs } fails { bsqlite.Error } {
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
+    let repo_label = effective_repo_label(mut db, info)
     let rows = brief_rows(mut db, info.scope, repo_label)?
     render_brief(rows, repo_label, max_bytes, max_items, now_ms)
 }
@@ -929,7 +989,7 @@ priv fn store_remember_tx(
     let eff_scope_label = if is_global {
         "global"
     } else {
-        effective_repo_label(mut tx, info.scope, info.scope_label, info.anchor_dir)
+        effective_repo_label(mut tx, info)
     }
     let (active_cand, latest_prior): (Option<ActiveCandidate<ExistingActiveRow>>, Option<str>) = match input.topic {
         .Some(t) => {
@@ -977,8 +1037,9 @@ priv fn store_remember_tx(
         }
     }
     let plan = plan_remember(input.topic.is_some(), move active_cand, move latest_prior, input.pin)
+    let active_str = status_to_str(Status.Active)
     match move plan {
-        .Unchanged { existing, pinned, status } => {
+        .Unchanged { existing, pinned } => {
             let eff_label = if is_global { existing.scope_label.clone() } else { eff_scope_label }
             if eff_label != existing.scope_label {
                 let _ = tx.exec_params(
@@ -996,7 +1057,7 @@ priv fn store_remember_tx(
                 topic: input.topic.clone(),
                 note: existing.note,
                 pinned,
-                status: status_as_str(status),
+                status: active_str,
                 supersedes_id: existing.supersedes_id,
                 superseded_id: .None,
                 unchanged: true,
@@ -1005,7 +1066,7 @@ priv fn store_remember_tx(
                 similar_topics: [],
             }
         }
-        .PinUpdate { existing, pinned, status } => {
+        .PinUpdate { existing, pinned } => {
             let eff_label = if is_global { existing.scope_label } else { eff_scope_label }
             let _ = tx.exec_params(
                 "UPDATE memories SET pinned = ?, scope_label = ? WHERE rowid = ?",
@@ -1022,7 +1083,7 @@ priv fn store_remember_tx(
                 topic: input.topic.clone(),
                 note: existing.note,
                 pinned,
-                status: status_as_str(status),
+                status: active_str,
                 supersedes_id: existing.supersedes_id,
                 superseded_id: .None,
                 unchanged: false,
@@ -1031,11 +1092,11 @@ priv fn store_remember_tx(
                 similar_topics: [],
             }
         }
-        .Supersede { retired, retired_status, pinned, recall_count, status } => {
+        .Supersede { retired, pinned, recall_count } => {
             let _ = tx.exec_params(
                 "UPDATE memories SET status = ? WHERE rowid = ?",
                 [
-                    bsqlite.OwnedVal.text(status_as_str(retired_status)),
+                    bsqlite.OwnedVal.text(status_to_str(Status.Superseded)),
                     bsqlite.OwnedVal.Int(retired.rowid),
                 ],
             )?
@@ -1061,7 +1122,7 @@ priv fn store_remember_tx(
                 topic: input.topic.clone(),
                 note: input.note.clone(),
                 pinned,
-                status: status_as_str(status),
+                status: active_str,
                 supersedes_id: prev_link,
                 superseded_id: .Some(retired.id),
                 unchanged: false,
@@ -1070,7 +1131,7 @@ priv fn store_remember_tx(
                 similar_topics: [],
             }
         }
-        .Insert { pinned, recall_count, status, supersedes_id } => {
+        .Insert { pinned, recall_count, supersedes_id } => {
             let _ = insert_active_row(
                 mut tx,
                 id,
@@ -1084,10 +1145,7 @@ priv fn store_remember_tx(
                 input.source_agent,
                 now_ms,
             )?
-            let sim = discover_similar_topics(mut tx, target_scope, id, input.topic, input.note)
-            for i in 0..sim.len() {
-                sim[i].scope_label = eff_scope_label.clone()
-            }
+            let sim = discover_similar_topics(mut tx, target_scope, eff_scope_label, id, input.topic, input.note)
             RememberResult {
                 id: id.clone(),
                 scope: target_scope,
@@ -1095,7 +1153,7 @@ priv fn store_remember_tx(
                 topic: input.topic.clone(),
                 note: input.note.clone(),
                 pinned,
-                status: status_as_str(status),
+                status: active_str,
                 supersedes_id,
                 superseded_id: .None,
                 unchanged: false,
@@ -1107,34 +1165,8 @@ priv fn store_remember_tx(
     }
 }
 
-priv fn store_remember_retry(
-    mut db: bsqlite.Database,
-    id: str,
-    info: ScopeInfo,
-    input: RememberInput,
-    now_ms: i64,
-) -> RememberResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let attempt: u64 = 0
-    while attempt <= 5 {
-        let res = try db.transaction_immediate(|mut tx: bsqlite.Database| -> RememberResult {
-            store_remember_tx(mut tx, id, info, input, now_ms)?
-        })
-        match move res {
-            .Ok(out) => return out.clone(),
-            .Err(.Busy) => {
-                attempt += 1
-                if attempt > 5 { fail .Busy }
-                let factor: u64 = 1 << (attempt - 1)
-                std.time.sleep(std.time.millis((50 * factor).to_i64()))
-            }
-            .Err(e) => fail e,
-        }
-    }
-    fail .Busy
-}
-
 /// Remembers or evolves a memory inside a write transaction, allocating a
-/// collision-checked `mb_` ID (unless `id_override` is given) and retrying Busy up to 5 times.
+/// collision-checked `mb_` ID and retrying Busy up to 5 times.
 priv fn store_remember(
     db_path: str,
     info: ScopeInfo,
@@ -1142,12 +1174,12 @@ priv fn store_remember(
 ) -> RememberResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     let db = open_store_write(db_path)?
     defer bsqlite.Database.close(move db)
-    let id = match input.id_override {
-        .Some(custom_id) => custom_id.clone(),
-        .None => unique_memory_id(mut db)?,
-    }
+    let id = unique_memory_id(mut db)?
     let now_ms = store_now_ms()
-    match try store_remember_retry(mut db, id, info, input, now_ms) {
+    let res = try with_immediate_tx_retry(mut db) { tx =>
+        try store_remember_tx(mut tx, id, info, input, now_ms)
+    }
+    match move res {
         .Ok(out) => out,
         .Err(e) => fail StoreError.Sqlite(e),
     }
@@ -1159,30 +1191,17 @@ priv fn store_remember(
 
 /// Increments recall_count for returned rows inside a write transaction,
 /// retrying Busy up to 5 times with exponential backoff.
-priv fn bump_recall_counts(mut db: bsqlite.Database, ids: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let attempt: u64 = 0
-    while attempt <= 5 {
-        let res = try db.transaction_immediate(|mut tx: bsqlite.Database| {
+priv fn bump_recall_counts(mut db: bsqlite.Database, ids: [str]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_immediate_tx_retry(mut db) { tx =>
+        try {
             for i in 0..ids.len() {
                 let _ = tx.exec_params(
                     "UPDATE memories SET recall_count = recall_count + 1 WHERE id = ? AND status = 'active'",
                     [bsqlite.OwnedVal.text(ids[i])],
                 )?
             }
-            ()
-        })
-        match move res {
-            .Ok(_) => return (),
-            .Err(.Busy) => {
-                attempt += 1
-                if attempt > 5 { fail .Busy }
-                let factor: u64 = 1 << (attempt - 1)
-                std.time.sleep(std.time.millis((50 * factor).to_i64()))
-            }
-            .Err(e) => fail e,
         }
-    }
-    fail .Busy
+    }?
 }
 
 /// Recall over a trusted write handle with `recall_count` updates and
@@ -1191,13 +1210,13 @@ priv fn store_recall(
     db_path: str,
     info: ScopeInfo,
     query: str,
-    mode: str,
+    scope: ScopeFilter,
     limit: u64,
 ) -> Vec<RecallRow> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let db = open_store_write(db_path)?
     defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
-    let rows = match try recall_rows(mut db, query, info.scope, mode, limit) {
+    let repo_label = effective_repo_label(mut db, info)
+    let rows = match try recall_rows(mut db, query, info.scope, scope, limit) {
         .Ok(v) => v,
         .Err(e) => fail StoreError.Sqlite(e),
     }
@@ -1209,7 +1228,7 @@ priv fn store_recall(
                 rows[i].scope_label = repo_label.clone()
             }
         }
-        match try bump_recall_counts(mut db, ids) {
+        match try bump_recall_counts(mut db, ids.view_of()) {
             .Ok(_) => (),
             .Err(e) => fail StoreError.Sqlite(e),
         }
@@ -1225,7 +1244,7 @@ priv fn is_numeric_target(s: str) -> bool {
     if s.len() == 0 { return false }
     for i in 0..s.len() {
         let c = s.byte(i)
-        if c < 0x30 || c > 0x39 { return false }
+        if c < '0' || c > '9' { return false }
     }
     true
 }
@@ -1306,56 +1325,9 @@ priv fn resolve_target(
     }
 }
 
-priv fn store_forget_retry(
-    mut db: bsqlite.Database,
-    rowid: i64,
-    id: str,
-) -> Option<ForgetResult> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let attempt: u64 = 0
-    while attempt <= 5 {
-        let res = try db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<ForgetResult> {
-            let cur_rs = tx.query_params("SELECT status FROM memories WHERE rowid = ?", [bsqlite.OwnedVal.Int(rowid)])?
-            if cur_rs.is_empty() {
-                return .None
-            }
-            let .Some(cur_status) = status_from_str(st_cell_str(cur_rs, 0, 0) ?? "") else {
-                return .None
-            }
-            match plan_forget(cur_status) {
-                .Rejected => .None,
-                .Unchanged { status } => .Some(ForgetResult {
-                    id: id.clone(),
-                    status: status_as_str(status),
-                    unchanged: true,
-                }),
-                .Transition { next_status } => {
-                    let next_str = status_as_str(next_status)
-                    let _ = tx.exec_params(
-                        "UPDATE memories SET status = ? WHERE rowid = ?",
-                        [bsqlite.OwnedVal.text(next_str), bsqlite.OwnedVal.Int(rowid)],
-                    )?
-                    delete_fts(mut tx, rowid)?
-                    .Some(ForgetResult { id: id.clone(), status: next_str, unchanged: false })
-                }
-            }
-        })
-        match move res {
-            .Ok(.Some(out)) => return .Some(out.clone()),
-            .Ok(.None) => return .None,
-            .Err(.Busy) => {
-                attempt += 1
-                if attempt > 5 { fail .Busy }
-                let factor: u64 = 1 << (attempt - 1)
-                std.time.sleep(std.time.millis((50 * factor).to_i64()))
-            }
-            .Err(e) => fail e,
-        }
-    }
-    fail .Busy
-}
-
-/// Soft-deletes a resolved active memory and removes its FTS row; repeat forget on a
-/// forgotten memory returns `unchanged: true`; terminal superseded rows cannot be forgotten.
+/// Soft-deletes a resolved active memory and removes its FTS row inside one
+/// atomic immediate write transaction; repeat forget on a forgotten memory
+/// returns `unchanged: true`; terminal superseded rows cannot be forgotten.
 priv fn store_forget(
     db_path: str,
     info: ScopeInfo,
@@ -1363,29 +1335,49 @@ priv fn store_forget(
 ) -> Option<ForgetResult> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let db = open_store_write(db_path)?
     defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
     let now_ms = store_now_ms()
-    let row = match resolve_target(mut db, target, info.scope, repo_label, now_ms) {
-        .Some(r) => r,
-        .None => return .None,
+    let res = try with_immediate_tx_retry<Option<ForgetResult>>(mut db) { tx =>
+        try store_forget_tx(mut tx, info, target, now_ms)
     }
-    let .Some(initial_status) = status_from_str(row.status) else {
-        return .None
-    }
-    match plan_forget(initial_status) {
-        .Rejected => return .None,
-        .Unchanged { status } => {
-            return .Some(ForgetResult {
-                id: row.id,
-                status: status_as_str(status),
-                unchanged: true,
-            })
-        }
-        .Transition { .. } => (),
-    }
-    match try store_forget_retry(mut db, row.rowid, row.id) {
+    match move res {
         .Ok(out) => out,
         .Err(e) => fail StoreError.Sqlite(e),
+    }
+}
+
+priv fn store_forget_tx(
+    mut tx: bsqlite.Database,
+    info: ScopeInfo,
+    target: str,
+    now_ms: i64,
+) -> Option<ForgetResult> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let repo_label = effective_repo_label(mut tx, info)
+    let .Some(row) = resolve_target(mut tx, target, info.scope, repo_label, now_ms) else {
+        return .None
+    }
+    let .Some(cur_status) = status_from_str(row.status) else {
+        return .None
+    }
+    match plan_forget(cur_status) {
+        .Rejected => .None,
+        .Unchanged => .Some(ForgetResult {
+            id: row.id,
+            status: status_to_str(Status.Forgotten),
+            unchanged: true,
+        }),
+        .Transition => {
+            let next_str = status_to_str(Status.Forgotten)
+            let _ = tx.exec_params(
+                "UPDATE memories SET status = ? WHERE rowid = ?",
+                [bsqlite.OwnedVal.text(next_str), bsqlite.OwnedVal.Int(row.rowid)],
+            )?
+            delete_fts(mut tx, row.rowid)?
+            .Some(ForgetResult {
+                id: row.id,
+                status: next_str,
+                unchanged: false,
+            })
+        }
     }
 }
 
@@ -1398,7 +1390,7 @@ priv fn store_history(
 ) -> Option<Vec<MemoryRow>> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let db = open_store_read(db_path)?
     defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
+    let repo_label = effective_repo_label(mut db, info)
     let now_ms = store_now_ms()
     let node = match resolve_target(mut db, target, info.scope, repo_label, now_ms) {
         .Some(r) => r,

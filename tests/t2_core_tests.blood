@@ -22,24 +22,24 @@ priv fn t2_set_clock(ms: i64) needs { std.sys.Clock.TestControl } {
 }
 
 priv fn t2_req(seq: u64, topic: Option<str>, note: str, global: bool, pin: Option<bool>) -> RememberInput {
+    let _ = seq
     RememberInput {
         topic: topic.clone(),
         note: note.clone(),
         global,
         pin,
         source_agent: "test",
-        id_override: .Some(make_memory_id(seq)),
     }
 }
 
 priv fn t2_req_agent(seq: u64, topic: Option<str>, note: str, global: bool, pin: Option<bool>, agent: str) -> RememberInput {
+    let _ = seq
     RememberInput {
         topic: topic.clone(),
         note: note.clone(),
         global,
         pin,
         source_agent: agent.clone(),
-        id_override: .Some(make_memory_id(seq)),
     }
 }
 
@@ -58,51 +58,51 @@ test "search: recall indexes CJK bigrams, 1-char CJK runs, mixed tokens and fina
         let duankou = t2_scalars_str([0x7AEFu32, 0x53E3u32])
 
         t2_set_clock(1000)
-        let _ = store_remember(db_path, info, t2_req(1, .Some("release-flow"), "deployment ${phrase} pipeline", false, .None))?
+        let m1 = store_remember(db_path, info, t2_req(1, .Some("release-flow"), "deployment ${phrase} pipeline", false, .None))?
         t2_set_clock(2000)
-        let _ = store_remember(db_path, info, t2_req(2, .None, "port ${duan} active", false, .None))?
+        let m2 = store_remember(db_path, info, t2_req(2, .None, "port ${duan} active", false, .None))?
         t2_set_clock(3000)
         let _ = store_remember(db_path, info, t2_req(3, .None, "check ${qian_duan_kou} status", false, .None))?
         t2_set_clock(4000)
-        let _ = store_remember(db_path, info, t2_req(4, .None, "deploy${duankou}branch", false, .None))?
+        let m4 = store_remember(db_path, info, t2_req(4, .None, "deploy${duankou}branch", false, .None))?
         t2_set_clock(5000)
         let _ = store_remember(db_path, info, t2_req(5, .None, "deployment fallback", false, .None))?
 
         // Interior and suffix CJK bigrams hit via FTS index.
-        let r_b2 = store_recall(db_path, info, b2, "all", 8)?
+        let r_b2 = store_recall(db_path, info, b2, .All, 8)?
         assert r_b2.len() == 1
-        assert r_b2[0].id == make_memory_id(1)
-        let r_b3 = store_recall(db_path, info, b3, "all", 8)?
+        assert r_b2[0].id == m1.id
+        let r_b3 = store_recall(db_path, info, b3, .All, 8)?
         assert r_b3.len() == 1
-        assert r_b3[0].id == make_memory_id(1)
+        assert r_b3[0].id == m1.id
 
         // Single-char CJK: 1-char run is indexed in FTS (rank < 0), interior char hits via LIKE (rank == 0).
-        let r_duan = store_recall(db_path, info, duan, "all", 8)?
+        let r_duan = store_recall(db_path, info, duan, .All, 8)?
         assert r_duan.len() == 3
-        assert r_duan[0].id == make_memory_id(2)
+        assert r_duan[0].id == m2.id
         assert r_duan[0].rank < 0.0
-        let r_shu = store_recall(db_path, info, shu, "all", 8)?
+        let r_shu = store_recall(db_path, info, shu, .All, 8)?
         assert r_shu.len() == 1
-        assert r_shu[0].id == make_memory_id(1)
+        assert r_shu[0].id == m1.id
 
         // Glued mixed-script tokens recall both CJK bigram and surrounding Latin words.
-        let r_dk = store_recall(db_path, info, duankou, "all", 8)?
+        let r_dk = store_recall(db_path, info, duankou, .All, 8)?
         assert r_dk.len() == 2
-        let r_br = store_recall(db_path, info, "branch", "all", 8)?
+        let r_br = store_recall(db_path, info, "branch", .All, 8)?
         assert r_br.len() == 1
-        assert r_br[0].id == make_memory_id(4)
+        assert r_br[0].id == m4.id
 
         // Final Latin term carries prefix `*` even when followed by CJK terms; non-final Latin term does not.
-        let r_pref = store_recall(db_path, info, "deploy ${b1}", "all", 8)?
+        let r_pref = store_recall(db_path, info, "deploy ${b1}", .All, 8)?
         assert r_pref.len() == 3
-        assert r_pref[0].id == make_memory_id(1)
-        let r_nonfinal = store_recall(db_path, info, "deploy999 nomatch", "all", 8)?
+        assert r_pref[0].id == m1.id
+        let r_nonfinal = store_recall(db_path, info, "deploy999 nomatch", .All, 8)?
         assert r_nonfinal.len() == 0
-        let r_exact_first = store_recall(db_path, info, "deploymen nomatch", "all", 8)?
+        let r_exact_first = store_recall(db_path, info, "deploymen nomatch", .All, 8)?
         assert r_exact_first.len() == 0
 
         // Single ASCII character does not trigger CJK LIKE substring fallback.
-        let r_ascii_mid = store_recall(db_path, info, "l", "all", 8)?
+        let r_ascii_mid = store_recall(db_path, info, "l", .All, 8)?
         assert r_ascii_mid.len() == 0
     }
 }
@@ -474,7 +474,7 @@ test "store: remember rules, idempotence, pin update, evolution and topicless no
         let a = store_remember(db_path, info, t2_req(1, .Some("deploy"), "Deploy from main.", false, .None))?
         assert !a.unchanged
         assert a.pinned == false
-        assert a.id == make_memory_id(1)
+        assert a.id.starts_with("mb_") && a.id.len() == 19
 
         t2_set_clock(2000)
         let b = store_remember(db_path, info, t2_req(2, .Some("deploy"), "Deploy from main.", false, .None))?
@@ -491,7 +491,7 @@ test "store: remember rules, idempotence, pin update, evolution and topicless no
 
         t2_set_clock(4000)
         let d = store_remember(db_path, info, t2_req(4, .Some("deploy"), "Deploy from release.", false, .None))?
-        assert d.id == make_memory_id(4)
+        assert d.id != a.id
         assert d.supersedes_id == .Some(a.id.clone())
         assert d.superseded_id == .Some(a.id.clone())
         assert d.pinned == true
@@ -513,7 +513,7 @@ test "store: remember rules, idempotence, pin update, evolution and topicless no
         assert t4.id != t1.id
         assert t4.supersedes_id is .None
 
-        let db = open_for_read(db_path)?
+        let db = bsqlite.Database.open(db_path)?
         defer bsqlite.Database.close(move db)
         let count_rs = db.query("SELECT count(*) FROM memories")?
         assert count_rs.cell(0, 0) is .Some(.Int(4))
@@ -531,34 +531,34 @@ test "store: brief ordering is tier-first, repo before global, signal includes c
 
         // Pinned tier: repo newer before global older (created_at desc within tier+scope).
         t2_set_clock(200)
-        let _ = store_remember(db_path, info, t2_req(0x10, .Some("p-repo"), "pinned repo", false, .Some(true)))?
+        let p_repo = store_remember(db_path, info, t2_req(0x10, .Some("p-repo"), "pinned repo", false, .Some(true)))?
         t2_set_clock(100)
-        let _ = store_remember(db_path, info, t2_req(0x11, .Some("p-global"), "pinned global", true, .Some(true)))?
+        let p_glob = store_remember(db_path, info, t2_req(0x11, .Some("p-global"), "pinned global", true, .Some(true)))?
 
         // Topic tier: repo before global even when global recall_count is higher.
         t2_set_clock(300)
-        let _ = store_remember(db_path, info, t2_req(0x20, .Some("t-repo"), "topic repo kwrepo", false, .Some(false)))?
-        let _ = store_remember(db_path, info, t2_req(0x21, .Some("t-global"), "topic global kwglob", true, .Some(false)))?
-        let _ = store_recall(db_path, info, "kwrepo", "repo", 5)?
+        let t_repo = store_remember(db_path, info, t2_req(0x20, .Some("t-repo"), "topic repo kwrepo", false, .Some(false)))?
+        let t_glob = store_remember(db_path, info, t2_req(0x21, .Some("t-global"), "topic global kwglob", true, .Some(false)))?
+        let _ = store_recall(db_path, info, "kwrepo", .Repo, 5)?
         for _ in 0..3 {
-            let _ = store_recall(db_path, info, "kwglob", "global", 5)?
+            let _ = store_recall(db_path, info, "kwglob", .Global, 5)?
         }
 
         // Loose tier: repo newer before global.
         t2_set_clock(500)
-        let _ = store_remember(db_path, info, t2_req(0x30, .None, "loose repo", false, .Some(false)))?
+        let l_repo = store_remember(db_path, info, t2_req(0x30, .None, "loose repo", false, .Some(false)))?
         t2_set_clock(400)
-        let _ = store_remember(db_path, info, t2_req(0x31, .None, "loose global", true, .Some(false)))?
+        let l_glob = store_remember(db_path, info, t2_req(0x31, .None, "loose global", true, .Some(false)))?
 
         t2_set_clock(1000)
         let b1 = store_brief(db_path, info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
         assert b1.items.len() == 6
-        assert b1.items[0].id == make_memory_id(0x10)
-        assert b1.items[1].id == make_memory_id(0x11)
-        assert b1.items[2].id == make_memory_id(0x20)
-        assert b1.items[3].id == make_memory_id(0x21)
-        assert b1.items[4].id == make_memory_id(0x30)
-        assert b1.items[5].id == make_memory_id(0x31)
+        assert b1.items[0].id == p_repo.id
+        assert b1.items[1].id == p_glob.id
+        assert b1.items[2].id == t_repo.id
+        assert b1.items[3].id == t_glob.id
+        assert b1.items[4].id == l_repo.id
+        assert b1.items[5].id == l_glob.id
 
         // Chain depth contributes to topic-tier signal within the same scope:
         // fresh-zero has signal 0 (recall 0 + depth 0) at newer created_at 250;
@@ -658,5 +658,44 @@ test "cli: argument parsing and validation" {
 
         let (c_bad4, _, _) = t2_cli_in(["extra"], "/repos/cli-val")?
         assert c_bad4 == 2
+    }
+}
+
+priv layer T2BrokenPipeOut: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .BrokenPipe, path: "<stdout>" }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv layer T2FatalWriteOut: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "<stdout>" }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "cli: stdout BrokenPipe exits 0 while fatal stdout IoError exits 1" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/repos/out-err/.git")?
+
+        provide { T2BrokenPipeOut } {
+            assert cli_run_in(["--db", "/db/out_err.db"], "/repos/out-err") == 0
+            assert cli_run_in(["--version"], "/repos/out-err") == 0
+        }
+        provide { T2FatalWriteOut } {
+            assert cli_run_in(["--db", "/db/out_err.db"], "/repos/out-err") == 1
+            assert cli_run_in(["--version"], "/repos/out-err") == 1
+            assert cli_run_in(["--help"], "/repos/out-err") == 1
+        }
     }
 }

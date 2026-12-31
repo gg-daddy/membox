@@ -132,8 +132,8 @@ priv enum ConnectError {
 priv fn connect_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
     let parsed = parse_connect_args(args)
     if parsed.is_none() {
-        if connect_has_json_flag(args) {
-            emit_connect_error_json("usage", CONNECT_USAGE)
+        if has_flag(args.view_of(), "--json") {
+            let _ = emit_out(format_cli_error_json("connect", "usage", CONNECT_USAGE))
         } else {
             std.sys.Stdio.eprintln(CONNECT_USAGE)
         }
@@ -143,7 +143,7 @@ priv fn connect_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     let outcomes = collect_agents()
     let found: u64 = count_installed(outcomes)
     if o.json && !o.dry_run && !o.assume_yes && found > 0 {
-        emit_connect_error_json("usage", "connect --json requires --yes or --dry-run")
+        let _ = emit_out(format_cli_error_json("connect", "usage", "connect --json requires --yes or --dry-run"))
         return 2
     }
     say_human(o, "membox connect")
@@ -311,28 +311,6 @@ priv fn parse_connect_args(args: Vec<str>) -> Option<ConnectOptions> {
         }
     }
     .Some(o)
-}
-
-priv fn connect_has_json_flag(args: Vec<str>) -> bool {
-    for a in args {
-        if a == "--json" {
-            return true
-        }
-    }
-    false
-}
-
-priv fn emit_connect_error_json(code: str, message: str) needs { std.sys.Stdio } {
-    let w = std.json.Writer.new()
-    w.object { ow =>
-        ow.field_bool("ok", false)
-        ow.field_str("command", "connect")
-        ow.field_object("error") { ew =>
-            ew.field_str("code", code)
-            ew.field_str("message", message)
-        }
-    }
-    say(w.finish())
 }
 
 priv fn emit_connect_json(

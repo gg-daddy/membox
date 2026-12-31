@@ -39,18 +39,28 @@ priv fn mcp_node_u64(node: std.json.DocNode) -> Option<u64> {
     if raw.len() == 0 { return .None }
     for i in 0..raw.len() {
         let b = raw[i]
-        if b < 0x30 || b > 0x39 { return .None }
+        if b < '0' || b > '9' { return .None }
     }
     node.as_u64()
 }
 
-priv fn decode_mcp_brief_cmd(raw: str) -> Result<BriefCommand, str> {
+priv fn parse_mcp_args_obj(raw: str) -> Result<std.json.Doc, str> {
     let doc = match try std.json.Doc.parse(raw) {
         .Ok(d) => d,
         .Err(_) => return .Err("arguments"),
     }
+    if !doc.root().is_object() {
+        return .Err("arguments")
+    }
+    .Ok(doc)
+}
+
+priv fn decode_mcp_brief_cmd(raw: str) -> Result<BriefCommand, str> {
+    let doc = match parse_mcp_args_obj(raw) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
     let root = doc.root()
-    if !root.is_object() { return .Err("arguments") }
     let max_bytes: u64 = DEFAULT_MAX_BYTES
     let max_items: u64 = DEFAULT_MAX_ITEMS
     let it = root.fields()
@@ -72,15 +82,14 @@ priv fn decode_mcp_brief_cmd(raw: str) -> Result<BriefCommand, str> {
 }
 
 priv fn decode_mcp_remember_cmd(raw: str) -> Result<RememberCommand, str> needs { std.sys.Env } {
-    let doc = match try std.json.Doc.parse(raw) {
+    let doc = match parse_mcp_args_obj(raw) {
         .Ok(d) => d,
-        .Err(_) => return .Err("arguments"),
+        .Err(e) => return .Err(e),
     }
     let root = doc.root()
-    if !root.is_object() { return .Err("arguments") }
     let note_opt: Option<str> = .None
     let topic_raw: Option<str> = .None
-    let scope: str = "repo"
+    let scope_raw: str = "repo"
     let pin: Option<bool> = .None
     let it = root.fields()
     while it.next(root) is .Some(f) {
@@ -92,7 +101,7 @@ priv fn decode_mcp_remember_cmd(raw: str) -> Result<RememberCommand, str> needs 
             topic_raw = .Some(s)
         } else if f.key_eq("scope") {
             let .Some(s) = f.value.as_str() else { return .Err("scope") }
-            scope = s
+            scope_raw = s
         } else if f.key_eq("pin") {
             let .Some(b) = f.value.as_bool() else { return .Err("pin") }
             pin = .Some(b)
@@ -101,6 +110,7 @@ priv fn decode_mcp_remember_cmd(raw: str) -> Result<RememberCommand, str> needs 
         }
     }
     let .Some(note) = note_opt else { return .Err("note") }
+    let .Some(scope) = parse_remember_scope(scope_raw) else { return .Err("scope") }
     match validate_remember_command(note, topic_raw, scope, pin, .None) {
         .Ok(cmd) => .Ok(cmd),
         .Err(e) => .Err(e.field),
@@ -108,14 +118,13 @@ priv fn decode_mcp_remember_cmd(raw: str) -> Result<RememberCommand, str> needs 
 }
 
 priv fn decode_mcp_recall_cmd(raw: str) -> Result<RecallCommand, str> {
-    let doc = match try std.json.Doc.parse(raw) {
+    let doc = match parse_mcp_args_obj(raw) {
         .Ok(d) => d,
-        .Err(_) => return .Err("arguments"),
+        .Err(e) => return .Err(e),
     }
     let root = doc.root()
-    if !root.is_object() { return .Err("arguments") }
     let query_opt: Option<str> = .None
-    let scope: str = "all"
+    let scope_raw: str = "all"
     let limit: u64 = RECALL_DEFAULT_LIMIT
     let it = root.fields()
     while it.next(root) is .Some(f) {
@@ -124,7 +133,7 @@ priv fn decode_mcp_recall_cmd(raw: str) -> Result<RecallCommand, str> {
             query_opt = .Some(s)
         } else if f.key_eq("scope") {
             let .Some(s) = f.value.as_str() else { return .Err("scope") }
-            scope = s
+            scope_raw = s
         } else if f.key_eq("limit") {
             let .Some(v) = mcp_node_u64(f.value) else { return .Err("limit") }
             limit = v
@@ -133,6 +142,7 @@ priv fn decode_mcp_recall_cmd(raw: str) -> Result<RecallCommand, str> {
         }
     }
     let .Some(query) = query_opt else { return .Err("query") }
+    let .Some(scope) = parse_scope_filter(scope_raw) else { return .Err("scope") }
     match validate_recall_command(query, scope, limit) {
         .Ok(cmd) => .Ok(cmd),
         .Err(e) => .Err(e.field),
@@ -140,12 +150,11 @@ priv fn decode_mcp_recall_cmd(raw: str) -> Result<RecallCommand, str> {
 }
 
 priv fn decode_mcp_forget_cmd(raw: str) -> Result<TargetCommand, str> {
-    let doc = match try std.json.Doc.parse(raw) {
+    let doc = match parse_mcp_args_obj(raw) {
         .Ok(d) => d,
-        .Err(_) => return .Err("arguments"),
+        .Err(e) => return .Err(e),
     }
     let root = doc.root()
-    if !root.is_object() { return .Err("arguments") }
     let target_opt: Option<str> = .None
     let it = root.fields()
     while it.next(root) is .Some(f) {
@@ -182,26 +191,26 @@ priv fn mcp_ok_result(move text: str, json_str: str) -> mcp.Tool.Result {
     }
 }
 
-priv fn mcp_handle_brief(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+priv fn mcp_handle_brief(raw_args: str, ws: Workspace) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
     let cmd = match decode_mcp_brief_cmd(raw_args) {
         .Ok(c) => c,
         .Err(name) => return mcp_invalid_param(name),
     }
-    let rendered = match exec_brief(db_path, info, cmd) {
+    let rendered = match try store_brief(ws.db_path, ws.info, cmd.max_bytes, cmd.max_items) {
         .Ok(v) => v,
         .Err(e) => return mcp_store_error(e),
     }
-    let text = format_brief_human(rendered)
+    let text = rendered.text.clone()
     let js = format_brief_mcp_json(rendered)
     mcp_ok_result(move text, js)
 }
 
-priv fn mcp_handle_remember(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+priv fn mcp_handle_remember(raw_args: str, ws: Workspace) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let cmd = match decode_mcp_remember_cmd(raw_args) {
         .Ok(c) => c,
         .Err(name) => return mcp_invalid_param(name),
     }
-    let res = match exec_remember(db_path, info, cmd) {
+    let res = match try store_remember(ws.db_path, ws.info, remember_input_from_cmd(cmd)) {
         .Ok(v) => v,
         .Err(e) => return mcp_store_error(e),
     }
@@ -210,12 +219,12 @@ priv fn mcp_handle_remember(raw_args: str, db_path: str, info: ScopeInfo) -> mcp
     mcp_ok_result(move text, js)
 }
 
-priv fn mcp_handle_recall(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+priv fn mcp_handle_recall(raw_args: str, ws: Workspace) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
     let cmd = match decode_mcp_recall_cmd(raw_args) {
         .Ok(c) => c,
         .Err(name) => return mcp_invalid_param(name),
     }
-    let rows = match exec_recall(db_path, info, cmd) {
+    let rows = match try store_recall(ws.db_path, ws.info, cmd.query, cmd.scope, cmd.limit) {
         .Ok(v) => v,
         .Err(e) => return mcp_store_error(e),
     }
@@ -232,12 +241,12 @@ priv fn mcp_handle_recall(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.T
     mcp_ok_result(move text, js)
 }
 
-priv fn mcp_handle_forget(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+priv fn mcp_handle_forget(raw_args: str, ws: Workspace) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
     let cmd = match decode_mcp_forget_cmd(raw_args) {
         .Ok(c) => c,
         .Err(name) => return mcp_invalid_param(name),
     }
-    let out = match exec_forget(db_path, info, cmd) {
+    let out = match try store_forget(ws.db_path, ws.info, cmd.target) {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return mcp.Tool.Result.error("not found: ${cmd.target}"),
         .Err(e) => return mcp_store_error(e),
@@ -272,14 +281,14 @@ priv fn mcp_build_session() -> mcp.Session fails { mcp.Error } {
     mcp.Session.new(mcp.Session.Config.new("membox", "0.1.0"), move catalog)?
 }
 
-priv fn mcp_dispatch_event(mut session: mcp.Session, event: mcp.Event, db_path: str, info: ScopeInfo) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+priv fn mcp_dispatch_event(mut session: mcp.Session, event: mcp.Event, ws: Workspace) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     match event {
         .CallTool { call } => {
             let result = match call.name {
-                "brief" => mcp_handle_brief(call.arguments_raw, db_path, info),
-                "remember" => mcp_handle_remember(call.arguments_raw, db_path, info),
-                "recall" => mcp_handle_recall(call.arguments_raw, db_path, info),
-                "forget" => mcp_handle_forget(call.arguments_raw, db_path, info),
+                "brief" => mcp_handle_brief(call.arguments_raw, ws),
+                "remember" => mcp_handle_remember(call.arguments_raw, ws),
+                "recall" => mcp_handle_recall(call.arguments_raw, ws),
+                "forget" => mcp_handle_forget(call.arguments_raw, ws),
                 _ => mcp.Tool.Result.error("unknown tool: ${call.name}"),
             }
             let _ = session.reply_tool(call.id, move result)
@@ -300,24 +309,18 @@ priv fn mcp_run_in(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.S
         std.sys.Stdio.eprintln("Usage: membox mcp [--db <path>]")
         return 0
     }
-    let db_path = match try resolve_db_path(parsed.db) {
-        .Ok(v) => v,
-        .Err(_) => {
+    let ws = match prepare_workspace(parsed.db, cwd) {
+        .Ok(w) => w,
+        .Err(.DbPath) => {
             std.sys.Stdio.eprintln("membox mcp: cannot resolve database path")
             return 1
         }
-    }
-    match try prepare_db_path(db_path) {
-        .Ok(_) => (),
-        .Err(_) => {
-            std.sys.Stdio.eprintln("membox mcp: cannot prepare database directory")
+        .Err(.RepoScope) => {
+            std.sys.Stdio.eprintln("membox mcp: cannot detect repository scope")
             return 1
         }
-    }
-    let info = match detect_scope_opt(cwd) {
-        .Some(v) => v,
-        .None => {
-            std.sys.Stdio.eprintln("membox mcp: cannot detect repository scope")
+        .Err(.Store(e)) => {
+            std.sys.Stdio.eprintln("membox mcp: ${store_error_text(e)}")
             return 1
         }
     }
@@ -331,7 +334,7 @@ priv fn mcp_run_in(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.S
     let runner = mcp.stdio.Runner.new()
     loop {
         match try runner.next(mut session) {
-            .Ok(.Some(event)) => mcp_dispatch_event(mut session, event, db_path, info),
+            .Ok(.Some(event)) => mcp_dispatch_event(mut session, event, ws),
             .Ok(.None) => break,
             .Err(err) => {
                 std.sys.Stdio.eprintln("membox mcp: ${err.message}")

@@ -70,7 +70,13 @@ priv fn mcp_test_collect_lines(out: str) -> Vec<str> {
     lines
 }
 
-priv fn mcp_test_exec_in(args: Vec<str>, cwd: str, stdin_lines: Vec<str>, agent: Option<str>) -> McpTestRun needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+priv fn mcp_test_capture(
+    use_cli: bool,
+    args: Vec<str>,
+    cwd: str,
+    stdin_lines: Vec<str>,
+    agent: Option<str>,
+) -> McpTestRun needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.unset("XDG_DATA_HOME")
@@ -87,7 +93,7 @@ priv fn mcp_test_exec_in(args: Vec<str>, cwd: str, stdin_lines: Vec<str>, agent:
         if feed.len() > 0 {
             std.sys.Stdio.Capture.feed_text(feed)
         }
-        let code = cli_run_in(args, cwd)
+        let code = if use_cli { cli_run_in(args, cwd) } else { mcp_run_in(args, cwd) }
         let out = std.sys.Stdio.Capture.stdout_text()?
         let err = std.sys.Stdio.Capture.stderr_text()?
         let lines = mcp_test_collect_lines(out)
@@ -95,29 +101,12 @@ priv fn mcp_test_exec_in(args: Vec<str>, cwd: str, stdin_lines: Vec<str>, agent:
     }
 }
 
+priv fn mcp_test_exec_in(args: Vec<str>, cwd: str, stdin_lines: Vec<str>, agent: Option<str>) -> McpTestRun needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    mcp_test_capture(true, args, cwd, stdin_lines, agent)?
+}
+
 priv fn mcp_test_server_in(args: Vec<str>, cwd: str, stdin_lines: Vec<str>, agent: Option<str>) -> McpTestRun needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-        std.sys.Env.Test.set("HOME", "/home/tester")
-        std.sys.Env.Test.unset("XDG_DATA_HOME")
-        std.sys.Env.Test.unset("MEMBOX_DB")
-        match agent {
-            .Some(a) => std.sys.Env.Test.set("MEMBOX_AGENT", a),
-            .None => std.sys.Env.Test.unset("MEMBOX_AGENT"),
-        }
-        let feed = ""
-        for i in 0..stdin_lines.len() {
-            feed.push(stdin_lines[i])
-            feed.push("\n")
-        }
-        if feed.len() > 0 {
-            std.sys.Stdio.Capture.feed_text(feed)
-        }
-        let code = mcp_run_in(args, cwd)
-        let out = std.sys.Stdio.Capture.stdout_text()?
-        let err = std.sys.Stdio.Capture.stderr_text()?
-        let lines = mcp_test_collect_lines(out)
-        McpTestRun { code, out, err, lines }
-    }
+    mcp_test_capture(false, args, cwd, stdin_lines, agent)?
 }
 
 priv fn mcp_test_exec(args: Vec<str>, stdin_lines: Vec<str>, agent: Option<str>) -> McpTestRun needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
@@ -202,6 +191,12 @@ test "mcp: cli argument validation, help, clean EOF, broken pipe and IO failure"
             let io_code = mcp_run(["--db", "/db/io.db"])
             assert io_code == 1
         }
+
+        // Unwritable --db path (file blocking parent directory creation) fails startup via Store seam with exit 1.
+        std.sys.Fs.write("/blocker-file", std.bytes.of_str("not-a-dir"))?
+        let unwritable = mcp_test_server_in(["--db", "/blocker-file/nested/membox.db"], ".", [], .None)?
+        assert unwritable.code == 1
+        assert unwritable.err.contains("cannot prepare database directory")
     }
 }
 
@@ -489,10 +484,10 @@ test "mcp: recall CJK, English, scope filter, recall_count bump, 400B note and 4
         assert sc_cap.get("truncated")?.as_bool() == .Some(true)
 
         // Verify recall_count was bumped in SQLite for pg_id
-        let db = open_for_read("/db/recall_mcp.db")?
+        let db = bsqlite.Database.open("/db/recall_mcp.db")?
         defer bsqlite.Database.close(move db)
         let rs = db.query_params("SELECT recall_count FROM memories WHERE id = ?", [bsqlite.OwnedVal.text(pg_id)])?
-        assert st_cell_i64(rs, 0, 0) == 1
+        assert (match rs.cell(0, 0) { .Some(v) => v.as_i64() ?? 0, .None => 0 }) == 1
     }
 }
 
@@ -644,9 +639,24 @@ test "mcp: strict parameter validation and JSON-RPC -32602 / -32700 errors" {
         }
         assert e_malformed.get("error")?.get("code")?.as_i64() == .Some(-32700)
 
-        let busy_res = mcp_store_error(StoreError.Sqlite(.Busy))
-        assert busy_res.is_error()
-        assert busy_res == mcp.Tool.Result.error("database busy, retry")
+        // Corrupt SQLite file >= 4096 bytes surfaces StoreError as an MCP tool error (`isError: true`).
+        let bad_bytes = mcp_test_repeat_ascii('x', 4200)
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.write("/db/corrupt_mcp.db", std.bytes.of_str(bad_bytes))?
+        let corrupt_run = mcp_test_server_in(
+            ["--db", "/db/corrupt_mcp.db"],
+            ".",
+            [
+                mcp_test_init_req(1, "2025-11-25"),
+                mcp_test_inited_note(),
+                mcp_test_call_req(2, "remember", "{\"note\":\"fail on corrupt header\"}"),
+            ],
+            .None,
+        )?
+        assert corrupt_run.code == 0
+        assert corrupt_run.lines.len() == 2
+        let corrupt_err = mcp_test_tool_error_msg(mcp_test_parse_line(corrupt_run.lines[1])?)?
+        assert corrupt_err.len() > 0
     }
 }
 
@@ -847,7 +857,9 @@ priv fn mcp_test_seed_codex_row(
     topic: Option<str>,
     note: str,
     pinned: bool,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { StoreError } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.millis(20_000 - (seq.to_i64() * 1000)))
     let _ = store_remember(
         db_path,
         info,
@@ -857,13 +869,14 @@ priv fn mcp_test_seed_codex_row(
             global: false,
             pin: .Some(pinned),
             source_agent: "codex",
-            id_override: .Some(make_memory_id(seq)),
         },
     )?
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.millis(25_000))
 }
 
 test "finding 8a: store_brief does not reserve omission footer for final fitting item" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let info = mcp_test_demo_scope()
         // Header "membox  repo: demo  +  global\n" = 30B.
         // Topicless line overhead: "#N   -  " (8B) + "  [codex, 0m, demo]\n" (20B) = 28B.
@@ -895,7 +908,7 @@ test "finding 8a: store_brief does not reserve omission footer for final fitting
 }
 
 test "finding 8b: store_brief requires at least one UTF-8 scalar before ellipsis on 4-byte notes" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let info = mcp_test_demo_scope()
         let ext_b_one = mcp_test_repeat_scalar(0x20000u32, 1)
         let ext_b_ten = mcp_test_repeat_scalar(0x20000u32, 10)
@@ -927,7 +940,7 @@ test "finding 8b: store_brief requires at least one UTF-8 scalar before ellipsis
 }
 
 test "finding 8c: store_brief tail-drops Topics in use and avoids starving topics on note truncation" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let info = mcp_test_demo_scope()
 
         // Part 1: All 5 items fit, leaving 46B for Topics in use.
