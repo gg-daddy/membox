@@ -8,23 +8,45 @@ priv fn t2_scalars_str(cps: [u32]) -> str {
     b.to_str() ?? ""
 }
 
-priv fn t2_remember_input(seq: u64, scope: str, label: str, topic: Option<str>, note: str, pin: Option<bool>) -> RememberInput {
-    RememberInput {
-        id: make_memory_id(seq),
+priv fn t2_scope(scope: str, label: str, anchor: str) -> ScopeInfo {
+    ScopeInfo {
         scope: scope.clone(),
         scope_label: label.clone(),
+        anchor_dir: anchor.clone(),
+    }
+}
+
+priv fn t2_set_clock(ms: i64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.millis(ms))
+}
+
+priv fn t2_req(seq: u64, topic: Option<str>, note: str, global: bool, pin: Option<bool>) -> RememberInput {
+    RememberInput {
         topic: topic.clone(),
         note: note.clone(),
+        global,
         pin,
         source_agent: "test",
+        id_override: .Some(make_memory_id(seq)),
+    }
+}
+
+priv fn t2_req_agent(seq: u64, topic: Option<str>, note: str, global: bool, pin: Option<bool>, agent: str) -> RememberInput {
+    RememberInput {
+        topic: topic.clone(),
+        note: note.clone(),
+        global,
+        pin,
+        source_agent: agent.clone(),
+        id_override: .Some(make_memory_id(seq)),
     }
 }
 
 test "search: recall indexes CJK bigrams, 1-char CJK runs, mixed tokens and final-Latin prefix" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        prepare_db_path("/db/t2_search.db")?
-        let db = open_for_write("/db/t2_search.db")?
-        defer bsqlite.Database.close(move db)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/t2_search.db"
+        let info = t2_scope("repo:a", "demo", "/work/demo")
 
         let phrase = t2_scalars_str([0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32])
         let b1 = t2_scalars_str([0x90E8u32, 0x7F72u32])
@@ -35,47 +57,52 @@ test "search: recall indexes CJK bigrams, 1-char CJK runs, mixed tokens and fina
         let qian_duan_kou = t2_scalars_str([0x524Du32, 0x7AEFu32, 0x53E3u32])
         let duankou = t2_scalars_str([0x7AEFu32, 0x53E3u32])
 
-        let _ = store_remember(mut db, t2_remember_input(1, "repo:a", "demo", .Some("release-flow"), "deployment ${phrase} pipeline", .None), 1000)?
-        let _ = store_remember(mut db, t2_remember_input(2, "repo:a", "demo", .None, "port ${duan} active", .None), 2000)?
-        let _ = store_remember(mut db, t2_remember_input(3, "repo:a", "demo", .None, "check ${qian_duan_kou} status", .None), 3000)?
-        let _ = store_remember(mut db, t2_remember_input(4, "repo:a", "demo", .None, "deploy${duankou}branch", .None), 4000)?
-        let _ = store_remember(mut db, t2_remember_input(5, "repo:a", "demo", .None, "deployment fallback", .None), 5000)?
+        t2_set_clock(1000)
+        let _ = store_remember(db_path, info, t2_req(1, .Some("release-flow"), "deployment ${phrase} pipeline", false, .None))?
+        t2_set_clock(2000)
+        let _ = store_remember(db_path, info, t2_req(2, .None, "port ${duan} active", false, .None))?
+        t2_set_clock(3000)
+        let _ = store_remember(db_path, info, t2_req(3, .None, "check ${qian_duan_kou} status", false, .None))?
+        t2_set_clock(4000)
+        let _ = store_remember(db_path, info, t2_req(4, .None, "deploy${duankou}branch", false, .None))?
+        t2_set_clock(5000)
+        let _ = store_remember(db_path, info, t2_req(5, .None, "deployment fallback", false, .None))?
 
         // Interior and suffix CJK bigrams hit via FTS index.
-        let r_b2 = store_recall(mut db, b2, "repo:a", "all", 8)?
+        let r_b2 = store_recall(db_path, info, b2, "all", 8)?
         assert r_b2.len() == 1
         assert r_b2[0].id == make_memory_id(1)
-        let r_b3 = store_recall(mut db, b3, "repo:a", "all", 8)?
+        let r_b3 = store_recall(db_path, info, b3, "all", 8)?
         assert r_b3.len() == 1
         assert r_b3[0].id == make_memory_id(1)
 
         // Single-char CJK: 1-char run is indexed in FTS (rank < 0), interior char hits via LIKE (rank == 0).
-        let r_duan = store_recall(mut db, duan, "repo:a", "all", 8)?
+        let r_duan = store_recall(db_path, info, duan, "all", 8)?
         assert r_duan.len() == 3
         assert r_duan[0].id == make_memory_id(2)
         assert r_duan[0].rank < 0.0
-        let r_shu = store_recall(mut db, shu, "repo:a", "all", 8)?
+        let r_shu = store_recall(db_path, info, shu, "all", 8)?
         assert r_shu.len() == 1
         assert r_shu[0].id == make_memory_id(1)
 
         // Glued mixed-script tokens recall both CJK bigram and surrounding Latin words.
-        let r_dk = store_recall(mut db, duankou, "repo:a", "all", 8)?
+        let r_dk = store_recall(db_path, info, duankou, "all", 8)?
         assert r_dk.len() == 2
-        let r_br = store_recall(mut db, "branch", "repo:a", "all", 8)?
+        let r_br = store_recall(db_path, info, "branch", "all", 8)?
         assert r_br.len() == 1
         assert r_br[0].id == make_memory_id(4)
 
         // Final Latin term carries prefix `*` even when followed by CJK terms; non-final Latin term does not.
-        let r_pref = store_recall(mut db, "deploy ${b1}", "repo:a", "all", 8)?
+        let r_pref = store_recall(db_path, info, "deploy ${b1}", "all", 8)?
         assert r_pref.len() == 3
         assert r_pref[0].id == make_memory_id(1)
-        let r_nonfinal = store_recall(mut db, "deploy999 nomatch", "repo:a", "all", 8)?
+        let r_nonfinal = store_recall(db_path, info, "deploy999 nomatch", "all", 8)?
         assert r_nonfinal.len() == 0
-        let r_exact_first = store_recall(mut db, "deploymen nomatch", "repo:a", "all", 8)?
+        let r_exact_first = store_recall(db_path, info, "deploymen nomatch", "all", 8)?
         assert r_exact_first.len() == 0
 
         // Single ASCII character does not trigger CJK LIKE substring fallback.
-        let r_ascii_mid = store_recall(mut db, "l", "repo:a", "all", 8)?
+        let r_ascii_mid = store_recall(db_path, info, "l", "all", 8)?
         assert r_ascii_mid.len() == 0
     }
 }
@@ -239,7 +266,7 @@ test "paths: bare-repo worktrees, separate-git-dir and submodules do not collide
 }
 
 test "paths: repository named global is disambiguated with parent directory" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Parentless root-level `/global` (both git and non-git fallback) falls back to `repo/global`.
         std.sys.Fs.make_dir_all("/global")?
         assert detect_scope_at("/global")?.scope_label == "repo/global"
@@ -258,11 +285,9 @@ test "paths: repository named global is disambiguated with parent directory" {
         let gb = detect_scope_at("/client-b/workspace/global")?
         assert ga.scope_label == "workspace/global"
         assert gb.scope_label == "workspace/global"
-        prepare_db_path("/db/global_collision.db")?
-        let db = open_for_write("/db/global_collision.db")?
-        defer bsqlite.Database.close(move db)
-        let _ = store_remember(mut db, t2_remember_input(1, ga.scope, ga.scope_label, .None, "Client A global-dir note.", .None), 1000)?
-        assert effective_repo_label(mut db, gb.scope, gb.scope_label, gb.anchor_dir) == "client-b/workspace/global"
+        let _ = store_remember("/db/global_collision.db", ga, t2_req(1, .None, "Client A global-dir note.", false, .None))?
+        let gb_brief = store_brief("/db/global_collision.db", gb, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
+        assert gb_brief.repo == "client-b/workspace/global"
     }
 
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
@@ -360,46 +385,55 @@ test "paths: worktree .git file, symlinks and commondir share main scope and ori
 }
 
 test "store: remember rules, idempotence, pin update, evolution and topicless notes" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        prepare_db_path("/db/membox.db")?
-        let db = open_for_write("/db/membox.db")?
-        defer bsqlite.Database.close(move db)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/membox.db"
+        let info = t2_scope("repo:a", "demo", "/work/demo")
 
-        let a = store_remember(mut db, t2_remember_input(1, "repo:a", "demo", .Some("deploy",), "Deploy from main.", .None), 1000)?
+        t2_set_clock(1000)
+        let a = store_remember(db_path, info, t2_req(1, .Some("deploy"), "Deploy from main.", false, .None))?
         assert !a.unchanged
         assert a.pinned == false
         assert a.id == make_memory_id(1)
 
-        let b = store_remember(mut db, t2_remember_input(2, "repo:a", "demo", .Some("deploy",), "Deploy from main.", .None), 2000)?
+        t2_set_clock(2000)
+        let b = store_remember(db_path, info, t2_req(2, .Some("deploy"), "Deploy from main.", false, .None))?
         assert b.unchanged
         assert b.id == a.id
         assert b.created_at == 1000
 
-        let c = store_remember(mut db, t2_remember_input(3, "repo:a", "demo", .Some("deploy",), "Deploy from main.", .Some(true)), 3000)?
+        t2_set_clock(3000)
+        let c = store_remember(db_path, info, t2_req(3, .Some("deploy"), "Deploy from main.", false, .Some(true)))?
         assert !c.unchanged
         assert c.id == a.id
         assert c.pinned == true
         assert c.supersedes_id is .None
 
-        let d = store_remember(mut db, t2_remember_input(4, "repo:a", "demo", .Some("deploy",), "Deploy from release.", .None), 4000)?
+        t2_set_clock(4000)
+        let d = store_remember(db_path, info, t2_req(4, .Some("deploy"), "Deploy from release.", false, .None))?
         assert d.id == make_memory_id(4)
         assert d.supersedes_id == .Some(a.id.clone())
         assert d.superseded_id == .Some(a.id.clone())
         assert d.pinned == true
 
-        let t1 = store_remember(mut db, t2_remember_input(5, "repo:a", "demo", .None, "Loose note.", .None), 5000)?
+        t2_set_clock(5000)
+        let t1 = store_remember(db_path, info, t2_req(5, .None, "Loose note.", false, .None))?
         assert t1.supersedes_id is .None
-        let t2 = store_remember(mut db, t2_remember_input(6, "repo:a", "demo", .None, "Loose note.", .None), 6000)?
+        t2_set_clock(6000)
+        let t2 = store_remember(db_path, info, t2_req(6, .None, "Loose note.", false, .None))?
         assert t2.unchanged
         assert t2.id == t1.id
-        let t3 = store_remember(mut db, t2_remember_input(7, "repo:a", "demo", .None, "Loose note.", .Some(true)), 7000)?
+        t2_set_clock(7000)
+        let t3 = store_remember(db_path, info, t2_req(7, .None, "Loose note.", false, .Some(true)))?
         assert !t3.unchanged
         assert t3.id == t1.id
         assert t3.pinned == true
-        let t4 = store_remember(mut db, t2_remember_input(8, "repo:a", "demo", .None, "Another loose note.", .None), 8000)?
+        t2_set_clock(8000)
+        let t4 = store_remember(db_path, info, t2_req(8, .None, "Another loose note.", false, .None))?
         assert t4.id != t1.id
         assert t4.supersedes_id is .None
 
+        let db = open_for_read(db_path)?
+        defer bsqlite.Database.close(move db)
         let count_rs = db.query("SELECT count(*) FROM memories")?
         assert count_rs.cell(0, 0) is .Some(.Int(4))
         let active = db.query("SELECT count(*) FROM memories WHERE status = 'active'")?
@@ -409,100 +443,109 @@ test "store: remember rules, idempotence, pin update, evolution and topicless no
     }
 }
 
-priv fn t2_insert_order_row(mut db: bsqlite.Database, id: str, scope: str, label: str, topic: Option<str>, note: str, pinned: bool, recall_count: i64, created_at: i64, supersedes: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(id.clone()),
-        bsqlite.OwnedVal.text(scope.clone()),
-        bsqlite.OwnedVal.text(label.clone()),
-        match topic { .Some(t) => bsqlite.OwnedVal.text(t), .None => bsqlite.OwnedVal.Null },
-        bsqlite.OwnedVal.text(note.clone()),
-        bsqlite.OwnedVal.Int(if pinned { 1 } else { 0 }),
-        bsqlite.OwnedVal.Int(recall_count),
-        match supersedes { .Some(s) => bsqlite.OwnedVal.text(s), .None => bsqlite.OwnedVal.Null },
-        bsqlite.OwnedVal.Int(created_at),
-    ]
-    let _ = db.exec_params("INSERT INTO memories(id, scope, scope_label, topic, note, pinned, recall_count, status, supersedes_id, source_agent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 'test', ?)", params.view_of())?
-}
-
 test "store: brief ordering is tier-first, repo before global, signal includes chain depth" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        prepare_db_path("/db/order.db")?
-        let db = open_for_write("/db/order.db")?
-        defer bsqlite.Database.close(move db)
-        let repo = "repo:r1"
-        // Pinned tier: repo newer before global older (created_at desc within tier+scope).
-        t2_insert_order_row(mut db, "mb_0000000000000010", repo, "r", .Some("p-repo"), "pinned repo", true, 0, 200, .None)?
-        t2_insert_order_row(mut db, "mb_0000000000000011", "global", "global", .Some("p-global"), "pinned global", true, 0, 100, .None)?
-        // Topic tier: repo before global even when global recall_count is higher.
-        t2_insert_order_row(mut db, "mb_0000000000000020", repo, "r", .Some("t-repo"), "topic repo", false, 1, 300, .None)?
-        t2_insert_order_row(mut db, "mb_0000000000000021", "global", "global", .Some("t-global"), "topic global", false, 9, 300, .None)?
-        // Loose tier: repo newer before global.
-        t2_insert_order_row(mut db, "mb_0000000000000030", repo, "r", .None, "loose repo", false, 0, 500, .None)?
-        t2_insert_order_row(mut db, "mb_0000000000000031", "global", "global", .None, "loose global", false, 0, 400, .None)?
-        let rows = brief_rows(mut db, repo)?
-        assert rows.len() == 6
-        assert rows[0].id == "mb_0000000000000010"
-        assert rows[1].id == "mb_0000000000000011"
-        assert rows[2].id == "mb_0000000000000020"
-        assert rows[3].id == "mb_0000000000000021"
-        assert rows[4].id == "mb_0000000000000030"
-        assert rows[5].id == "mb_0000000000000031"
-        assert rows[0].depth == 0
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/order.db"
+        let info = t2_scope("repo:r1", "r", "/work/r")
 
-        // Chain depth contributes to topic-tier signal within the same scope.
-        t2_insert_order_row(mut db, "mb_0000000000000040", repo, "r", .Some("depth-topic"), "v1", false, 0, 10, .None)?
-        // Mark previous as superseded and insert active v2 pointing at it.
-        let _ = db.exec("UPDATE memories SET status = 'superseded' WHERE id = 'mb_0000000000000040'")?
-        t2_insert_order_row(mut db, "mb_0000000000000041", repo, "r", .Some("depth-topic"), "v2", false, 0, 20, .Some("mb_0000000000000040"))?
-        let rows2 = brief_rows(mut db, repo)?
-        // depth-topic has depth 1 + recall 0 = signal 1, same as t-repo; newer created_at 20 vs 300 -> t-repo stays first.
-        let idx_depth: u64 = 0
-        for i in 0..rows2.len() {
-            if rows2.get_cloned(i) is .Some(r) && r.topic is .Some(t) && t == "depth-topic" {
-                idx_depth = i
-                assert r.depth == 1
-            }
+        // Pinned tier: repo newer before global older (created_at desc within tier+scope).
+        t2_set_clock(200)
+        let _ = store_remember(db_path, info, t2_req(0x10, .Some("p-repo"), "pinned repo", false, .Some(true)))?
+        t2_set_clock(100)
+        let _ = store_remember(db_path, info, t2_req(0x11, .Some("p-global"), "pinned global", true, .Some(true)))?
+
+        // Topic tier: repo before global even when global recall_count is higher.
+        t2_set_clock(300)
+        let _ = store_remember(db_path, info, t2_req(0x20, .Some("t-repo"), "topic repo kwrepo", false, .Some(false)))?
+        let _ = store_remember(db_path, info, t2_req(0x21, .Some("t-global"), "topic global kwglob", true, .Some(false)))?
+        let _ = store_recall(db_path, info, "kwrepo", "repo", 5)?
+        for _ in 0..3 {
+            let _ = store_recall(db_path, info, "kwglob", "global", 5)?
         }
-        assert rows2[idx_depth].depth == 1
+
+        // Loose tier: repo newer before global.
+        t2_set_clock(500)
+        let _ = store_remember(db_path, info, t2_req(0x30, .None, "loose repo", false, .Some(false)))?
+        t2_set_clock(400)
+        let _ = store_remember(db_path, info, t2_req(0x31, .None, "loose global", true, .Some(false)))?
+
+        t2_set_clock(1000)
+        let b1 = store_brief(db_path, info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
+        assert b1.items.len() == 6
+        assert b1.items[0].id == make_memory_id(0x10)
+        assert b1.items[1].id == make_memory_id(0x11)
+        assert b1.items[2].id == make_memory_id(0x20)
+        assert b1.items[3].id == make_memory_id(0x21)
+        assert b1.items[4].id == make_memory_id(0x30)
+        assert b1.items[5].id == make_memory_id(0x31)
+
+        // Chain depth contributes to topic-tier signal within the same scope:
+        // fresh-zero has signal 0 (recall 0 + depth 0) at newer created_at 250;
+        // depth-topic has signal 1 (recall 0 + post-forgotten chain depth 1) at older created_at 20.
+        t2_set_clock(250)
+        let _ = store_remember(db_path, info, t2_req(0x39, .Some("fresh-zero"), "unrecalled single version", false, .Some(false)))?
+        t2_set_clock(10)
+        let _ = store_remember(db_path, info, t2_req(0x40, .Some("depth-topic"), "v1", false, .Some(false)))?
+        t2_set_clock(15)
+        let _ = store_forget(db_path, info, "depth-topic")?
+        t2_set_clock(20)
+        let _ = store_remember(db_path, info, t2_req(0x41, .Some("depth-topic"), "v2", false, .Some(false)))?
+
+        t2_set_clock(1000)
+        let b2 = store_brief(db_path, info, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
+        assert b2.items.len() == 8
+        // Tier 1 repo order: t-repo (sig 1, ts 300) -> depth-topic (sig 1, ts 20) -> fresh-zero (sig 0, ts 250).
+        assert b2.items[2].topic == .Some("t-repo")
+        assert b2.items[3].topic == .Some("depth-topic")
+        assert b2.items[4].topic == .Some("fresh-zero")
+        assert b2.items[5].topic == .Some("t-global")
     }
 }
 
 test "brief: byte budget truncates UTF-8 safely, adds footer and topics" {
-    let cjk_chunk = t2_scalars_str([
-        0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32, 0x6D41u32, 0x7A0Bu32, 0x5FC5u32, 0x987Bu32,
-        0x68C0u32, 0x67E5u32, 0x6D4Bu32, 0x8BD5u32, 0x73AFu32, 0x5883u32, 0x5E76u32, 0x4E14u32,
-        0x8FD9u32, 0x662Fu32, 0x4E00u32, 0x6761u32, 0x5F88u32, 0x957Fu32, 0x7684u32, 0x4E2Du32,
-        0x6587u32, 0x8BB0u32, 0x5FC6u32, 0x5185u32, 0x5BB9u32, 0x7528u32, 0x4E8Eu32, 0x6D4Bu32,
-        0x8BD5u32, 0x9884u32, 0x7B97u32, 0x622Au32, 0x65ADu32, 0x529Fu32, 0x80FDu32,
-    ])
-    let long_note = ""
-    for _ in 0..8 {
-        long_note.push(cjk_chunk)
-    }
-    let rows: Vec<BriefRow> = [
-        BriefRow { id: "mb_0000000000000001", scope: "repo:a", scope_label: "demo", topic: .Some("core"), note: long_note.clone(), pinned: true, recall_count: 0, source_agent: "opencode", created_at: 1000, depth: 0 },
-        BriefRow { id: "mb_0000000000000002", scope: "repo:a", scope_label: "demo", topic: .Some("other"), note: "A shorter second memory.", pinned: false, recall_count: 1, source_agent: "codex", created_at: 2000, depth: 0 },
-        BriefRow { id: "mb_0000000000000003", scope: "global", scope_label: "global", topic: .None, note: "Loose global note.", pinned: false, recall_count: 0, source_agent: "pi", created_at: 3000, depth: 0 },
-    ]
-    let out = render_brief(rows.clone(), "demo", 512, 30, 10_000)
-    assert out.bytes == out.text.len()
-    assert out.bytes <= 512
-    assert out.items.len() >= 1
-    assert out.omitted == 3 - out.items.len()
-    assert out.text.contains("(+")
-    assert out.text.contains("use recall")
-    assert out.text.contains("...")
-    assert out.items[0].note.len() > 100
-    if out.items.len() == 1 && out.topics_in_use.len() > 0 {
-        assert out.topics_in_use[0] == "core"
-    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/t2_budget.db"
+        let info = t2_scope("repo:a", "demo", "/work/demo")
+        let cjk_chunk = t2_scalars_str([
+            0x90E8u32, 0x7F72u32, 0x5206u32, 0x652Fu32, 0x6D41u32, 0x7A0Bu32, 0x5FC5u32, 0x987Bu32,
+            0x68C0u32, 0x67E5u32, 0x6D4Bu32, 0x8BD5u32, 0x73AFu32, 0x5883u32, 0x5E76u32, 0x4E14u32,
+            0x8FD9u32, 0x662Fu32, 0x4E00u32, 0x6761u32, 0x5F88u32, 0x957Fu32, 0x7684u32, 0x4E2Du32,
+            0x6587u32, 0x8BB0u32, 0x5FC6u32, 0x5185u32, 0x5BB9u32, 0x7528u32, 0x4E8Eu32, 0x6D4Bu32,
+            0x8BD5u32, 0x9884u32, 0x7B97u32, 0x622Au32, 0x65ADu32, 0x529Fu32, 0x80FDu32,
+        ])
+        let long_note = ""
+        for _ in 0..8 {
+            long_note.push(cjk_chunk)
+        }
 
-    let small = render_brief(rows.clone(), "demo", 4096, 2, 10_000)
-    assert small.items.len() == 2
-    assert small.omitted == 1
-    assert small.text.contains("(+1 more, use recall)")
-    assert small.bytes <= 4096
-    assert small.topics_in_use.len() == 2
+        t2_set_clock(1000)
+        let _ = store_remember(db_path, info, t2_req_agent(1, .Some("core"), long_note, false, .Some(true), "opencode"))?
+        t2_set_clock(2000)
+        let _ = store_remember(db_path, info, t2_req_agent(2, .Some("other"), "A shorter second memory.", false, .Some(false), "codex"))?
+        t2_set_clock(3000)
+        let _ = store_remember(db_path, info, t2_req_agent(3, .None, "Loose global note.", true, .Some(false), "pi"))?
+
+        t2_set_clock(10_000)
+        let out = store_brief(db_path, info, 512, 30)?
+        assert out.bytes == out.text.len()
+        assert out.bytes <= 512
+        assert out.items.len() >= 1
+        assert out.omitted == 3 - out.items.len()
+        assert out.text.contains("(+")
+        assert out.text.contains("use recall")
+        assert out.text.contains("...")
+        assert out.items[0].note.len() > 100
+        if out.items.len() == 1 && out.topics_in_use.len() > 0 {
+            assert out.topics_in_use[0] == "core"
+        }
+
+        let small = store_brief(db_path, info, 4096, 2)?
+        assert small.items.len() == 2
+        assert small.omitted == 1
+        assert small.text.contains("(+1 more, use recall)")
+        assert small.bytes <= 4096
+        assert small.topics_in_use.len() == 2
+    }
 }
 
 test "cli: argument parsing and validation" {

@@ -6,6 +6,14 @@ priv struct ScopeInfo {
     anchor_dir: str
 }
 
+priv fn global_scope_info() -> ScopeInfo {
+    ScopeInfo {
+        scope: "global",
+        scope_label: "global",
+        anchor_dir: "",
+    }
+}
+
 priv fn hex16_u64(v: u64) -> str {
     let raw: Vec<u8> = []
     raw.push(((v >> 56) & 0xff).to_u8())
@@ -25,15 +33,6 @@ priv fn hash16(text: str) -> str {
     hex16_u64(h.finish())
 }
 
-priv fn make_memory_id(seq: u64) -> str {
-    "mb_${hex16_u64(seq)}"
-}
-
-priv fn random_memory_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
-    let raw = std.sys.Random.bytes(8)?
-    "mb_${std.enc.hex_str(raw.view_of())}"
-}
-
 priv fn basename(path: str) -> str {
     let parts = path.split("/")
     let i = parts.len()
@@ -44,97 +43,6 @@ priv fn basename(path: str) -> str {
         i -= 1
     }
     path.clone()
-}
-
-priv fn dirname_resolved(path: str) -> str needs { std.sys.Fs } {
-    let resolved = std.sys.Fs.resolve(path) ?? path.clone()
-    match try std.path.parent(resolved) {
-        .Ok(p) => p.clone(),
-        .Err(_) => ".",
-    }
-}
-
-priv fn expand_home(path: str) -> str needs { std.sys.Env } {
-    if path == "~" {
-        return match std.sys.Env.var("HOME") {
-            .Some(h) => h.clone(),
-            .None => path.clone(),
-        }
-    }
-    if path.starts_with("~/") {
-        return match std.sys.Env.var("HOME") {
-            .Some(h) => "${h}/${path[2..path.len()]}",
-            .None => path.clone(),
-        }
-    }
-    path.clone()
-}
-
-/// Database path precedence: --db (already passed as Some) > MEMBOX_DB > XDG data dir default.
-priv fn default_db_path() -> str needs { std.sys.Env } fails { std.Malformed } {
-    match std.sys.Env.var("MEMBOX_DB") {
-        .Some(p) if p.len() > 0 => return expand_home(p),
-        _ => (),
-    }
-    let base = match std.sys.Env.var("XDG_DATA_HOME") {
-        .Some(v) if v.len() > 0 => v.clone(),
-        _ => match std.sys.Env.var("HOME") {
-            .Some(h) if h.len() > 0 => "${h}/.local/share",
-            _ => fail std.Malformed { at: 0 },
-        },
-    }
-    "${base}/membox/membox.db"
-}
-
-priv fn resolve_db_path(cli_db: Option<str>) -> str needs { std.sys.Env } fails { std.Malformed } {
-    match cli_db {
-        .Some(p) if p.len() > 0 => expand_home(p),
-        _ => default_db_path()?,
-    }
-}
-
-/// Ensures every missing component of `dir` is created with mode 0700 (race tolerant).
-priv fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let resolved = std.sys.Fs.resolve(dir) ?? dir.clone()
-    let missing: Vec<str> = []
-    let cur = resolved.clone()
-    while !std.sys.Fs.exists(cur)? {
-        missing.push(cur.clone())
-        match try std.path.parent(cur) {
-            .Ok(p) => cur = p.clone(),
-            .Err(_) => break,
-        }
-    }
-    let i = missing.len()
-    while i > 0 {
-        let idx = i - 1
-        let d = missing.get_cloned(idx) ?? ""
-        if !std.sys.Fs.exists(d)? {
-            let res = try std.sys.Fs.create_dir_mode(d, 0o700)
-            match res {
-                .Ok(_) => (),
-                .Err(e) => {
-                    if !std.sys.Fs.exists(d)? { fail e }
-                }
-            }
-        }
-        i -= 1
-    }
-}
-
-/// Pre-creates the database file with mode 0600 if absent (pure Fs, no FFI, race tolerant).
-priv fn ensure_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? {
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, 0o600)?
-        std.sys.Fs.close(move fd)?
-    }
-}
-
-priv fn prepare_db_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = dirname_resolved(path)
-    ensure_private_dir(dir)?
-    let resolved = std.sys.Fs.resolve(path) ?? path.clone()
-    ensure_private_file(resolved)?
 }
 
 priv fn file_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {

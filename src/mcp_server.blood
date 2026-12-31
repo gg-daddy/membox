@@ -196,11 +196,12 @@ priv fn mcp_invalid_param(name: str) -> mcp.Tool.Result {
     mcp.Tool.Result.error("invalid parameter: ${name}")
 }
 
+priv fn mcp_store_error(e: StoreError) -> mcp.Tool.Result {
+    mcp.Tool.Result.error(store_error_text(e))
+}
+
 priv fn mcp_db_error(e: bsqlite.Error) -> mcp.Tool.Result {
-    match e {
-        .Busy => mcp.Tool.Result.error("database busy, retry"),
-        _ => mcp.Tool.Result.error(bsqlite.error_text(e)),
-    }
+    mcp_store_error(StoreError.Sqlite(e))
 }
 
 priv fn mcp_ok_result(move text: str, json_str: str) -> mcp.Tool.Result {
@@ -230,47 +231,15 @@ priv fn mcp_source_agent() -> str needs { std.sys.Env } {
     }
 }
 
-priv fn mcp_unique_memory_id(mut db: bsqlite.Database) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
-    let base = match try random_memory_id() {
-        .Ok(v) => v,
-        .Err(_) => return .Err("cannot generate memory id"),
-    }
-    if load_row_by_id(mut db, base).is_none() {
-        return .Ok(base)
-    }
-    let salt: u64 = 1
-    while salt <= 65_536 {
-        let candidate = "mb_${hash16("${base}:${salt}")}"
-        if load_row_by_id(mut db, candidate).is_none() {
-            return .Ok(candidate)
-        }
-        salt += 1
-    }
-    .Err("cannot generate unique memory id")
-}
-
 priv fn mcp_handle_brief(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
     let params = match parse_mcp_brief_params(raw_args) {
         .Ok(p) => p,
         .Err(name) => return mcp_invalid_param(name),
     }
-    match try prepare_db_path(db_path) {
-        .Ok(_) => (),
-        .Err(_) => return mcp.Tool.Result.error("cannot prepare database directory"),
-    }
-    let db = match try open_for_read(db_path) {
-        .Ok(d) => d,
-        .Err(e) => return mcp_db_error(e),
-    }
-    defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
-    let raw_rows = match try brief_rows(mut db, info.scope) {
+    let rendered = match try store_brief(db_path, info, params.max_bytes, params.max_items) {
         .Ok(v) => v,
-        .Err(e) => return mcp_db_error(e),
+        .Err(e) => return mcp_store_error(e),
     }
-    let rows = apply_repo_label_brief(move raw_rows, info.scope, repo_label)
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let rendered = render_brief(rows, repo_label, params.max_bytes, params.max_items, now_ms)
     let items_json = "["
     for i in 0..rendered.items.len() {
         if i > 0 { items_json.push(",") }
@@ -284,7 +253,7 @@ priv fn mcp_handle_brief(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.To
         topics_json.push(json_quote(rendered.topics_in_use[i]))
     }
     topics_json.push("]")
-    let js = "{\"repo\":${json_quote(repo_label)},\"items\":${items_json},\"topics_in_use\":${topics_json},\"omitted\":${rendered.omitted},\"bytes\":${rendered.bytes}}"
+    let js = "{\"repo\":${json_quote(rendered.repo)},\"items\":${items_json},\"topics_in_use\":${topics_json},\"omitted\":${rendered.omitted},\"bytes\":${rendered.bytes}}"
     mcp_ok_result(rendered.text, js)
 }
 
@@ -293,39 +262,17 @@ priv fn mcp_handle_remember(raw_args: str, db_path: str, info: ScopeInfo) -> mcp
         .Ok(p) => p,
         .Err(name) => return mcp_invalid_param(name),
     }
-    match try prepare_db_path(db_path) {
-        .Ok(_) => (),
-        .Err(_) => return mcp.Tool.Result.error("cannot prepare database directory"),
-    }
-    let db = match try open_for_write(db_path) {
-        .Ok(d) => d,
-        .Err(e) => return mcp_db_error(e),
-    }
-    defer bsqlite.Database.close(move db)
-    let id = match mcp_unique_memory_id(mut db) {
-        .Ok(v) => v,
-        .Err(msg) => return mcp.Tool.Result.error(msg),
-    }
-    let (scope, scope_label) = if params.scope == "global" {
-        ("global", "global")
-    } else {
-        let lbl = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
-        (info.scope.clone(), lbl)
-    }
-    let agent = mcp_source_agent()
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000
     let input = RememberInput {
-        id,
-        scope,
-        scope_label,
         topic: params.topic,
         note: params.note,
+        global: params.scope == "global",
         pin: params.pin,
-        source_agent: agent,
+        source_agent: mcp_source_agent(),
+        id_override: .None,
     }
-    let res = match try store_remember(mut db, input, now_ms) {
+    let res = match try store_remember(db_path, info, input) {
         .Ok(v) => v,
-        .Err(e) => return mcp_db_error(e),
+        .Err(e) => return mcp_store_error(e),
     }
     let sim = similar_topics_json(res.similar_topics)
     let js = "{\"id\":${json_quote(res.id)},\"scope\":${json_quote(res.scope)},\"scope_label\":${json_quote(res.scope_label)},\"topic\":${opt_str_json(res.topic)},\"note\":${json_quote(res.note)},\"pinned\":${res.pinned},\"status\":${json_quote(res.status)},\"supersedes_id\":${opt_str_json(res.supersedes_id)},\"superseded_id\":${opt_str_json(res.superseded_id)},\"unchanged\":${res.unchanged},\"source_agent\":${json_quote(res.source_agent)},\"created_at\":${res.created_at},\"similar_topics\":${sim}}"
@@ -356,21 +303,10 @@ priv fn mcp_handle_recall(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.T
         .Ok(p) => p,
         .Err(name) => return mcp_invalid_param(name),
     }
-    match try prepare_db_path(db_path) {
-        .Ok(_) => (),
-        .Err(_) => return mcp.Tool.Result.error("cannot prepare database directory"),
-    }
-    let db = match try open_for_write(db_path) {
-        .Ok(d) => d,
-        .Err(e) => return mcp_db_error(e),
-    }
-    defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
-    let raw_rows = match try store_recall(mut db, params.query, info.scope, params.scope, params.limit) {
+    let rows = match try store_recall(db_path, info, params.query, params.scope, params.limit) {
         .Ok(v) => v,
-        .Err(e) => return mcp_db_error(e),
+        .Err(e) => return mcp_store_error(e),
     }
-    let rows = apply_repo_label_recall(move raw_rows, info.scope, repo_label)
     let raw_text = "recall \"${params.query}\"\n"
     for i in 0..rows.len() {
         let r = rows[i]
@@ -407,21 +343,10 @@ priv fn mcp_handle_forget(raw_args: str, db_path: str, info: ScopeInfo) -> mcp.T
         .Ok(p) => p,
         .Err(name) => return mcp_invalid_param(name),
     }
-    match try prepare_db_path(db_path) {
-        .Ok(_) => (),
-        .Err(_) => return mcp.Tool.Result.error("cannot prepare database directory"),
-    }
-    let db = match try open_for_write(db_path) {
-        .Ok(d) => d,
-        .Err(e) => return mcp_db_error(e),
-    }
-    defer bsqlite.Database.close(move db)
-    let repo_label = effective_repo_label(mut db, info.scope, info.scope_label, info.anchor_dir)
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let out = match try store_forget(mut db, params.target, info.scope, repo_label, now_ms) {
+    let out = match try store_forget(db_path, info, params.target) {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return mcp.Tool.Result.error("not found: ${params.target}"),
-        .Err(e) => return mcp_db_error(e),
+        .Err(e) => return mcp_store_error(e),
     }
     let text = if out.unchanged {
         "already forgotten  ${params.target}\n"
