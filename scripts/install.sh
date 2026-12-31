@@ -28,11 +28,11 @@ detect_target() {
   os="${MEMBOX_OS:-$(uname -s)}"
   arch="${MEMBOX_ARCH:-$(uname -m)}"
   case "$os:$arch" in
-    Darwin:arm64)
+    Darwin:arm64 | Darwin:ARM64)
       target="macos-arm64"
       ;;
     Darwin:x86_64)
-      die "No prebuilt binary is available for Intel macOS (Darwin x86_64). Please build from source: https://github.com/gg-daddy/membox#build-from-source"
+      die "No prebuilt binary is available for Intel macOS (Darwin x86_64). Please build from source: https://github.com/gg-daddy/membox#4-build-from-source"
       ;;
     Linux:x86_64 | Linux:amd64)
       target="linux-x86_64"
@@ -58,7 +58,7 @@ validate_version() {
   if [ "$line_count" != "1" ]; then
     die "Invalid version: '${raw}' (expected single-line semver)"
   fi
-  if ! printf '%s\n' "$ver" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+  if ! printf '%s\n' "$ver" | LC_ALL=C grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
     die "Invalid version: '${raw}' (expected semver such as 0.1.0 or v0.1.0)"
   fi
 }
@@ -232,14 +232,32 @@ main() {
   stage_file=""
 
   printf 'Installed membox %s (%s) to %s/membox\n' "$ver" "$target" "$install_dir"
-  case ":${PATH-}:" in
-    *":${install_dir}:"*)
-      ;;
-    *)
-      printf 'Note: %s is not in PATH. Add it with:\n' "$install_dir"
-      printf '  export PATH="%s:%s"\n' "$install_dir" "\$PATH"
-      ;;
-  esac
+  in_path=0
+  remaining="${PATH-}"
+  if [ -n "$remaining" ]; then
+    while :; do
+      entry="${remaining%%:*}"
+      while [ "$entry" != "/" ] && [ "${entry%/}" != "$entry" ]; do
+        entry="${entry%/}"
+      done
+      if [ "$entry" = "$install_dir" ]; then
+        in_path=1
+        break
+      fi
+      case "$remaining" in
+        *:*)
+          remaining="${remaining#*:}"
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+  fi
+  if [ "$in_path" -eq 0 ]; then
+    printf 'Note: %s is not in PATH. Add it with:\n' "$install_dir"
+    printf '  export PATH="%s:%s"\n' "$install_dir" "\$PATH"
+  fi
 }
 
 main "$@"

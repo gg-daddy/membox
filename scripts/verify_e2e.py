@@ -93,10 +93,42 @@ def sqlite_scalar(db_path: Path, sql: str, params: tuple[Any, ...] = ()) -> Any:
         conn.close()
 
 
+def strip_line_comments(text: str) -> str:
+    """Strips // line comments outside string literals while preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i : i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith("//", i):
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+        if ch == '"':
+            in_str = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def read_package_version() -> str:
     pkg_path = Path(__file__).resolve().parent.parent / "package.blood"
-    pkg_text = pkg_path.read_text(encoding="utf-8")
-    matches = re.findall(r'version:\s*"([^"]+)"', pkg_text)
+    pkg_text = strip_line_comments(pkg_path.read_text(encoding="utf-8"))
+    matches = re.findall(r'\bversion\s*:\s*"([^"]+)"', pkg_text)
     check(
         len(matches) == 1,
         f"expected single version in {pkg_path}, got {matches}",

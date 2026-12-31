@@ -142,7 +142,10 @@ class RenderPackagesTests(unittest.TestCase):
         self.assertIn("on_intel do", formula)
         self.assertIn('bin.install "membox"', formula)
         self.assertIn("test do", formula)
-        self.assertIn('shell_output("#{bin}/membox --version")', formula)
+        self.assertIn(
+            'assert_equal "membox #{version}", shell_output("#{bin}/membox --version").strip',
+            formula,
+        )
         self.assertIn('MEMBOX_DB"] = "#{testpath}/membox.db"', formula)
         self.assertIn("remember", formula)
         self.assertIn('shell_output("#{bin}/membox")', formula)
@@ -357,6 +360,9 @@ class RenderPackagesTests(unittest.TestCase):
             '0.1.0" + `id` + "',
             "0.1.0$(id)",
             "0.1.0-rc.1",
+            "00.01.00",
+            "1.2.3.4",
+            "0.1.0.foo.bar",
             "0.1.0/../../x",
             "0.1.0:1",
         ]

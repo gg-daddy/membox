@@ -260,14 +260,61 @@ gh_yaml_files = sorted(pathlib.Path(".").glob(".github/workflows/*.yml")) + sort
     pathlib.Path(".").glob(".github/actions/*/*.yml")
 )
 if gh_yaml_files:
+    secret_expr_re = re.compile(r"\$\{\{\s*secrets\.")
+    event_expr_re = re.compile(r"\$\{\{\s*github\.event\.")
+    run_header_re = re.compile(r"""^(\s*(?:-\s+)?)(?:run|"run"|'run')\s*:\s*(.*)$""")
+    block_scalar_re = re.compile(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$")
+
+    def scan_run_blocks_fallback(path: pathlib.Path, text: str) -> None:
+        in_run_block = False
+        base_indent = 0
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if in_run_block:
+                if stripped == "":
+                    continue
+                if indent > base_indent:
+                    if secret_expr_re.search(line):
+                        errors.append(
+                            f"unsafe secrets interpolation inside run block in {path}:{lineno}"
+                        )
+                    if event_expr_re.search(line):
+                        errors.append(
+                            f"unsafe github.event interpolation inside run block in {path}:{lineno}"
+                        )
+                    continue
+                in_run_block = False
+            if stripped == "" or stripped.startswith("#"):
+                continue
+            m = run_header_re.match(line)
+            if m is None:
+                continue
+            base_indent = len(m.group(1))
+            rhs = m.group(2).strip()
+            in_run_block = True
+            if rhs == "" or rhs.startswith("#") or block_scalar_re.fullmatch(rhs):
+                continue
+            if secret_expr_re.search(rhs):
+                errors.append(
+                    f"unsafe secrets interpolation inside run block in {path}:{lineno}"
+                )
+            if event_expr_re.search(rhs):
+                errors.append(
+                    f"unsafe github.event interpolation inside run block in {path}:{lineno}"
+                )
+
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError:
-        print("note: PyYAML not installed; skipping GitHub Actions YAML validation")
+        print(
+            "note: PyYAML not installed; skipping structural GitHub Actions YAML validation "
+            "(running fallback run-block secret/event scan)",
+            file=sys.stderr,
+        )
+        for yf in gh_yaml_files:
+            scan_run_blocks_fallback(yf, yf.read_text(encoding="utf-8"))
     else:
-        secret_expr_re = re.compile(r"\$\{\{\s*secrets\.")
-        event_expr_re = re.compile(r"\$\{\{\s*github\.event\.")
-
         def scan_run_blocks(node: object, path: pathlib.Path, loc: str) -> None:
             if isinstance(node, dict):
                 for key, value in node.items():

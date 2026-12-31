@@ -5,12 +5,6 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: "Manual dispatch always runs as a dry-run without publishing"
-        required: false
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -49,7 +43,7 @@ jobs:
           if len(matches) != 1:
               raise SystemExit(f"expected single version in package.blood, got {matches!r}")
           ver = matches[0]
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9A-Za-z]+)*", ver):
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", ver):
               raise SystemExit(f"invalid version in package.blood: {ver!r}")
           print(ver)
           PY
@@ -205,7 +199,7 @@ jobs:
             dist/release-assets/
           cp dist/packages/Formula/membox.rb dist/release-assets/membox.rb
           cp dist/packages/arch/PKGBUILD dist/release-assets/PKGBUILD
-          cp dist/packages/arch/.SRCINFO dist/release-assets/.SRCINFO
+          cp dist/packages/arch/.SRCINFO dist/release-assets/SRCINFO
 
       - name: Upload rendered packages artifact
         uses: actions/upload-artifact@v4
@@ -214,6 +208,7 @@ jobs:
           path: |
             dist/packages
             dist/SHA256SUMS.txt
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
 
@@ -242,7 +237,7 @@ jobs:
             dist/release-assets/SHA256SUMS.txt
             dist/release-assets/membox.rb
             dist/release-assets/PKGBUILD
-            dist/release-assets/.SRCINFO
+            dist/release-assets/SRCINFO
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber
@@ -267,7 +262,8 @@ jobs:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+          trimmed="$(printf '%s' "$HOMEBREW_TAP_TOKEN" | tr -d '[:space:]')"
+          if [ -z "$trimmed" ]; then
             echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Homebrew tap push."
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           else
@@ -343,7 +339,8 @@ jobs:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+          trimmed="$(printf '%s' "$AUR_SSH_PRIVATE_KEY" | tr -d '[:space:]')"
+          if [ -z "$trimmed" ]; then
             echo "::notice::AUR_SSH_PRIVATE_KEY is not set; skipping AUR push."
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           else
@@ -385,7 +382,12 @@ jobs:
           known_hosts="${work_dir}/known_hosts"
           (
             umask 077
-            printf '%s\n' "${AUR_SSH_PRIVATE_KEY%$'\n'}" > "$key_file"
+            clean_key="$AUR_SSH_PRIVATE_KEY"
+            while [[ "$clean_key" == *$'\r' || "$clean_key" == *$'\n' ]]; do
+              clean_key="${clean_key%$'\r'}"
+              clean_key="${clean_key%$'\n'}"
+            done
+            printf '%s\n' "$clean_key" > "$key_file"
           )
           chmod 600 "$key_file"
           ssh-keyscan -t ed25519,rsa,ecdsa aur.archlinux.org > "$known_hosts" 2>/dev/null

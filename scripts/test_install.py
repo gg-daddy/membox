@@ -64,7 +64,9 @@ def format_checksums(entries: list[tuple[str, bytes]]) -> bytes:
     return "".join(lines).encode("ascii")
 
 
-def make_mock_server(routes: dict[str, tuple[int, str, bytes]]) -> tuple[ThreadingHTTPServer, list[str]]:
+def make_mock_server(
+    routes: dict[str, tuple[int, str, bytes]],
+) -> tuple[ThreadingHTTPServer, list[str]]:
     """Starts a loopback ThreadingHTTPServer serving static routes and recording paths."""
     requests: list[str] = []
     lock = threading.Lock()
@@ -96,7 +98,9 @@ def make_mock_server(routes: dict[str, tuple[int, str, bytes]]) -> tuple[Threadi
     return server, requests
 
 
-def default_routes(version: str = "0.1.0") -> tuple[dict[str, tuple[int, str, bytes]], dict[str, bytes]]:
+def default_routes(
+    version: str = "0.1.0",
+) -> tuple[dict[str, tuple[int, str, bytes]], dict[str, bytes]]:
     """Creates default mock release routes and raw archive bytes keyed by target."""
     routes: dict[str, tuple[int, str, bytes]] = {}
     archives: dict[str, bytes] = {}
@@ -183,7 +187,9 @@ class InstallScriptTest(unittest.TestCase):
             check=False,
         )
 
-    def assert_installed(self, install_dir: Path, expected_version: str = "0.1.0") -> None:
+    def assert_installed(
+        self, install_dir: Path, expected_version: str = "0.1.0"
+    ) -> None:
         bin_path = install_dir / "membox"
         self.assertTrue(bin_path.is_file(), f"expected binary at {bin_path}")
         self.assertEqual(stat.S_IMODE(bin_path.stat().st_mode), 0o755)
@@ -210,6 +216,16 @@ class InstallScriptTest(unittest.TestCase):
         res = self.run_installer(
             version="v0.1.0",
             extra_path=f"{self.install_dir}:{base_path}",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assert_installed(self.install_dir, "0.1.0")
+        self.assertNotIn("export PATH=", res.stdout)
+
+    def test_trailing_slash_in_path_suppresses_path_hint(self) -> None:
+        base_path = os.environ.get("PATH", "/usr/bin:/bin")
+        res = self.run_installer(
+            version="0.1.0",
+            extra_path=f"{self.install_dir}/:{base_path}",
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assert_installed(self.install_dir, "0.1.0")
@@ -283,6 +299,7 @@ class InstallScriptTest(unittest.TestCase):
         intel_err = intel.stderr.lower()
         self.assertIn("intel macos", intel_err)
         self.assertIn("source", intel_err)
+        self.assertIn("#4-build-from-source", intel.stderr)
 
         freebsd = self.run_installer(os_name="FreeBSD", arch="x86_64")
         self.assertNotEqual(freebsd.returncode, 0)
@@ -295,6 +312,7 @@ class InstallScriptTest(unittest.TestCase):
             ("Linux", "aarch64", "linux-arm64"),
             ("Linux", "arm64", "linux-arm64"),
             ("Darwin", "arm64", "macos-arm64"),
+            ("Darwin", "ARM64", "macos-arm64"),
         ]
         for os_name, arch, expected_target in cases:
             with self.subTest(os_name=os_name, arch=arch):
@@ -308,11 +326,13 @@ class InstallScriptTest(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assert_installed(sub_dir, "0.1.0")
-                expected_path = f"/download/v0.1.0/membox-0.1.0-{expected_target}.tar.gz"
+                expected_path = (
+                    f"/download/v0.1.0/membox-0.1.0-{expected_target}.tar.gz"
+                )
                 self.assertIn(expected_path, self.requests)
 
     def test_invalid_version_rejected_before_network(self) -> None:
-        for bad in ("../bad", "", "v", "0.1.0/evil", "0.1.0;id", "0.1..0"):
+        for bad in ("../bad", "", "v", "0.1.0/evil", "0.1.0;id", "0.1..0", "00.01.00"):
             with self.subTest(version=bad):
                 self.requests.clear()
                 res = self.run_installer(version=bad)

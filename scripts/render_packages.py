@@ -21,7 +21,10 @@ DEFAULT_REPO = "gg-daddy/membox"
 DESCRIPTION = "Local shared memory CLI and stdio MCP server for coding agents"
 REQUIRED_TARGETS = ("macos-arm64", "linux-x86_64", "linux-arm64")
 
-VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z]+)*")
+VERSION_RE = re.compile(
+    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?"
+)
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 CHECKSUM_LINE_RE = re.compile(r"([0-9a-f]{64})  ([^\s/]+)")
 
@@ -137,7 +140,7 @@ def render_homebrew_formula(version: str, repo: str, digests: dict[str, str]) ->
         "  end\n"
         "\n"
         "  test do\n"
-        '    assert_match version.to_s, shell_output("#{bin}/membox --version")\n'
+        '    assert_equal "membox #{version}", shell_output("#{bin}/membox --version").strip\n'
         '    ENV["MEMBOX_DB"] = "#{testpath}/membox.db"\n'
         '    system bin/"membox", "remember", "homebrew smoke test", "--topic", "smoke"\n'
         '    assert_match "homebrew smoke test", shell_output("#{bin}/membox")\n'
@@ -147,6 +150,8 @@ def render_homebrew_formula(version: str, repo: str, digests: dict[str, str]) ->
 
 
 def render_pkgbuild(version: str, repo: str, digests: dict[str, str]) -> str:
+    linux_x64_url = release_url(repo, "${pkgver}", "linux-x86_64")
+    linux_arm_url = release_url(repo, "${pkgver}", "linux-arm64")
     return (
         "pkgname=membox-bin\n"
         f"pkgver={version}\n"
@@ -158,10 +163,8 @@ def render_pkgbuild(version: str, repo: str, digests: dict[str, str]) -> str:
         "depends=('glibc')\n"
         "provides=('membox')\n"
         "conflicts=('membox')\n"
-        f'source_x86_64=("https://github.com/{repo}/releases/download/'
-        'v${pkgver}/membox-${pkgver}-linux-x86_64.tar.gz")\n'
-        f'source_aarch64=("https://github.com/{repo}/releases/download/'
-        'v${pkgver}/membox-${pkgver}-linux-arm64.tar.gz")\n'
+        f'source_x86_64=("{linux_x64_url}")\n'
+        f'source_aarch64=("{linux_arm_url}")\n'
         f"sha256sums_x86_64=('{digests['linux-x86_64']}')\n"
         f"sha256sums_aarch64=('{digests['linux-arm64']}')\n"
         "\n"
