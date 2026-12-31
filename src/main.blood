@@ -3,6 +3,6 @@ namespace membox
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        cli_run(args)
+        cli_run_in(args, ".")
     }
 }

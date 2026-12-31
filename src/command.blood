@@ -28,6 +28,36 @@ priv fn validation_err(field: str, message: str) -> ValidationError {
     }
 }
 
+@derive(Copy, Eq)
+priv enum ScopeFilter {
+    All,
+    Repo,
+    Global,
+}
+
+@derive(Copy, Eq)
+priv enum RememberScope {
+    Repo,
+    Global,
+}
+
+priv fn parse_scope_filter(raw: str) -> Option<ScopeFilter> {
+    match raw {
+        "all" => .Some(.All),
+        "repo" => .Some(.Repo),
+        "global" => .Some(.Global),
+        _ => .None,
+    }
+}
+
+priv fn parse_remember_scope(raw: str) -> Option<RememberScope> {
+    match raw {
+        "repo" => .Some(.Repo),
+        "global" => .Some(.Global),
+        _ => .None,
+    }
+}
+
 @derive(Copy)
 priv struct BriefCommand {
     pub max_bytes: u64
@@ -37,19 +67,30 @@ priv struct BriefCommand {
 priv struct RememberCommand {
     pub note: str
     pub topic: Option<str>
-    pub global: bool
+    pub scope: RememberScope
     pub pin: Option<bool>
     pub source_agent: str
 }
 
 priv struct RecallCommand {
     pub query: str
-    pub mode: str
+    pub scope: ScopeFilter
     pub limit: u64
 }
 
 priv struct TargetCommand {
     pub target: str
+}
+
+priv struct Workspace {
+    pub db_path: str
+    pub info: ScopeInfo
+}
+
+priv enum CommandError {
+    DbPath,
+    RepoScope,
+    Store(StoreError),
 }
 
 // ---------------------------------------------------------------------------
@@ -60,18 +101,24 @@ priv struct TargetCommand {
 priv fn normalize_topic(raw: str) -> Option<str> {
     let t = std.text.ascii_lower_str(raw.trim())
     if t.len() < 1 || t.len() > 64 { return .None }
-    if t.byte(0) == 0x2d { return .None }
+    if t.byte(0) == '-' { return .None }
     let pure_digits: bool = true
     let at: u64 = 0
     while at < t.len() {
-        let d = std.text.decode_char(t, at)
-        let cp: u32 = d.c
-        let digit = cp >= 0x30 && cp <= 0x39
-        let alpha = cp >= 0x61 && cp <= 0x7a
-        let punct = cp == 0x2d || cp == 0x5f || cp == 0x2e || cp == 0x2f
-        if !(digit || alpha || punct || is_cjk(cp)) { return .None }
-        if !digit { pure_digits = false }
-        at += d.len
+        let b = t.byte(at)
+        if b < 0x80 {
+            let digit = b >= '0' && b <= '9'
+            let alpha = b >= 'a' && b <= 'z'
+            let punct = b == '-' || b == '_' || b == '.' || b == '/'
+            if !(digit || alpha || punct) { return .None }
+            if !digit { pure_digits = false }
+            at += 1
+        } else {
+            let d = std.text.decode_char(t, at)
+            if !is_cjk(d.c) { return .None }
+            pure_digits = false
+            at += d.len
+        }
     }
     if pure_digits { return .None }
     .Some(t)
@@ -80,7 +127,7 @@ priv fn normalize_topic(raw: str) -> Option<str> {
 /// Resolves source agent attribution:
 /// - Explicit `--agent` is trimmed; empty or `> 64` bytes is a usage error.
 /// - Otherwise `MEMBOX_AGENT` is trimmed; empty/unset becomes `"unknown"`, and `> 64` bytes
-///   truncates cleanly at a UTF-8 scalar boundary (`utf8_truncate(..., 64)`).
+///   truncates cleanly at a UTF-8 scalar boundary (`utf8_prefix(..., 64)`).
 priv fn resolve_source_agent(explicit_agent: Option<str>) -> Result<str, ValidationError> needs { std.sys.Env } {
     match explicit_agent {
         .Some(raw) => {
@@ -99,7 +146,7 @@ priv fn resolve_source_agent(explicit_agent: Option<str>) -> Result<str, Validat
                 if trimmed.len() == 0 {
                     .Ok("unknown")
                 } else if trimmed.len() > AGENT_MAX_BYTES {
-                    .Ok(utf8_truncate(trimmed, AGENT_MAX_BYTES))
+                    .Ok(utf8_prefix(trimmed, AGENT_MAX_BYTES))
                 } else {
                     .Ok(trimmed)
                 }
@@ -122,7 +169,7 @@ priv fn validate_brief_command(max_bytes: u64, max_items: u64) -> Result<BriefCo
 priv fn validate_remember_command(
     note: str,
     topic_raw: Option<str>,
-    scope_mode: str,
+    scope: RememberScope,
     pin: Option<bool>,
     explicit_agent: Option<str>,
 ) -> Result<RememberCommand, ValidationError> needs { std.sys.Env } {
@@ -136,9 +183,6 @@ priv fn validate_remember_command(
         },
         .None => .None,
     }
-    if scope_mode != "repo" && scope_mode != "global" {
-        return .Err(validation_err("scope", "scope must be repo or global"))
-    }
     let source_agent = match resolve_source_agent(explicit_agent) {
         .Ok(a) => a,
         .Err(e) => return .Err(e),
@@ -146,25 +190,22 @@ priv fn validate_remember_command(
     .Ok(RememberCommand {
         note: note.clone(),
         topic,
-        global: scope_mode == "global",
+        scope,
         pin,
         source_agent,
     })
 }
 
-priv fn validate_recall_command(query: str, mode: str, limit: u64) -> Result<RecallCommand, ValidationError> {
+priv fn validate_recall_command(query: str, scope: ScopeFilter, limit: u64) -> Result<RecallCommand, ValidationError> {
     if query.trim().len() == 0 {
         return .Err(validation_err("query", "query must not be empty"))
-    }
-    if mode != "all" && mode != "repo" && mode != "global" {
-        return .Err(validation_err("scope", "scope must be all, repo, or global"))
     }
     if limit < RECALL_MIN_LIMIT || limit > RECALL_MAX_LIMIT {
         return .Err(validation_err("limit", "limit must be between 1 and 20"))
     }
     .Ok(RecallCommand {
         query: query.clone(),
-        mode: mode.clone(),
+        scope,
         limit,
     })
 }
@@ -179,64 +220,133 @@ priv fn validate_target_command(target: str) -> Result<TargetCommand, Validation
 }
 
 // ---------------------------------------------------------------------------
-// Shared Store execution
+// Workspace resolution and Store execution
 // ---------------------------------------------------------------------------
 
-priv fn exec_brief(
-    db_path: str,
-    info: ScopeInfo,
-    cmd: BriefCommand,
-) -> Result<BriefRender, StoreError> needs { std.sys.Fs, std.sys.Clock } {
-    try store_brief(db_path, info, cmd.max_bytes, cmd.max_items)
+priv fn resolve_workspace(db_opt: Option<str>, cwd: str) -> Result<Workspace, CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let db_path = match try resolve_db_path(db_opt) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.DbPath),
+    }
+    let info = match detect_scope_opt(cwd) {
+        .Some(v) => v,
+        .None => return .Err(.RepoScope),
+    }
+    .Ok(Workspace { db_path, info })
 }
 
-priv fn exec_remember(
-    db_path: str,
-    info: ScopeInfo,
-    cmd: RememberCommand,
-) -> Result<RememberResult, StoreError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let input = RememberInput {
+priv fn prepare_workspace(db_opt: Option<str>, cwd: str) -> Result<Workspace, CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let db_path = match try resolve_db_path(db_opt) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.DbPath),
+    }
+    match try store_prepare(db_path) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(.Store(e)),
+    }
+    let info = match detect_scope_opt(cwd) {
+        .Some(v) => v,
+        .None => return .Err(.RepoScope),
+    }
+    .Ok(Workspace { db_path, info })
+}
+
+priv fn remember_input_from_cmd(cmd: RememberCommand) -> RememberInput {
+    RememberInput {
         topic: cmd.topic.clone(),
         note: cmd.note.clone(),
-        global: cmd.global,
+        global: cmd.scope == .Global,
         pin: cmd.pin,
         source_agent: cmd.source_agent.clone(),
-        id_override: .None,
     }
-    try store_remember(db_path, info, input)
 }
 
-priv fn exec_recall(
-    db_path: str,
-    info: ScopeInfo,
+priv fn run_brief_cmd(
+    db_opt: Option<str>,
+    cwd: str,
+    cmd: BriefCommand,
+) -> Result<BriefRender, CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let ws = match resolve_workspace(db_opt, cwd) {
+        .Ok(w) => w,
+        .Err(e) => return .Err(e),
+    }
+    match try store_brief(ws.db_path, ws.info, cmd.max_bytes, cmd.max_items) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(.Store(e)),
+    }
+}
+
+priv fn run_remember_cmd(
+    db_opt: Option<str>,
+    cwd: str,
+    cmd: RememberCommand,
+) -> Result<RememberResult, CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let ws = if cmd.scope == .Global {
+        let db_path = match try resolve_db_path(db_opt) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(.DbPath),
+        }
+        Workspace { db_path, info: global_scope_info() }
+    } else {
+        match resolve_workspace(db_opt, cwd) {
+            .Ok(w) => w,
+            .Err(e) => return .Err(e),
+        }
+    }
+    match try store_remember(ws.db_path, ws.info, remember_input_from_cmd(cmd)) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(.Store(e)),
+    }
+}
+
+priv fn run_recall_cmd(
+    db_opt: Option<str>,
+    cwd: str,
     cmd: RecallCommand,
-) -> Result<Vec<RecallRow>, StoreError> needs { std.sys.Fs, std.sys.Clock } {
-    try store_recall(db_path, info, cmd.query, cmd.mode, cmd.limit)
+) -> Result<Vec<RecallRow>, CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let ws = match resolve_workspace(db_opt, cwd) {
+        .Ok(w) => w,
+        .Err(e) => return .Err(e),
+    }
+    match try store_recall(ws.db_path, ws.info, cmd.query, cmd.scope, cmd.limit) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(.Store(e)),
+    }
 }
 
-priv fn exec_forget(
-    db_path: str,
-    info: ScopeInfo,
+priv fn run_forget_cmd(
+    db_opt: Option<str>,
+    cwd: str,
     cmd: TargetCommand,
-) -> Result<Option<ForgetResult>, StoreError> needs { std.sys.Fs, std.sys.Clock } {
-    try store_forget(db_path, info, cmd.target)
+) -> Result<Option<ForgetResult>, CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let ws = match resolve_workspace(db_opt, cwd) {
+        .Ok(w) => w,
+        .Err(e) => return .Err(e),
+    }
+    match try store_forget(ws.db_path, ws.info, cmd.target) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(.Store(e)),
+    }
 }
 
-priv fn exec_history(
-    db_path: str,
-    info: ScopeInfo,
+priv fn run_history_cmd(
+    db_opt: Option<str>,
+    cwd: str,
     cmd: TargetCommand,
-) -> Result<Option<Vec<MemoryRow>>, StoreError> needs { std.sys.Fs, std.sys.Clock } {
-    try store_history(db_path, info, cmd.target)
+) -> Result<Option<Vec<MemoryRow>>, CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let ws = match resolve_workspace(db_opt, cwd) {
+        .Ok(w) => w,
+        .Err(e) => return .Err(e),
+    }
+    match try store_history(ws.db_path, ws.info, cmd.target) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(.Store(e)),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Shared canonical human text formatting
 // ---------------------------------------------------------------------------
-
-priv fn format_brief_human(rendered: BriefRender) -> str {
-    rendered.text.clone()
-}
 
 priv fn format_remember_human(res: RememberResult) -> str {
     let prefix = if res.unchanged { "unchanged" } else { "remembered" }

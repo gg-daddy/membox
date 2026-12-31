@@ -69,7 +69,7 @@ priv fn repo_name_from_url(url: str) -> str {
     let cut: u64 = 0
     // Strip trailing slashes (compute effective slice length separately).
     let mut_len: u64 = trimmed.len()
-    while mut_len > 0 && trimmed.byte(mut_len - 1) == 0x2f { mut_len -= 1 }
+    while mut_len > 0 && trimmed.byte(mut_len - 1) == '/' { mut_len -= 1 }
     if mut_len == 0 { return "" }
     let clean = trimmed[0..mut_len].clone()
     let _ = cut
@@ -77,7 +77,7 @@ priv fn repo_name_from_url(url: str) -> str {
     let start: u64 = 0
     for i in 0..trimmed.len() {
         let ch = trimmed.byte(i)
-        if ch == 0x2f || ch == 0x3a { start = i + 1 }
+        if ch == '/' || ch == ':' { start = i + 1 }
     }
     let base = trimmed[start..trimmed.len()].clone()
     if base.ends_with(".git") {
@@ -107,7 +107,7 @@ priv fn disambiguate_scope_label(base_label: str, anchor_dir: str) -> str {
         base_label.clone()
     }
     let clean = anchor_dir.clone()
-    while clean.len() > 1 && clean.byte(clean.len() - 1) == 0x2f {
+    while clean.len() > 1 && clean.byte(clean.len() - 1) == '/' {
         clean = clean[0..(clean.len() - 1)].clone()
     }
     if clean.len() == 0 || clean == "/" || clean == "." || clean == ".." {
@@ -139,7 +139,7 @@ priv fn disambiguate_scope_label(base_label: str, anchor_dir: str) -> str {
 }
 
 priv fn is_ascii_ws(b: u8) -> bool {
-    b == 0x20 || b == 0x09 || b == 0x0d || b == 0x0a
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 priv fn strip_unquoted_gitconfig_comment(line: str) -> str {
@@ -150,18 +150,27 @@ priv fn strip_unquoted_gitconfig_comment(line: str) -> str {
         if in_quotes {
             if escaped {
                 escaped = false
-            } else if b == 0x5c {
+            } else if b == '\\' {
                 escaped = true
-            } else if b == 0x22 {
+            } else if b == '"' {
                 in_quotes = false
             }
-        } else if b == 0x22 {
+        } else if b == '"' {
             in_quotes = true
-        } else if b == 0x23 || b == 0x3b {
+        } else if b == '#' || b == ';' {
             return line[0..i].trim()
         }
     }
     line.trim()
+}
+
+priv fn is_core_section_header(line: str) -> bool {
+    let hdr = strip_unquoted_gitconfig_comment(line)
+    if hdr.len() < 2 || !hdr.starts_with("[") || !hdr.ends_with("]") {
+        return false
+    }
+    let inner = hdr[1..hdr.len() - 1].trim()
+    std.text.eq_ignore_ascii_case(inner, "core")
 }
 
 priv fn is_origin_section_header(line: str) -> bool {
@@ -179,7 +188,7 @@ priv fn is_origin_section_header(line: str) -> bool {
     if !std.text.eq_ignore_ascii_case(inner[0..6], "remote") {
         return false
     }
-    if !is_ascii_ws(inner.byte(6)) && inner.byte(6) != 0x22 {
+    if !is_ascii_ws(inner.byte(6)) && inner.byte(6) != '"' {
         return false
     }
     let sub = inner[6..inner.len()].trim()
@@ -194,16 +203,16 @@ priv fn parse_gitconfig_value(rhs: str) -> Option<str> {
     let n = rhs.len()
     while i < n {
         let b = rhs.byte(i)
-        if b == 0x5c {
+        if b == '\\' {
             if i + 1 >= n {
                 return .None
             }
             let next = rhs.byte(i + 1)
-            let decoded: u8 = if next == 0x6e {
-                0x0a
-            } else if next == 0x74 {
-                0x09
-            } else if next == 0x62 {
+            let decoded: u8 = if next == 'n' {
+                '\n'
+            } else if next == 't' {
+                '\t'
+            } else if next == 'b' {
                 0x08
             } else {
                 next
@@ -214,7 +223,7 @@ priv fn parse_gitconfig_value(rhs: str) -> Option<str> {
             continue
         }
         if in_quotes {
-            if b == 0x22 {
+            if b == '"' {
                 in_quotes = false
             } else {
                 out.push_byte(b)
@@ -223,12 +232,12 @@ priv fn parse_gitconfig_value(rhs: str) -> Option<str> {
             i += 1
             continue
         }
-        if b == 0x22 {
+        if b == '"' {
             in_quotes = true
             i += 1
             continue
         }
-        if b == 0x23 || b == 0x3b {
+        if b == '#' || b == ';' {
             break
         }
         if is_ascii_ws(b) {
@@ -255,13 +264,100 @@ priv fn parse_gitconfig_value(rhs: str) -> Option<str> {
     .Some(clean)
 }
 
+priv fn core_config_entry(cfg: str, key: str) -> Option<str> {
+    let lines = cfg.lines()
+    let in_core: bool = false
+    let klen = key.len()
+    let found: Option<str> = .None
+    for i in 0..lines.len() {
+        let raw = lines.get_cloned(i) ?? ""
+        let line = raw.trim()
+        if line.len() == 0 || line.byte(0) == '#' || line.byte(0) == ';' {
+            continue
+        }
+        if line.starts_with("[") {
+            in_core = is_core_section_header(line)
+            continue
+        }
+        if in_core && line.len() >= klen && line.is_char_boundary(klen) && std.text.eq_ignore_ascii_case(line[0..klen], key) {
+            let rest = line[klen..line.len()].trim()
+            if rest.starts_with("=") {
+                let rhs = rest[1..rest.len()]
+                if parse_gitconfig_value(rhs) is .Some(val) {
+                    found = .Some(val)
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn submodule_checkout_from_gitdir(main_git: str) -> Option<str> needs { std.sys.Fs } {
+    let marker = "/.git/modules/"
+    let .Ok(idx) = (try main_git.find(marker)) else { return .None }
+    let sup_root = main_git[0..idx].clone()
+    let sub_rel = main_git[(idx + marker.len())..main_git.len()].clone()
+    if sup_root.len() == 0 || sub_rel.len() == 0 {
+        return .None
+    }
+    let cand = std.path.join(sup_root, sub_rel)
+    if file_kind(std.path.join(cand, ".git")).is_none() {
+        return .None
+    }
+    match try std.sys.Fs.resolve(cand) {
+        .Ok(resolved) => .Some(resolved),
+        .Err(_) => .None,
+    }
+}
+
+/// Resolves the canonical primary working-tree checkout directory for a linked
+/// worktree whose `main_git` is not named `.git` (submodule, `--separate-git-dir`,
+/// or bare repository). Returns `.None` only when `main_git` is a bare repository.
+priv fn resolve_linked_non_dotgit_anchor(main_git: str, worktree_dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let cfg_path = std.path.join(main_git, "config")
+    if file_kind(cfg_path) is .Some(.File) {
+        let cfg = std.sys.Fs.read_text(cfg_path)?
+        if core_config_entry(cfg, "worktree") is .Some(wt_raw) {
+            let wt_joined = if wt_raw.starts_with("/") {
+                wt_raw
+            } else {
+                std.path.join(main_git, wt_raw)
+            }
+            return match try std.sys.Fs.resolve(wt_joined) {
+                .Ok(resolved) => .Some(resolved),
+                .Err(_) => .Some(std.sys.Fs.resolve(worktree_dir)?),
+            }
+        }
+        if core_config_entry(cfg, "bare") is .Some(bare_val) {
+            let is_bare = std.text.eq_ignore_ascii_case(bare_val, "true")
+                || std.text.eq_ignore_ascii_case(bare_val, "yes")
+                || std.text.eq_ignore_ascii_case(bare_val, "on")
+                || bare_val == "1"
+            if is_bare {
+                return .None
+            }
+            if submodule_checkout_from_gitdir(main_git) is .Some(sub_co) {
+                return .Some(sub_co)
+            }
+            return .Some(std.sys.Fs.resolve(worktree_dir)?)
+        }
+    }
+    if submodule_checkout_from_gitdir(main_git) is .Some(sub_co) {
+        return .Some(sub_co)
+    }
+    if main_git.ends_with(".git") {
+        return .None
+    }
+    .Some(std.sys.Fs.resolve(worktree_dir)?)
+}
+
 priv fn origin_url_from_config(cfg: str) -> Option<str> {
     let lines = cfg.lines()
     let in_origin: bool = false
     for i in 0..lines.len() {
         let raw = lines.get_cloned(i) ?? ""
         let line = raw.trim()
-        if line.len() == 0 || line.byte(0) == 0x23 || line.byte(0) == 0x3b {
+        if line.len() == 0 || line.byte(0) == '#' || line.byte(0) == ';' {
             continue
         }
         if line.starts_with("[") {
@@ -333,9 +429,14 @@ priv fn detect_scope_at(start_dir: str) -> ScopeInfo needs { std.sys.Fs } fails 
                             }
                         } else {
                             repo_root = main_git.clone()
-                            strip_fallback_git = true
                             if !has_commondir {
+                                strip_fallback_git = true
                                 fallback_label_dir = std.sys.Fs.resolve(dir)?
+                            } else {
+                                match resolve_linked_non_dotgit_anchor(main_git, dir)? {
+                                    .Some(anchor) => fallback_label_dir = anchor,
+                                    .None => strip_fallback_git = true,
+                                }
                             }
                         }
                         found = true

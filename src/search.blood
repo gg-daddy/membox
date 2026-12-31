@@ -12,7 +12,7 @@ priv const SCOPED_MEMORY_COLS: str = "m.rowid, m.id, m.scope, m.scope_label, m.t
 
 priv struct ScannedTerm {
     text: str
-    latin: bool
+    cjk: bool
 }
 
 @derive(Copy)
@@ -83,7 +83,7 @@ priv fn scan_terms(text: str) -> Vec<ScannedTerm> {
         let next = at + d.len
         if is_cjk(cp) {
             if latin_active {
-                terms.push(ScannedTerm { text: text[latin_start..at].clone(), latin: true })
+                terms.push(ScannedTerm { text: text[latin_start..at].clone(), cjk: false })
                 latin_active = false
             }
             if !in_cjk {
@@ -93,19 +93,19 @@ priv fn scan_terms(text: str) -> Vec<ScannedTerm> {
                 prev_end = next
             } else {
                 cjk_count += 1
-                terms.push(ScannedTerm { text: text[prev_start..next].clone(), latin: false })
+                terms.push(ScannedTerm { text: text[prev_start..next].clone(), cjk: true })
                 prev_start = at
                 prev_end = next
             }
         } else {
             if in_cjk && cjk_count == 1 {
-                terms.push(ScannedTerm { text: text[prev_start..prev_end].clone(), latin: false })
+                terms.push(ScannedTerm { text: text[prev_start..prev_end].clone(), cjk: true })
             }
             in_cjk = false
             cjk_count = 0
             if is_space_cp(cp) {
                 if latin_active {
-                    terms.push(ScannedTerm { text: text[latin_start..at].clone(), latin: true })
+                    terms.push(ScannedTerm { text: text[latin_start..at].clone(), cjk: false })
                     latin_active = false
                 }
             } else if !latin_active {
@@ -116,10 +116,10 @@ priv fn scan_terms(text: str) -> Vec<ScannedTerm> {
         at = next
     }
     if in_cjk && cjk_count == 1 {
-        terms.push(ScannedTerm { text: text[prev_start..prev_end].clone(), latin: false })
+        terms.push(ScannedTerm { text: text[prev_start..prev_end].clone(), cjk: true })
     }
     if latin_active {
-        terms.push(ScannedTerm { text: text[latin_start..text.len()].clone(), latin: true })
+        terms.push(ScannedTerm { text: text[latin_start..text.len()].clone(), cjk: false })
     }
     terms
 }
@@ -137,13 +137,13 @@ priv fn fts_index_tokens(text: str) -> str {
 
 priv fn fts_quote(term: str) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_byte(0x22)
+    b.push_byte('"')
     for at in 0..term.len() {
         let c = term.byte(at)
-        if c == 0x22 { b.push_byte(0x22) }
+        if c == '"' { b.push_byte('"') }
         b.push_byte(c)
     }
-    b.push_byte(0x22)
+    b.push_byte('"')
     b.to_str() ?? "\"\""
 }
 
@@ -156,28 +156,28 @@ priv fn fts_term_expr(term: str, prefix: bool) -> str {
 
 /// True when the term is a single CJK scalar (needs the ADR-0001 LIKE fallback).
 priv fn is_single_cjk_term(t: ScannedTerm) -> bool {
-    if t.latin || t.text.len() == 0 { return false }
+    if !t.cjk || t.text.len() == 0 { return false }
     let d = std.text.decode_char(t.text, 0)
     d.len == t.text.len() && is_cjk(d.c)
 }
 
 priv fn is_trim_punct_byte(b: u8) -> bool {
-    b == 0x2c
-        || b == 0x2e
-        || b == 0x21
-        || b == 0x3f
-        || b == 0x3b
-        || b == 0x3a
-        || b == 0x27
-        || b == 0x22
-        || b == 0x28
-        || b == 0x29
-        || b == 0x5b
-        || b == 0x5d
-        || b == 0x7b
-        || b == 0x7d
-        || b == 0x3c
-        || b == 0x3e
+    b == ','
+        || b == '.'
+        || b == '!'
+        || b == '?'
+        || b == ';'
+        || b == ':'
+        || b == '\''
+        || b == '"'
+        || b == '('
+        || b == ')'
+        || b == '['
+        || b == ']'
+        || b == '{'
+        || b == '}'
+        || b == '<'
+        || b == '>'
 }
 
 priv fn trim_latin_term_punct(s: str) -> str {
@@ -201,7 +201,7 @@ priv fn distinct_terms(note: str, topic: Option<str>) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..raw.len() {
         let t = raw[i]
-        let cleaned = if t.latin { trim_latin_term_punct(t.text) } else { t.text.clone() }
+        let cleaned = if t.cjk { t.text.clone() } else { trim_latin_term_punct(t.text) }
         if cleaned.len() == 0 { continue }
         let lower = std.text.ascii_lower_str(cleaned)
         if !out.contains(lower) {
@@ -277,22 +277,27 @@ priv fn delete_fts(mut db: bsqlite.Database, rowid: i64) needs { std.sys.Fs } fa
 // Scoped recall search (ADR-0001)
 // ---------------------------------------------------------------------------
 
-priv fn scope_clause(mode: str, alias: str) -> str {
-    if mode == "repo" { "${alias}.scope = ?" }
-    else if mode == "global" { "${alias}.scope = 'global'" }
-    else { "${alias}.scope IN (?, 'global')" }
+priv fn scope_clause(scope: ScopeFilter, alias: str) -> str {
+    match scope {
+        ScopeFilter.Repo => "${alias}.scope = ?",
+        ScopeFilter.Global => "${alias}.scope = 'global'",
+        ScopeFilter.All => "${alias}.scope IN (?, 'global')",
+    }
 }
 
-priv fn scope_params(mode: str, repo_scope: str) -> Vec<bsqlite.OwnedVal> {
-    if mode == "global" { [] } else { [bsqlite.OwnedVal.text(repo_scope)] }
+priv fn scope_params(scope: ScopeFilter, repo_scope: str) -> Vec<bsqlite.OwnedVal> {
+    match scope {
+        ScopeFilter.Global => [],
+        ScopeFilter.Repo | ScopeFilter.All => [bsqlite.OwnedVal.text(repo_scope)],
+    }
 }
 
 /// Parameterized scoped FTS query for one term, returning active rows in scope ordered by
 /// `rank ASC, m.created_at DESC, m.id ASC`.
-priv fn recall_scoped_fts(mut db: bsqlite.Database, expr: str, repo_scope: str, mode: str, cap: u64) -> Vec<ScopedFtsHit> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let clause = scope_clause(mode, "m")
+priv fn recall_scoped_fts(mut db: bsqlite.Database, expr: str, repo_scope: str, scope: ScopeFilter, cap: u64) -> Vec<ScopedFtsHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clause = scope_clause(scope, "m")
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(expr)]
-    params.append_cloned(scope_params(mode, repo_scope))
+    params.append_cloned(scope_params(scope, repo_scope))
     params.push(bsqlite.OwnedVal.Int(cap.to_i64()))
     let sql = "SELECT ${SCOPED_MEMORY_COLS}, bm25(memories_fts) AS rank FROM memories_fts JOIN memories m ON m.rowid = memories_fts.rowid WHERE memories_fts MATCH ? AND m.status = 'active' AND ${clause} ORDER BY rank ASC, m.created_at DESC, m.id ASC LIMIT ?"
     let rs = db.query_params(sql, params.view_of())?
@@ -307,9 +312,9 @@ priv fn recall_scoped_fts(mut db: bsqlite.Database, expr: str, repo_scope: str, 
 }
 
 /// Parameterized LIKE fallback for single-character CJK query terms, ordered newest-first.
-priv fn recall_like_candidates(mut db: bsqlite.Database, term: str, repo_scope: str, mode: str, cap: u64) -> Vec<MemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let clause = scope_clause(mode, "m")
-    let params = scope_params(mode, repo_scope)
+priv fn recall_like_candidates(mut db: bsqlite.Database, term: str, repo_scope: str, scope: ScopeFilter, cap: u64) -> Vec<MemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clause = scope_clause(scope, "m")
+    let params = scope_params(scope, repo_scope)
     let pat = "%${term}%"
     params.push(bsqlite.OwnedVal.text(pat))
     params.push(bsqlite.OwnedVal.text(pat))
@@ -322,19 +327,19 @@ priv fn recall_like_candidates(mut db: bsqlite.Database, term: str, repo_scope: 
 }
 
 /// Scoped per-term FTS search merged by minimum bm25 rank, with single-char CJK LIKE fallback.
-priv fn recall_rows(mut db: bsqlite.Database, query: str, repo_scope: str, mode: str, limit: u64) -> Vec<RecallRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn recall_rows(mut db: bsqlite.Database, query: str, repo_scope: str, scope: ScopeFilter, limit: u64) -> Vec<RecallRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let terms = scan_terms(query)
     if terms.len() == 0 || limit == 0 { return [] }
     let last_latin: Option<u64> = .None
     for i in 0..terms.len() {
-        if terms[i].latin { last_latin = .Some(i) }
+        if !terms[i].cjk { last_latin = .Some(i) }
     }
     let per_term_cap: u64 = if limit > RECALL_FTS_CAP_PER_TERM { limit } else { RECALL_FTS_CAP_PER_TERM }
-    let ranks: Map<i64, f64> = Map.new<i64, f64>()
-    let rows_by_id: Map<i64, MemoryRow> = Map.new<i64, MemoryRow>()
+    let ranks: Map<i64, f64> = Map.new()
+    let rows_by_id: Map<i64, MemoryRow> = Map.new()
     for i in 0..terms.len() {
         let expr = fts_term_expr(terms[i].text, last_latin == .Some(i))
-        let hits = recall_scoped_fts(mut db, expr, repo_scope, mode, per_term_cap)?
+        let hits = recall_scoped_fts(mut db, expr, repo_scope, scope, per_term_cap)?
         for j in 0..hits.len() {
             let h = hits[j]
             let rid = h.row.rowid
@@ -351,7 +356,7 @@ priv fn recall_rows(mut db: bsqlite.Database, query: str, repo_scope: str, mode:
     }
     for i in 0..terms.len() {
         if is_single_cjk_term(terms[i]) {
-            let hits = recall_like_candidates(mut db, terms[i].text, repo_scope, mode, per_term_cap)?
+            let hits = recall_like_candidates(mut db, terms[i].text, repo_scope, scope, per_term_cap)?
             for j in 0..hits.len() {
                 let row = hits[j]
                 let rid = row.rowid
@@ -378,14 +383,13 @@ priv fn recall_rows(mut db: bsqlite.Database, query: str, repo_scope: str, mode:
                 topic: row.topic,
                 note,
                 pinned: row.pinned,
-                recall_count: .Some(row.recall_count),
                 created_at: row.created_at,
                 rank,
                 truncated: was_truncated,
             })
         }
     }
-    out.sort_by(|a: RecallRow, b: RecallRow| -> Ordering {
+    out.sort_by { a, b =>
         if a.rank < b.rank { return Ordering.Less }
         if a.rank > b.rank { return Ordering.Greater }
         if a.created_at > b.created_at { return Ordering.Less }
@@ -393,7 +397,7 @@ priv fn recall_rows(mut db: bsqlite.Database, query: str, repo_scope: str, mode:
         if a.id < b.id { return Ordering.Less }
         if a.id > b.id { return Ordering.Greater }
         Ordering.Equal
-    })
+    }
     if out.len() > limit { out.truncate(limit) }
     out
 }
@@ -427,85 +431,105 @@ priv fn rowid_placeholders(rowids: [i64]) -> (str, Vec<bsqlite.OwnedVal>) {
     (ph, params)
 }
 
+priv struct ScoredSimilar {
+    item: SimilarTopic
+    best_rank: f64
+}
+
 /// ADR-0003: non-blocking topic-drift hints for a newly inserted topic or topicless memory.
-/// Probes at most 2 exact-quoted priority terms with FTS-only queries, hydrates by primary key,
-/// and scores over the full distinct term set. Never fails the caller.
-priv fn discover_similar_topics(mut db: bsqlite.Database, scope: str, exclude_id: str, topic: Option<str>, note: str) -> Vec<SimilarTopic> needs { std.sys.Fs } {
+/// Probes progressively up to 2 exact-quoted priority terms with FTS-only queries, hydrates
+/// scoped active candidates by primary key, stops early at 5 candidates, and scores over the
+/// full distinct term set. Never fails the caller.
+priv fn discover_similar_topics(
+    mut db: bsqlite.Database,
+    scope: str,
+    eff_scope_label: str,
+    exclude_id: str,
+    topic: Option<str>,
+    note: str,
+) -> Vec<SimilarTopic> needs { std.sys.Fs } {
     let terms = distinct_terms(note, topic)
     if terms.len() == 0 { return [] }
     let ordered = similarity_probe_order(terms.view_of(), topic)
-    let ranks: Map<i64, f64> = Map.new<i64, f64>()
-    let rowids: Vec<i64> = []
+    let best_ranks: Map<i64, f64> = Map.new()
+    let hydrated_rows: Vec<MemoryRow> = []
     let probes: u64 = if ordered.len() < SIM_PROBE_CAP { ordered.len() } else { SIM_PROBE_CAP }
     for i in 0..probes {
         let expr = fts_quote(ordered[i])
-        let res = try fts_probe(mut db, expr, SIM_CANDIDATE_K)
-        match res {
-            .Ok(hits) => {
-                for j in 0..hits.len() {
-                    let h = hits[j]
-                    match ranks.lookup(h.rowid) {
-                        .Some(prev) => {
-                            if h.rank < prev {
-                                let _ = ranks.insert(h.rowid, h.rank)
-                            }
+        let new_rowids: Vec<i64> = []
+        if (try fts_probe(mut db, expr, SIM_CANDIDATE_K)) is .Ok(hits) {
+            for j in 0..hits.len() {
+                let h = hits[j]
+                match best_ranks.lookup(h.rowid) {
+                    .Some(prev) => {
+                        if h.rank < prev {
+                            let _ = best_ranks.insert(h.rowid, h.rank)
                         }
-                        .None => {
-                            let _ = ranks.insert(h.rowid, h.rank)
-                            rowids.push(h.rowid)
-                        }
+                    }
+                    .None => {
+                        let _ = best_ranks.insert(h.rowid, h.rank)
+                        new_rowids.push(h.rowid)
                     }
                 }
             }
-            .Err(_) => (),
+        }
+        if new_rowids.len() > 0 {
+            let (ph, params) = rowid_placeholders(new_rowids.view_of())
+            params.push(bsqlite.OwnedVal.text(scope))
+            params.push(bsqlite.OwnedVal.text(exclude_id))
+            let sql = "SELECT ${MEMORY_COLS} FROM memories WHERE rowid IN (${ph}) AND status = 'active' AND scope = ? AND id != ?"
+            if (try db.query_params(sql, params.view_of())) is .Ok(rs) {
+                for r in 0..rs.len() {
+                    hydrated_rows.push(memory_row_from_rs(rs, r))
+                }
+            }
+        }
+        if hydrated_rows.len() >= SIM_MAX_RESULTS {
+            break
         }
     }
-    if rowids.len() == 0 { return [] }
-    let (ph, params) = rowid_placeholders(rowids.view_of())
-    params.push(bsqlite.OwnedVal.text(scope))
-    params.push(bsqlite.OwnedVal.text(exclude_id))
-    let sql = "SELECT ${MEMORY_COLS} FROM memories WHERE rowid IN (${ph}) AND status = 'active' AND scope = ? AND id != ?"
-    let rs_res = try db.query_params(sql, params.view_of())
-    let rows: Vec<MemoryRow> = match rs_res {
-        .Ok(rs) => {
-            let v: Vec<MemoryRow> = []
-            for r in 0..rs.len() { v.push(memory_row_from_rs(rs, r)) }
-            v
-        }
-        .Err(_) => [],
-    }
-    let out: Vec<SimilarTopic> = []
-    for i in 0..rows.len() {
-        let row = rows[i]
+    if hydrated_rows.len() == 0 { return [] }
+    let scored: Vec<ScoredSimilar> = []
+    for i in 0..hydrated_rows.len() {
+        let row = hydrated_rows[i]
         let hay = match row.topic {
             .Some(t) => "${t} ${row.note}",
             .None => row.note.clone(),
         }
         let ratio = similarity_ratio(terms.view_of(), hay)
         if ratio >= SIM_THRESHOLD {
-            let topic_copy: Option<str> = match row.topic {
-                .Some(t) => .Some(t.clone()),
-                .None => .None,
-            }
-            out.push(SimilarTopic {
-                topic: topic_copy,
-                note: row.note.clone(),
-                scope_label: row.scope_label.clone(),
-                similarity: ratio,
+            scored.push(ScoredSimilar {
+                item: SimilarTopic {
+                    topic: row.topic.clone(),
+                    note: row.note.clone(),
+                    scope_label: eff_scope_label.clone(),
+                    similarity: ratio,
+                },
+                best_rank: best_ranks.lookup(row.rowid) ?? 0.0,
             })
         }
     }
-    out.sort_by(|a: SimilarTopic, b: SimilarTopic| -> Ordering {
-        let a_has = match a.topic { .Some(_) => true, .None => false }
-        let b_has = match b.topic { .Some(_) => true, .None => false }
+    scored.sort_by { a, b =>
+        let a_has = a.item.topic.is_some()
+        let b_has = b.item.topic.is_some()
         if a_has && !b_has { return Ordering.Less }
         if !a_has && b_has { return Ordering.Greater }
-        if a.similarity > b.similarity { return Ordering.Less }
-        if a.similarity < b.similarity { return Ordering.Greater }
-        if a.note < b.note { return Ordering.Less }
-        if a.note > b.note { return Ordering.Greater }
+        if a.item.similarity > b.item.similarity { return Ordering.Less }
+        if a.item.similarity < b.item.similarity { return Ordering.Greater }
+        if a.best_rank < b.best_rank { return Ordering.Less }
+        if a.best_rank > b.best_rank { return Ordering.Greater }
+        if a.item.topic is .Some(at) && b.item.topic is .Some(bt) {
+            if at < bt { return Ordering.Less }
+            if at > bt { return Ordering.Greater }
+        }
+        if a.item.note < b.item.note { return Ordering.Less }
+        if a.item.note > b.item.note { return Ordering.Greater }
         Ordering.Equal
-    })
-    if out.len() > SIM_MAX_RESULTS { out.truncate(SIM_MAX_RESULTS) }
+    }
+    let cap = if scored.len() > SIM_MAX_RESULTS { SIM_MAX_RESULTS } else { scored.len() }
+    let out: Vec<SimilarTopic> = []
+    for i in 0..cap {
+        out.push(scored[i].item.clone())
+    }
     out
 }

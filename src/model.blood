@@ -17,7 +17,7 @@ priv enum Status {
     Forgotten,
 }
 
-priv fn status_as_str(status: Status) -> str {
+priv fn status_to_str(status: Status) -> str {
     match status {
         Status.Active => "active",
         Status.Superseded => "superseded",
@@ -67,30 +67,25 @@ priv enum RememberPlan<Row, Id> {
     Insert {
         pinned: bool,
         recall_count: i64,
-        status: Status,
         supersedes_id: Option<Id>,
     },
     /// Idempotent retry: same note and same effective pin on an active memory.
     Unchanged {
         existing: Row,
         pinned: bool,
-        status: Status,
     },
     /// In-place pin update: same note with a different explicit pin on an active memory.
     PinUpdate {
         existing: Row,
         pinned: bool,
-        status: Status,
     },
     /// Topic evolution: different note on an active topical memory retires the old row to
     /// `Status.Superseded` and inserts a new `Status.Active` row inheriting `pinned`
     /// (unless explicitly specified) with `recall_count = old.recall_count + 1`.
     Supersede {
         retired: Row,
-        retired_status: Status,
         pinned: bool,
         recall_count: i64,
-        status: Status,
     },
 }
 
@@ -107,7 +102,6 @@ priv fn plan_remember<Row, Id>(
             RememberPlan.Insert {
                 pinned: effective_pin(false, requested_pin),
                 recall_count: 0,
-                status: Status.Active,
                 supersedes_id: chain_prev,
             }
         }
@@ -116,7 +110,6 @@ priv fn plan_remember<Row, Id>(
                 return RememberPlan.Insert {
                     pinned: effective_pin(false, requested_pin),
                     recall_count: 0,
-                    status: Status.Active,
                     supersedes_id: .None,
                 }
             }
@@ -126,21 +119,17 @@ priv fn plan_remember<Row, Id>(
                     return RememberPlan.Unchanged {
                         existing: cur.row,
                         pinned: cur.pinned,
-                        status: Status.Active,
                     }
                 }
                 return RememberPlan.PinUpdate {
                     existing: cur.row,
                     pinned: want_pin,
-                    status: Status.Active,
                 }
             }
             RememberPlan.Supersede {
                 retired: cur.row,
-                retired_status: Status.Superseded,
                 pinned: want_pin,
                 recall_count: cur.recall_count + 1,
-                status: Status.Active,
             }
         }
     }
@@ -150,9 +139,9 @@ priv fn plan_remember<Row, Id>(
 @derive(Copy, Eq, Hash)
 priv enum ForgetPlan {
     /// Active memory transitions to `Status.Forgotten` (`unchanged: false`).
-    Transition { next_status: Status },
+    Transition,
     /// Already `Status.Forgotten`: idempotent success (`unchanged: true`).
-    Unchanged { status: Status },
+    Unchanged,
     /// Terminal `Status.Superseded` row cannot be forgotten.
     Rejected,
 }
@@ -160,8 +149,8 @@ priv enum ForgetPlan {
 /// Plans a pure `forget` transition from the target row's current `Status`.
 priv fn plan_forget(current: Status) -> ForgetPlan {
     match current {
-        Status.Active => ForgetPlan.Transition { next_status: Status.Forgotten },
-        Status.Forgotten => ForgetPlan.Unchanged { status: Status.Forgotten },
+        Status.Active => ForgetPlan.Transition,
+        Status.Forgotten => ForgetPlan.Unchanged,
         Status.Superseded => ForgetPlan.Rejected,
     }
 }
