@@ -16,6 +16,10 @@ test-fast *args:
 test:
     blood test --release --timeout 300
 
+test-release:
+    python3 scripts/test_install.py
+    python3 scripts/test_render_packages.py
+
 build:
     blood build
 

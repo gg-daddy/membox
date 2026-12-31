@@ -278,7 +278,7 @@ priv fn mcp_build_session() -> mcp.Session fails { mcp.Error } {
         mcp.Schema.parse(MCP_SCHEMA_FORGET)?,
     )
     let catalog = mcp.Catalog.new(tools: [brief_tool, remember_tool, recall_tool, forget_tool])?
-    mcp.Session.new(mcp.Session.Config.new("membox", "0.1.0"), move catalog)?
+    mcp.Session.new(mcp.Session.Config.new("membox", MEMBOX_VERSION.clone()), move catalog)?
 }
 
 priv fn mcp_dispatch_event(mut session: mcp.Session, event: mcp.Event, ws: Workspace) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {

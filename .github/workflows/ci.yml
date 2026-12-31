@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Blood 0.0.27
+        uses: ./.github/actions/setup-blood
+
+      - name: Run static checks
+        run: ./scripts/check.sh --fast
+
+      - name: Run installer tests
+        run: python3 scripts/test_install.py
+
+      - name: Run packaging renderer tests
+        run: python3 scripts/test_render_packages.py
+
+      - name: Run Blood release test suite
+        run: blood test --release --timeout 300
+
+      - name: Build release binary
+        run: blood build --release -o "$RUNNER_TEMP/membox"
+
+      - name: Run E2E verification
+        run: python3 scripts/verify_e2e.py --bin "$RUNNER_TEMP/membox"
+
+      - name: Run 10k benchmark (trend only)
+        run: python3 scripts/bench_10k.py --bin "$RUNNER_TEMP/membox" --no-check-targets

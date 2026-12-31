@@ -93,6 +93,49 @@ def sqlite_scalar(db_path: Path, sql: str, params: tuple[Any, ...] = ()) -> Any:
         conn.close()
 
 
+def strip_line_comments(text: str) -> str:
+    """Strips // line comments outside string literals while preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i : i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith("//", i):
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+        if ch == '"':
+            in_str = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def read_package_version() -> str:
+    pkg_path = Path(__file__).resolve().parent.parent / "package.blood"
+    pkg_text = strip_line_comments(pkg_path.read_text(encoding="utf-8"))
+    matches = re.findall(r'\bversion\s*:\s*"([^"]+)"', pkg_text)
+    check(
+        len(matches) == 1,
+        f"expected single version in {pkg_path}, got {matches}",
+    )
+    return matches[0]
+
+
 # ---------------------------------------------------------------------------
 # 1. Concurrent first-run initialization stress (5 rounds x 8 processes)
 # ---------------------------------------------------------------------------
@@ -509,6 +552,22 @@ def verify_binary_e2e_flows(bin_path: Path, base_dir: Path) -> dict[str, Any]:
     seed_fake_git_repo(repo, "e2e-demo")
     db_path = edir / "data" / "membox.db"
     env = sterile_env(home, {"MEMBOX_DB": str(db_path), "MEMBOX_AGENT": "opencode"})
+
+    # 3.0 CLI --version matches package.blood
+    expected_version = read_package_version()
+    ver_cp = run_membox(bin_path, ["--version"], repo, env)
+    check(
+        ver_cp.returncode == 0,
+        f"membox --version exited {ver_cp.returncode}: {ver_cp.stderr!r}",
+    )
+    check(
+        ver_cp.stdout.decode("utf-8") == f"membox {expected_version}\n",
+        f"unexpected --version stdout: {ver_cp.stdout!r}",
+    )
+    check(
+        ver_cp.stderr == b"",
+        f"membox --version emitted stderr: {ver_cp.stderr!r}",
+    )
 
     # 3.1 CJK 2-char interior substring & bilingual English/CJK recall (human + --json)
     cjk_note = "\u90e8\u7f72\u5206\u652f\u6d41\u7a0b\u5fc5\u987b\u68c0\u67e5\u6d4b\u8bd5\u73af\u5883"
@@ -1136,6 +1195,7 @@ def verify_live_mcp_stdio(bin_path: Path, mdir: Path, repo: Path) -> None:
     )
 
     # 2) 2025-06-18 and 2025-11-25 handshakes + pipelined requests + tools/list == 4 tools
+    expected_version = read_package_version()
     for proto in ["2025-06-18", "2025-11-25"]:
         reqs = [
             {
@@ -1196,6 +1256,15 @@ def verify_live_mcp_stdio(bin_path: Path, mdir: Path, repo: Path) -> None:
         check(
             parsed[0]["result"]["protocolVersion"] == proto,
             f"echoed version != {proto}",
+        )
+        server_info = parsed[0]["result"]["serverInfo"]
+        check(
+            server_info.get("name") == "membox",
+            f"MCP {proto} serverInfo.name != 'membox': {server_info}",
+        )
+        check(
+            server_info.get("version") == expected_version,
+            f"MCP {proto} serverInfo.version != {expected_version!r}: {server_info}",
         )
         tools = [t["name"] for t in parsed[1]["result"]["tools"]]
         check(

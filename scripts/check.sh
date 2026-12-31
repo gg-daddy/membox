@@ -24,7 +24,14 @@ mode = sys.argv[1]
 errors: list[str] = []
 
 ascii_files: list[pathlib.Path] = []
-for pattern in ("src/*.blood", "tests/*.blood", "scripts/*.py", "scripts/*.sh"):
+for pattern in (
+    "src/*.blood",
+    "tests/*.blood",
+    "scripts/*.py",
+    "scripts/*.sh",
+    ".github/workflows/*.yml",
+    ".github/actions/*/*.yml",
+):
     ascii_files.extend(sorted(pathlib.Path(".").glob(pattern)))
 for fixed in ("package.blood", "justfile", ".githooks/pre-commit", "CODING_STANDARDS.md"):
     p = pathlib.Path(fixed)
@@ -162,6 +169,81 @@ for p in idiom_files:
         if typed_for_re.search(line):
             errors.append(f"typed for-loop binder in {p}:{lineno}: {line.strip()}")
 
+pkg_path = pathlib.Path("package.blood")
+if not pkg_path.exists():
+    errors.append("missing package.blood")
+else:
+    pkg_no_comments = strip_blood_comments_and_strings(
+        pkg_path.read_text(encoding="utf-8", errors="replace"), strip_strings=False
+    )
+    pkg_versions = re.findall(r'\bversion\s*:\s*"([^"]+)"', pkg_no_comments)
+    if len(pkg_versions) != 1:
+        errors.append(f"expected single version in package.blood, got {pkg_versions!r}")
+    else:
+        pkg_version = pkg_versions[0]
+        const_def_re = re.compile(r"\bconst\s+MEMBOX_VERSION\b")
+        exact_def_re = re.compile(
+            r'^\s*priv\s+const\s+MEMBOX_VERSION\s*:\s*str\s*=\s*"([^"]+)"\s*$',
+            re.MULTILINE,
+        )
+        cmd_path = pathlib.Path("src/command.blood")
+        if not cmd_path.exists():
+            errors.append("missing src/command.blood")
+        else:
+            cmd_raw = cmd_path.read_text(encoding="utf-8", errors="replace")
+            cmd_no_comments = strip_blood_comments_and_strings(cmd_raw, strip_strings=False)
+            cmd_versions = exact_def_re.findall(cmd_no_comments)
+            if cmd_versions != [pkg_version]:
+                errors.append(
+                    f"src/command.blood must define priv const MEMBOX_VERSION: str = \"{pkg_version}\" once, got {cmd_versions!r}"
+                )
+        for p in sorted(pathlib.Path("src").glob("*.blood")):
+            code = strip_blood_comments_and_strings(
+                p.read_text(encoding="utf-8", errors="replace"), strip_strings=True
+            )
+            hits = len(const_def_re.findall(code))
+            if p == cmd_path:
+                if hits != 1:
+                    errors.append(f"src/command.blood expected 1 MEMBOX_VERSION definition, found {hits}")
+            elif hits > 0:
+                errors.append(f"duplicate MEMBOX_VERSION definition in {p}")
+        mcp_path = pathlib.Path("src/mcp_server.blood")
+        if not mcp_path.exists():
+            errors.append("missing src/mcp_server.blood")
+        else:
+            mcp_no_comments = strip_blood_comments_and_strings(
+                mcp_path.read_text(encoding="utf-8", errors="replace"), strip_strings=False
+            )
+            cfg_calls: list[str] = []
+            for m in re.finditer(
+                r'\bmcp\.Session\.Config\.new\s*\(\s*"membox"\s*,\s*',
+                mcp_no_comments,
+            ):
+                pos = m.end()
+                depth = 1
+                while pos < len(mcp_no_comments) and depth > 0:
+                    ch = mcp_no_comments[pos]
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                    pos += 1
+                if depth == 0:
+                    cfg_calls.append(mcp_no_comments[m.end() : pos - 1].strip())
+                else:
+                    errors.append(
+                        'src/mcp_server.blood has unclosed mcp.Session.Config.new("membox", ...)'
+                    )
+            if not cfg_calls:
+                errors.append(
+                    'src/mcp_server.blood missing mcp.Session.Config.new("membox", MEMBOX_VERSION)'
+                )
+            for arg in cfg_calls:
+                if not re.fullmatch(r"MEMBOX_VERSION(?:\.clone\(\))?", arg):
+                    errors.append(
+                        f'src/mcp_server.blood must pass MEMBOX_VERSION to mcp.Session.Config.new("membox", ...), got {arg!r}'
+                    )
+
 if os.environ.get("ALLOW_HOLDOUT_COMMIT") != "1":
     git_cmd = (
         ["git", "diff", "--cached", "--name-only", "--", "tests/holdout"]
@@ -174,12 +256,118 @@ if os.environ.get("ALLOW_HOLDOUT_COMMIT") != "1":
     elif cp.stdout.strip():
         errors.append(f"tests/holdout/ modified (set ALLOW_HOLDOUT_COMMIT=1 to override):\n{cp.stdout.strip()}")
 
+gh_yaml_files = sorted(pathlib.Path(".").glob(".github/workflows/*.yml")) + sorted(
+    pathlib.Path(".").glob(".github/actions/*/*.yml")
+)
+if gh_yaml_files:
+    secret_expr_re = re.compile(r"\$\{\{\s*secrets\.")
+    event_expr_re = re.compile(r"\$\{\{\s*github\.event\.")
+    run_header_re = re.compile(r"""^(\s*(?:-\s+)?)(?:run|"run"|'run')\s*:\s*(.*)$""")
+    block_scalar_re = re.compile(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$")
+
+    def scan_run_blocks_fallback(path: pathlib.Path, text: str) -> None:
+        in_run_block = False
+        base_indent = 0
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if in_run_block:
+                if stripped == "":
+                    continue
+                if indent > base_indent:
+                    if secret_expr_re.search(line):
+                        errors.append(
+                            f"unsafe secrets interpolation inside run block in {path}:{lineno}"
+                        )
+                    if event_expr_re.search(line):
+                        errors.append(
+                            f"unsafe github.event interpolation inside run block in {path}:{lineno}"
+                        )
+                    continue
+                in_run_block = False
+            if stripped == "" or stripped.startswith("#"):
+                continue
+            m = run_header_re.match(line)
+            if m is None:
+                continue
+            base_indent = len(m.group(1))
+            rhs = m.group(2).strip()
+            in_run_block = True
+            if rhs == "" or rhs.startswith("#") or block_scalar_re.fullmatch(rhs):
+                continue
+            if secret_expr_re.search(rhs):
+                errors.append(
+                    f"unsafe secrets interpolation inside run block in {path}:{lineno}"
+                )
+            if event_expr_re.search(rhs):
+                errors.append(
+                    f"unsafe github.event interpolation inside run block in {path}:{lineno}"
+                )
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        print(
+            "note: PyYAML not installed; skipping structural GitHub Actions YAML validation "
+            "(running fallback run-block secret/event scan)",
+            file=sys.stderr,
+        )
+        for yf in gh_yaml_files:
+            scan_run_blocks_fallback(yf, yf.read_text(encoding="utf-8"))
+    else:
+        def scan_run_blocks(node: object, path: pathlib.Path, loc: str) -> None:
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    key_str = str(key)
+                    child_loc = f"{loc}.{key_str}" if loc else key_str
+                    if key_str == "run" and isinstance(value, str):
+                        if secret_expr_re.search(value):
+                            errors.append(
+                                f"unsafe secrets interpolation inside run block in {path}:{child_loc}"
+                            )
+                        if event_expr_re.search(value):
+                            errors.append(
+                                f"unsafe github.event interpolation inside run block in {path}:{child_loc}"
+                            )
+                    else:
+                        scan_run_blocks(value, path, child_loc)
+            elif isinstance(node, list):
+                for idx, item in enumerate(node):
+                    scan_run_blocks(item, path, f"{loc}[{idx}]")
+
+        for yf in gh_yaml_files:
+            try:
+                doc = yaml.safe_load(yf.read_text(encoding="utf-8"))
+            except yaml.YAMLError as exc:
+                errors.append(f"invalid YAML in {yf}: {exc}")
+                continue
+            if not isinstance(doc, dict) or not doc:
+                errors.append(f"expected non-empty YAML mapping in {yf}")
+                continue
+            if yf.parts[:2] == (".github", "workflows"):
+                if not isinstance(doc.get("name"), str) or not doc["name"].strip():
+                    errors.append(f"workflow {yf} missing non-empty 'name'")
+                if "on" not in doc and True not in doc:
+                    errors.append(f"workflow {yf} missing 'on' trigger")
+                jobs = doc.get("jobs")
+                if not isinstance(jobs, dict) or not jobs:
+                    errors.append(f"workflow {yf} missing non-empty 'jobs' mapping")
+            elif yf.parts[:2] == (".github", "actions"):
+                if not isinstance(doc.get("name"), str) or not doc["name"].strip():
+                    errors.append(f"action {yf} missing non-empty 'name'")
+                if not isinstance(doc.get("description"), str) or not doc["description"].strip():
+                    errors.append(f"action {yf} missing non-empty 'description'")
+                runs = doc.get("runs")
+                if not isinstance(runs, dict) or not isinstance(runs.get("using"), str) or not runs["using"].strip():
+                    errors.append(f"action {yf} missing 'runs.using'")
+            scan_run_blocks(doc, yf, "")
+
 if errors:
     for err in errors:
         print(f"check failed: {err}", file=sys.stderr)
     sys.exit(1)
 
-print("ok: static checks (ASCII, FFI, holdout, Blood idioms)")
+print("ok: static checks (ASCII, FFI, holdout, Blood idioms, version parity, workflows)")
 PY
 
 if [ "$mode" = "--staged" ] && command -v gitleaks >/dev/null 2>&1; then
@@ -187,11 +375,11 @@ if [ "$mode" = "--staged" ] && command -v gitleaks >/dev/null 2>&1; then
 fi
 
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck scripts/check.sh .githooks/pre-commit
+  shellcheck scripts/check.sh .githooks/pre-commit scripts/install.sh
 fi
 
 if command -v ruff >/dev/null 2>&1; then
-  ruff check scripts/verify_e2e.py scripts/bench_10k.py
+  ruff check scripts/verify_e2e.py scripts/bench_10k.py scripts/render_packages.py scripts/test_install.py scripts/test_render_packages.py
 fi
 
 blood check
@@ -215,6 +403,8 @@ if ! grep -qF "dead: none" <<<"$dead_out"; then
 fi
 
 if [ "$mode" = "--verify" ]; then
+  python3 scripts/test_install.py
+  python3 scripts/test_render_packages.py
   blood test --release --timeout 300
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "$tmp_dir"' EXIT
