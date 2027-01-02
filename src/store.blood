@@ -343,12 +343,21 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqli
     let _ = db.exec("PRAGMA foreign_keys=ON;")?
     db.transaction_immediate { tx =>
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?
-        let _ = tx.exec("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, scope TEXT NOT NULL, scope_label TEXT NOT NULL, topic TEXT, note TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)), recall_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'forgotten')), supersedes_id TEXT REFERENCES memories(id), source_agent TEXT NOT NULL DEFAULT 'unknown', created_at INTEGER NOT NULL);")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, scope TEXT NOT NULL, scope_label TEXT NOT NULL, topic TEXT, note TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)), recall_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'forgotten', 'conflict')), supersedes_id TEXT REFERENCES memories(id), source_agent TEXT NOT NULL DEFAULT 'unknown', created_at INTEGER NOT NULL, kind TEXT, why TEXT, sources TEXT);")?
         let _ = tx.exec("CREATE UNIQUE INDEX IF NOT EXISTS ux_active_topic ON memories(scope, topic) WHERE topic IS NOT NULL AND status = 'active';")?
         let _ = tx.exec("CREATE INDEX IF NOT EXISTS ix_scope_status ON memories(scope, status, created_at);")?
         let _ = tx.exec("CREATE INDEX IF NOT EXISTS ix_supersedes ON memories(supersedes_id);")?
         let _ = tx.exec("CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(topic, note, cjk, tokenize = 'unicode61');")?
-        let _ = tx.exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS usage (memory_id TEXT PRIMARY KEY, hit_count INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER);")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS event_index (event_id TEXT PRIMARY KEY, memory_id TEXT NOT NULL, scope TEXT NOT NULL, topic TEXT);")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS ix_event_index_key ON event_index(scope, topic, event_id);")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS ix_event_index_memory ON event_index(memory_id);")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS pending_event (event_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, payload TEXT NOT NULL);")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS ix_pending_event_seq ON pending_event(seq);")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS scope_aliases (old_scope TEXT PRIMARY KEY, new_scope TEXT NOT NULL, legacy_label TEXT NOT NULL);")?
+        let _ = tx.exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2');")?
+        let _ = tx.exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('last_seq', '0');")?
+        let _ = tx.exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('pending_count', '0');")?
     }?
 }
 
@@ -407,7 +416,7 @@ priv fn schema_ready(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
         .Ok(rs) => {
             if rs.is_empty() { return false }
             match st_cell_str(rs, 0, 0) {
-                .Some(v) => v == "1",
+                .Some(v) => v == "2",
                 .None => false,
             }
         }
@@ -1282,6 +1291,10 @@ priv fn store_remember(
 ) -> RememberResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     let db = open_store_write(db_path)?
     defer bsqlite.Database.close(move db)
+    match try store_event_machine_id(db_path) {
+        .Ok(_) => (),
+        .Err(_) => fail StoreError.IdGen("cannot initialize machine id"),
+    }
     let id = unique_memory_id(mut db)?
     let now_ms = store_now_ms()
     let res = try with_immediate_tx_retry(mut db) { tx =>

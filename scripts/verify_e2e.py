@@ -160,14 +160,27 @@ def verify_concurrent_first_run_init(bin_path: Path, base_dir: Path) -> dict[str
         barrier = threading.Barrier(procs_per_round)
 
         def launch_one(
-            _idx: int,
+            idx: int,
             b: threading.Barrier = barrier,
             rp: Path = repo,
             dp: Path = db_path,
             ev: dict[str, str] = env,
         ) -> tuple[int, str, str]:
             b.wait(timeout=15.0)
-            cp = run_membox(bin_path, ["--db", str(dp)], cwd=rp, env=ev, timeout=30.0)
+            cp = run_membox(
+                bin_path,
+                [
+                    "remember",
+                    f"concurrent first-run note {idx}",
+                    "--topic",
+                    f"init-{idx}",
+                    "--db",
+                    str(dp),
+                ],
+                cwd=rp,
+                env=ev,
+                timeout=30.0,
+            )
             return (
                 cp.returncode,
                 cp.stdout.decode("utf-8", errors="replace"),
@@ -187,6 +200,17 @@ def verify_concurrent_first_run_init(bin_path: Path, base_dir: Path) -> dict[str
             check(m == 0o700, f"round {r} dir {d} mode {oct(m)} != 0o700")
         db_mode = mode_bits(db_path)
         check(db_mode == 0o600, f"round {r} db mode {oct(db_mode)} != 0o600")
+        machine_path = nested_dir / "machine-id"
+        machine_id = machine_path.read_text(encoding="utf-8")
+        check(
+            re.fullmatch(r"[0-9a-f]{16}", machine_id) is not None,
+            f"round {r} invalid machine-id content {machine_id!r}",
+        )
+        machine_mode = mode_bits(machine_path)
+        check(
+            machine_mode == 0o600,
+            f"round {r} machine-id mode {oct(machine_mode)} != 0o600",
+        )
 
         jmode = str(sqlite_scalar(db_path, "PRAGMA journal_mode;")).lower()
         sver = sqlite_scalar(
@@ -194,7 +218,7 @@ def verify_concurrent_first_run_init(bin_path: Path, base_dir: Path) -> dict[str
         )
         integ = sqlite_scalar(db_path, "PRAGMA integrity_check;")
         check(jmode == "wal", f"round {r} journal_mode={jmode}")
-        check(sver == "1", f"round {r} schema_version={sver}")
+        check(sver == "2", f"round {r} schema_version={sver}")
         check(integ == "ok", f"round {r} integrity_check={integ}")
 
     return {"rounds": rounds, "procs_per_round": procs_per_round, "succeeded": total_ok}

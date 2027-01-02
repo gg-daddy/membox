@@ -1,0 +1,76 @@
+namespace membox
+
+priv fn event_test_assert_machine_id(id: str) {
+    assert id.len() == 16
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let digit = b >= '0' && b <= '9'
+        let lower_hex = b >= 'a' && b <= 'f'
+        assert digit || lower_hex
+    }
+}
+
+test "store event machine id: creates one stable lowercase hex identity" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let db_path = "/db/membox.db"
+        let first = store_event_machine_id(db_path)?
+        event_test_assert_machine_id(first)
+        assert std.sys.Fs.read_text("/db/machine-id")? == first
+
+        let second = store_event_machine_id(db_path)?
+        assert second == first
+        assert std.sys.Fs.read_text("/db/machine-id")? == first
+    }
+}
+
+test "store event machine id: existing valid file wins and one trailing newline is accepted" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.write("/db/machine-id", std.bytes.of_str("0123456789abcdef\n"))?
+
+        let id = store_event_machine_id("/db/membox.db")?
+        assert id == "0123456789abcdef"
+        assert std.sys.Fs.read_text("/db/machine-id")? == "0123456789abcdef\n"
+    }
+}
+
+test "store event machine id: invalid existing content is rejected without replacement" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let invalid: Vec<str> = [
+            "0123456789abcde",
+            "0123456789abcdeF",
+            "0123456789abcdeg",
+            "0123456789abcdef\n\n",
+            " 0123456789abcdef",
+        ]
+        for i in 0..invalid.len() {
+            let dir = "/db/invalid-${i}"
+            std.sys.Fs.make_dir_all(dir)?
+            let raw = invalid[i].clone()
+            std.sys.Fs.write("${dir}/machine-id", std.bytes.of_str(raw))?
+
+            let result = try store_event_machine_id("${dir}/membox.db")
+            assert result.is_err()
+            assert std.sys.Fs.read_text("${dir}/machine-id")? == raw
+        }
+    }
+}
+
+test "store event machine id: relocated database layout uses private files and directories" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("membox-machine-id")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_dir = "${tmp.path()}/nested/deeper"
+        let db_path = "${db_dir}/custom-name.db"
+
+        let id = store_event_machine_id(db_path)?
+        event_test_assert_machine_id(id)
+        assert std.sys.Fs.read_text("${db_dir}/machine-id")? == id
+        assert !(std.sys.Fs.exists("${tmp.path()}/machine-id")?)
+
+        let dir_mode = std.sys.Fs.lstat(db_dir)?.mode & 0o777
+        let file_mode = std.sys.Fs.lstat("${db_dir}/machine-id")?.mode & 0o777
+        assert dir_mode == 0o700
+        assert file_mode == 0o600
+    }
+}

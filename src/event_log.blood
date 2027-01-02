@@ -1,0 +1,118 @@
+namespace membox
+
+// Per-machine identity and append-only event storage (v0.2 D1/D7/D9).
+// All filesystem effects use pure std.sys.Fs; no C FFI or host-specific calls.
+
+priv enum EventError {
+    InvalidMachineId,
+    Random(std.os.Errno),
+    Io(std.sys.IoError),
+}
+
+priv fn store_event_read_machine_id(data_dir: str) -> str needs { std.sys.Fs } fails { EventError } {
+    let path = std.path.join(data_dir, "machine-id")
+    let read_res: Option<str> = try std.sys.Fs.read_text(path)
+    let raw = match read_res {
+        .Some(text) => text,
+        .None => fail EventError.InvalidMachineId,
+    }
+    let content = if raw.ends_with("\n") {
+        raw[0..raw.len() - 1].clone()
+    } else {
+        raw
+    }
+    if content.len() != 16 {
+        fail EventError.InvalidMachineId
+    }
+    for i in 0..content.len() {
+        let b = content.byte(i)
+        let digit = b >= '0' && b <= '9'
+        let lower_hex = b >= 'a' && b <= 'f'
+        if !digit && !lower_hex {
+            fail EventError.InvalidMachineId
+        }
+    }
+    content
+}
+
+/// Reads and validates an existing machine ID without creating directories or files.
+priv fn store_event_machine_id_existing(db_path: str) -> str needs { std.sys.Fs } fails { EventError } {
+    store_event_read_machine_id(dirname_resolved(db_path))?
+}
+
+priv fn store_event_machine_id_locked(db_path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { EventError } {
+    let data_dir = dirname_resolved(db_path)
+    let path = std.path.join(data_dir, "machine-id")
+    let exists_res = try std.sys.Fs.exists(path)
+    match exists_res {
+        .Ok(exists) => {
+            if exists {
+                return store_event_machine_id_existing(db_path)?
+            }
+        }
+        .Err(e) => fail EventError.Io(e),
+    }
+
+    let random_res = try std.sys.Random.bytes(8)
+    let raw = match random_res {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail EventError.Random(e),
+    }
+    let id = std.enc.hex_str(raw.view_of())
+    let open_res = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        std.sys.OpenHow.ReadWriteCreateNew,
+        0o600,
+    )
+    let fd = match open_res {
+        .Ok(file) => file,
+        .Err(e) => {
+            if e.kind is .Exists {
+                return store_event_machine_id_existing(db_path)?
+            }
+            fail EventError.Io(e)
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer {
+        let _ = std.sys.Fs.remove(path) ?? ()
+    }
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(id))
+    match write_res {
+        .Ok(_) => (),
+        .Err(e) => fail EventError.Io(e),
+    }
+    let sync_res = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+    match sync_res {
+        .Ok(_) => (),
+        .Err(e) => fail EventError.Io(e),
+    }
+    id
+}
+
+/// Returns the stable machine ID for the database's data directory, creating it once.
+priv fn store_event_machine_id(db_path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { EventError } {
+    let data_dir = dirname_resolved(db_path)
+    let prep_res = try ensure_private_dir(data_dir)
+    match prep_res {
+        .Ok(_) => (),
+        .Err(e) => fail EventError.Io(e),
+    }
+
+    let lock_path = std.path.join(data_dir, "machine-id.lock")
+    let lock_file_res = try ensure_private_file(lock_path)
+    match lock_file_res {
+        .Ok(_) => (),
+        .Err(_) => return store_event_machine_id_locked(db_path)?,
+    }
+    let locked_res = try std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive) {
+        try store_event_machine_id_locked(db_path)
+    }
+    match locked_res {
+        .Ok(inner) => match inner {
+            .Ok(id) => id,
+            .Err(ev) => fail ev,
+        },
+        .Err(_) => store_event_machine_id_locked(db_path)?,
+    }
+}
