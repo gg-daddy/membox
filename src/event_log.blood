@@ -310,17 +310,89 @@ priv fn store_event_with_writer_lock<T>(
     body()?
 }
 
+priv fn store_event_skip_sibling_name(name: str) -> bool {
+    if name == "machine-id" {
+        return true
+    }
+    name.ends_with("-wal") ||
+        name.ends_with("-shm") ||
+        name.ends_with("-journal") ||
+        name.ends_with(".lock") ||
+        name.ends_with(".cache") ||
+        name.ends_with(".jsonl")
+}
+
+priv fn store_event_has_sqlite_magic(path: str) -> bool needs { std.sys.Fs } {
+    let open_res = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        std.sys.OpenHow.Read,
+        0o600,
+    )
+    let fd = match open_res {
+        .Ok(file) => file,
+        .Err(_) => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes_res = try std.sys.Fs.read_exact_at(fd, 0, 16)
+    let bytes = match bytes_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if bytes.len() != 16 {
+        return false
+    }
+    let magic = std.bytes.of_str("SQLite format 3")
+    for i in 0..15 {
+        if bytes[i] != magic[i] {
+            return false
+        }
+    }
+    bytes[15] == 0
+}
+
+priv fn store_event_is_membox_db(path: str) -> bool needs { std.sys.Fs } {
+    if !store_event_has_sqlite_magic(path) {
+        return false
+    }
+    let db_res = try bsqlite.Database.open(path)
+    let db = match db_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let has_outbox = match try store_event_db_has_outbox(mut db) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    bsqlite.Database.close(move db)
+    has_outbox
+}
+
 priv fn store_event_db_files(db_path: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
     let data_dir = dirname_resolved(db_path)
+    let files: Vec<str> = []
+    let current_exists = match try std.sys.Fs.exists(db_path) {
+        .Ok(v) => v,
+        .Err(_) => fail StoreError.EventLog("cannot list event data directory"),
+    }
+    if current_exists {
+        files.push(db_path.clone())
+    }
     let list_res = try std.sys.Fs.list(data_dir)
     let entries = match list_res {
         .Ok(v) => v,
-        .Err(e) => fail StoreError.EventLog("cannot list event data directory"),
+        .Err(_) => fail StoreError.EventLog("cannot list event data directory"),
     }
-    let files: Vec<str> = []
+    let current_name = std.path.file_name(db_path) ?? db_path.clone()
     for entry in entries {
-        if entry.kind is .File && entry.name.ends_with(".db") {
-            files.push(std.path.join(data_dir, entry.name))
+        if !(entry.kind is .File) || store_event_skip_sibling_name(entry.name) {
+            continue
+        }
+        let path = std.path.join(data_dir, entry.name)
+        if path == db_path || (current_exists && entry.name == current_name) {
+            continue
+        }
+        if store_event_is_membox_db(path) {
+            files.push(path)
         }
     }
     files
@@ -367,6 +439,10 @@ priv fn store_event_max_db_last_seq(db_path: str) -> i64 needs { std.sys.Fs } fa
 
 /// Under the data-directory writer lock, flush every sibling DB's outbox first.
 priv fn store_event_flush_all_pending(db_path: str, machine: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    match try store_event_repair_owned_tails(db_path, machine) {
+        .Ok(_) => (),
+        .Err(e) => fail store_event_map_error(e),
+    }
     let files = store_event_db_files(db_path)?
     for path in files {
         let open_res = try bsqlite.Database.open_rw_trusted(path)
@@ -655,6 +731,15 @@ priv fn store_event_stage_tx(
         },
     }
     let last_seq = if db_seq > sibling_seq { db_seq } else { sibling_seq }
+    let repair_res = try store_event_repair_owned_tails(db_path, machine)
+    match repair_res {
+        .Ok(_) => (),
+        .Err(e) => match e {
+            EventError.Corrupt => fail bsqlite.Error.Corrupt,
+            EventError.Sqlite(se) => fail se,
+            _ => fail bsqlite.Error.Io,
+        },
+    }
     let log_seq_res = try store_event_log_summary(db_path, machine)
     match log_seq_res {
         .Ok(summary) => {
@@ -849,6 +934,29 @@ priv fn store_event_repair_tail(log_path: str) needs { std.sys.Fs } fails { Even
     }
 }
 
+priv fn store_event_repair_owned_tails(db_path: str, machine: str) needs { std.sys.Fs } fails { EventError } {
+    let log_dir = "${dirname_resolved(db_path)}/events/${machine}"
+    let exists_res = try std.sys.Fs.exists(log_dir)
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    if !exists {
+        return
+    }
+    let list_res = try std.sys.Fs.list(log_dir)
+    let entries = match list_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".jsonl") {
+            continue
+        }
+        store_event_repair_tail(std.path.join(log_dir, entry.name))?
+    }
+}
+
 priv fn store_event_id_already_logged(log_dir: str, files: [StoreEventLogFile], event_id: str, payload: str) -> bool needs { std.sys.Fs } fails { EventError } {
     let already_logged = false
     for file in files {
@@ -900,6 +1008,7 @@ priv fn store_event_append_line(
         .Err(_) => fail EventError.AppendFailed,
     }
 
+    store_event_repair_owned_tails(db_path, machine)?
     store_event_repair_tail(log_path)?
     let log_dir = "${dirname_resolved(db_path)}/events/${machine}"
     let files = store_event_log_fingerprint(log_dir)?

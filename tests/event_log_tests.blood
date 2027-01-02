@@ -693,3 +693,195 @@ test "store event log: forget events use the current CLI or MCP caller agent" {
         assert std.json.Value.parse(lines[3])?.get("agent")?.as_str() == .Some("mcp-deleter")
     }
 }
+
+priv fn event_append_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn event_torn_utf8_fragment() -> Vec<u8> {
+    let torn = std.bytes.of_str("second ")
+    torn.push(228)
+    torn
+}
+
+priv fn event_month_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read(path)?
+    let text = std.text.from_utf8(raw)?
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines.get_cloned(i) ?? ""
+        if line.len() > 0 {
+            out.push(line)
+        }
+    }
+    out
+}
+
+priv fn event_checkpoint_copy(db_path: str, snapshot: str) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let checkpoint = bsqlite.Database.open_rw(db_path)?
+    let checkpoint_res = try checkpoint.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+    bsqlite.Database.close(move checkpoint)
+    let _ = checkpoint_res?
+    let _ = std.sys.Fs.copy_file(db_path, snapshot)?
+}
+
+priv fn event_restore_snapshot(db_path: str, snapshot: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(db_path)?
+    if std.sys.Fs.exists("${db_path}-wal")? {
+        std.sys.Fs.remove("${db_path}-wal")?
+    }
+    if std.sys.Fs.exists("${db_path}-shm")? {
+        std.sys.Fs.remove("${db_path}-shm")?
+    }
+    let _ = std.sys.Fs.copy_file(snapshot, db_path)?
+}
+
+test "store event recovery: restored older database repairs a torn UTF-8 tail and keeps seq monotonic" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("membox-torn-utf8")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = "${tmp.path()}/data/membox.db"
+        let snapshot = "${tmp.path()}/snapshot.db"
+
+        event_clock(1000)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("before-0"), "Before 0.", .None))?
+        event_clock(1001)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("before-1"), "Before 1.", .None))?
+        event_checkpoint_copy(db_path, snapshot)?
+
+        event_clock(1002)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("before-2"), "Before 2.", .None))?
+        event_restore_snapshot(db_path, snapshot)?
+
+        let machine = std.sys.Fs.read_text("${tmp.path()}/data/machine-id")?
+        let path = "${tmp.path()}/data/events/${machine}/1970-01.jsonl"
+        event_append_bytes(path, event_torn_utf8_fragment().view_of())?
+        let torn = std.sys.Fs.read(path)?
+        assert torn[torn.len() - 1] == 228
+
+        event_clock(1003)
+        let saved = store_remember(db_path, event_scope(), event_req(.Some("after"), "After restore.", .None))?
+        assert !saved.unchanged
+
+        let repaired = std.sys.Fs.read(path)?
+        assert repaired[repaired.len() - 1] == '\n'
+        let lines = event_month_lines(path)?
+        assert lines.len() == 4
+        let last = std.json.Value.parse(lines[3])?
+        assert last.get("seq")?.as_u64() == .Some(4)
+        assert last.get("id")?.as_str() == .Some("ev_${machine}-4")
+        assert last.get("note")?.as_str() == .Some("After restore.")
+        for i in 0..lines.len() {
+            let seq = std.json.Value.parse(lines[i])?.get("seq")?.as_u64() ?? 0
+            assert seq == i + 1
+        }
+        assert event_pending_rows(db_path)? == 0
+    }
+}
+
+test "store event recovery: later-month write repairs an earlier-month torn tail" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/earlier-month.db"
+        let dec_ms = std.time.parse_rfc3339("2026-12-15T12:00:00Z")?.ns / 1_000_000
+        let jan_ms = std.time.parse_rfc3339("2027-01-15T12:00:00Z")?.ns / 1_000_000
+        event_clock(dec_ms)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("dec"), "December event.", .None))?
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let dec_path = "/db/events/${machine}/2026-12.jsonl"
+        event_append_bytes(dec_path, std.bytes.of_str("{\"v\":1,\"id\":\"torn").view_of())?
+        event_append_bytes(dec_path, event_torn_utf8_fragment().view_of())?
+
+        event_clock(jan_ms)
+        let saved = store_remember(db_path, event_scope(), event_req(.Some("jan"), "January event.", .None))?
+        assert !saved.unchanged
+
+        let dec_raw = std.sys.Fs.read(dec_path)?
+        assert dec_raw[dec_raw.len() - 1] == '\n'
+        let dec_lines = event_month_lines(dec_path)?
+        assert dec_lines.len() == 1
+        assert std.json.Value.parse(dec_lines[0])?.get("note")?.as_str() == .Some("December event.")
+
+        let jan_path = "/db/events/${machine}/2027-01.jsonl"
+        let jan_lines = event_month_lines(jan_path)?
+        assert jan_lines.len() == 1
+        let jan_event = std.json.Value.parse(jan_lines[0])?
+        assert jan_event.get("seq")?.as_u64() == .Some(2)
+        assert jan_event.get("note")?.as_str() == .Some("January event.")
+    }
+}
+
+test "store event recovery: custom sqlite path flushes pending events and shares sequence with membox.db" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let custom = "/shared/custom.sqlite"
+        let membox_db = "/shared/membox.db"
+        std.sys.Fs.make_dir_all("/shared")?
+        std.sys.Fs.write("/shared/events", std.bytes.of_str("block append for custom sqlite"))?
+        event_clock(1000)
+        let failed = try store_remember(custom, event_scope(), event_req(.Some("custom"), "From custom sqlite.", .None))
+        assert failed.is_err()
+        assert event_pending_rows(custom)? == 1
+        std.sys.Fs.remove("/shared/events")?
+
+        let history = store_history(custom, event_scope(), "custom")?
+        assert history is .Some(_)
+        assert event_pending_rows(custom)? == 0
+        assert event_meta(custom, "pending_count")? == "0"
+
+        let brief = store_brief(custom, event_scope(), DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
+        assert brief.items.len() == 1
+
+        event_clock(2000)
+        let sibling = store_remember(membox_db, event_scope(), event_req(.Some("membox"), "From membox db.", .None))?
+        assert !sibling.unchanged
+
+        let machine = std.sys.Fs.read_text("/shared/machine-id")?
+        let lines = event_month_lines("/shared/events/${machine}/1970-01.jsonl")?
+        assert lines.len() == 2
+        let first = std.json.Value.parse(lines[0])?
+        let second = std.json.Value.parse(lines[1])?
+        assert first.get("seq")?.as_u64() == .Some(1)
+        assert first.get("note")?.as_str() == .Some("From custom sqlite.")
+        assert second.get("seq")?.as_u64() == .Some(2)
+        assert second.get("note")?.as_str() == .Some("From membox db.")
+        assert event_pending_rows(custom)? == 0
+        assert event_pending_rows(membox_db)? == 0
+    }
+}
+
+test "store event log: unrelated sibling files stay untouched and do not block remember" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/membox.db"
+        event_clock(1000)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("init"), "Initial memory.", .None))?
+
+        std.sys.Fs.write("/db/notes.db", std.bytes.of_str("plain text notes"))?
+        let other = bsqlite.Database.open_rw("/db/other.db")?
+        let created = try other.exec("CREATE TABLE unrelated(x INTEGER)")
+        let inserted = try other.exec("INSERT INTO unrelated(x) VALUES (1)")
+        bsqlite.Database.close(move other)
+        let _ = created?
+        let _ = inserted?
+        let notes_before = std.sys.Fs.read("/db/notes.db")?
+        let other_before = std.sys.Fs.read("/db/other.db")?
+
+        event_clock(2000)
+        let saved = store_remember(db_path, event_scope(), event_req(.Some("after"), "After unrelated siblings.", .None))?
+        assert !saved.unchanged
+
+        assert std.sys.Fs.read("/db/notes.db")? == notes_before
+        assert std.sys.Fs.read("/db/other.db")? == other_before
+        assert !std.sys.Fs.exists("/db/notes.db-wal")?
+        assert !std.sys.Fs.exists("/db/notes.db-shm")?
+        assert !std.sys.Fs.exists("/db/other.db-wal")?
+        assert !std.sys.Fs.exists("/db/other.db-shm")?
+
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let lines = event_month_lines("/db/events/${machine}/1970-01.jsonl")?
+        assert lines.len() == 2
+        assert std.json.Value.parse(lines[1])?.get("seq")?.as_u64() == .Some(2)
+        assert std.json.Value.parse(lines[1])?.get("note")?.as_str() == .Some("After unrelated siblings.")
+    }
+}
