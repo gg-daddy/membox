@@ -526,6 +526,101 @@ test "store event recovery: cross-db pending sequence is recovered before anothe
     }
 }
 
+test "store event log: restored older database advances past existing machine log" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("membox-restored-events")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = "${tmp.path()}/data/membox.db"
+        let snapshot = "${tmp.path()}/snapshot.db"
+        let cache_snapshot = "${tmp.path()}/snapshot-event-cache"
+
+        for i in 0..3 {
+            event_clock(1000 + i.to_i64())
+            let saved = store_remember(db_path, event_scope(), event_req(.Some("before-${i}"), "Before ${i}.", .None))?
+            assert !saved.unchanged
+        }
+        let checkpoint = bsqlite.Database.open_rw(db_path)?
+        let checkpoint_res = try checkpoint.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+        bsqlite.Database.close(move checkpoint)
+        let _ = checkpoint_res?
+        let _ = std.sys.Fs.copy_file(db_path, snapshot)?
+        let machine = std.sys.Fs.read_text("${tmp.path()}/data/machine-id")?
+        let cache_path = "${tmp.path()}/data/.event-log-${machine}.cache"
+        let _ = std.sys.Fs.copy_file(cache_path, cache_snapshot)?
+
+        for i in 3..5 {
+            event_clock(1000 + i.to_i64())
+            let saved = store_remember(db_path, event_scope(), event_req(.Some("before-${i}"), "Before ${i}.", .None))?
+            assert !saved.unchanged
+        }
+
+        std.sys.Fs.remove(db_path)?
+        if std.sys.Fs.exists("${db_path}-wal")? {
+            std.sys.Fs.remove("${db_path}-wal")?
+        }
+        if std.sys.Fs.exists("${db_path}-shm")? {
+            std.sys.Fs.remove("${db_path}-shm")?
+        }
+        let _ = std.sys.Fs.copy_file(snapshot, db_path)?
+        let _ = std.sys.Fs.copy_file(cache_snapshot, cache_path)?
+
+        for i in 5..7 {
+            if i == 6 {
+                std.sys.Fs.write(cache_path, std.bytes.of_str("damaged cache"))?
+            }
+            event_clock(1000 + i.to_i64())
+            let saved = store_remember(db_path, event_scope(), event_req(.Some("after-${i}"), "After ${i}.", .None))?
+            assert !saved.unchanged
+        }
+
+        let lines = event_lines(db_path, machine)?
+        assert lines.len() == 7
+        let sixth = std.json.Value.parse(lines[5])?
+        assert sixth.get("seq")?.as_u64() == .Some(6)
+        assert sixth.get("id")?.as_str() == .Some("ev_${machine}-6")
+        assert sixth.get("note")?.as_str() == .Some("After 5.")
+        let seventh = std.json.Value.parse(lines[6])?
+        assert seventh.get("seq")?.as_u64() == .Some(7)
+        assert seventh.get("id")?.as_str() == .Some("ev_${machine}-7")
+        assert seventh.get("note")?.as_str() == .Some("After 6.")
+
+        let ids: Vec<str> = []
+        for i in 0..lines.len() {
+            let id = std.json.Value.parse(lines[i])?.get("id")?.as_str() ?? ""
+            assert !ids.contains(id)
+            ids.push(id)
+        }
+    }
+}
+
+test "store event log: normal flush rejects a conflicting duplicate event id" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/conflicting-pending.db"
+        event_clock(1000)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Original note.", .None))?
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let original = event_lines(db_path, machine)?[0].clone()
+        let event_id = "ev_${machine}-1"
+        let conflicting = original.replace("Original note.", "Different note.")
+        assert conflicting != original
+        event_inject_pending(db_path, event_id, 1, conflicting)?
+
+        let db = bsqlite.Database.open_rw(db_path)?
+        let flushed = try store_event_flush_pending(mut db, db_path, machine)
+        bsqlite.Database.close(move db)
+        match flushed {
+            .Err(EventError.Corrupt) => (),
+            .Ok(_) => assert false,
+            .Err(_) => assert false,
+        }
+        assert event_pending_rows(db_path)? == 1
+        assert event_meta(db_path, "pending_count")? == "1"
+        let lines = event_lines(db_path, machine)?
+        assert lines.len() == 1
+        assert lines[0] == original
+    }
+}
+
 test "store event machine id: atomic publisher rejects partial temp and never overwrites winner" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let dir = "/atomic-id"

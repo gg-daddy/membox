@@ -1421,7 +1421,7 @@ priv fn store_remember_attempt(
         }
         match move res {
             .Ok(out) => {
-                match try store_event_flush_pending(mut db, db_path, machine, false) {
+                match try store_event_flush_pending(mut db, db_path, machine) {
                     .Ok(_) => out,
                     .Err(e) => fail store_event_map_error(e),
                 }
@@ -1613,7 +1613,7 @@ priv fn store_forget_attempt(
         }
         match move res {
             .Ok(out) => {
-                match try store_event_flush_pending(mut db, db_path, machine, false) {
+                match try store_event_flush_pending(mut db, db_path, machine) {
                     .Ok(_) => out,
                     .Err(e) => fail store_event_map_error(e),
                 }
