@@ -592,11 +592,14 @@ membox/
 
 ## 15. 路线图
 
-| 版本 | 内容 |
-| --- | --- |
-| v0.1 MVP | `connect`；零配置本地库；四个动作；topic 自动演进与漂移提示；有取舍的 `brief`；中文二元检索；`verify.Model` 三条铁律；PBT |
-| v0.2 | 按反馈考虑 JSONL 导出导入、更多客户端、Linux/macOS 预编译二进制 |
-| v0.3 开源 | 公开仓库、英文 README、安装脚本、对比与基准、贡献指南 |
+自 v0.2 起，路线与验收合同以已批准的 [v0.2 技术规格](docs/specs/v0.2.md)（[GitHub Spec #20](https://github.com/gg-daddy/membox/issues/20)）和 ADR-0008 至 ADR-0013 为准，取代旧版把“JSONL 导出导入、更多客户端、预编译二进制”列在 v0.2、把开源发布列在 v0.3 的安排。公开开源、预编译产物、安装脚本、Homebrew Tap 与 AUR 分发已在 v0.1 发布线完成，见 [ADR-0007](docs/adr/0007-release-and-distribution.md)。
+
+| 版本 | 目标与交付内容 | 规格与决策 |
+| --- | --- | --- |
+| v0.1 MVP（已发布） | 零配置本地库；`connect`；四个 MCP 动作（`brief` / `remember` / `recall` / `forget`）；topic 自动演进与漂移提示；有取舍且限字节预算的 `brief`；中文二元 FTS5 检索；`verify.Model` 不变量与 PBT；MIT 开源、三平台原生预编译产物、安装脚本、Homebrew Tap 与 AUR | ADR-0001 至 [ADR-0007](docs/adr/0007-release-and-distribution.md) |
+| v0.2 跨机器基础与本机隔离 | 跨机器 `repo:<id>`（`.membox-id` -> 规范化 Git remote -> root commit -> 机器加盐本地路径）与安全的 v0.1->v0.2 迁移（备份 + 合成事件 + `scope_aliases`）；MCP 每次调用 `path` + 启动 `cwd` 解析（`roots/list` 暂缓，`router direct` 保留）；MCP 严格保持 4 个工具；`local` 物理隔离（独立 DB 与日志、`--local-only`、forget 先 shared 后 local 并报告 channel）；`kind` / `why` / `sources` 与本地 `usage`（brief 信号仍由 `recall_count` 驱动）；每机器按月 JSONL 事件日志、确定性 `replay` 与并发冲突保留（`brief` 和 `recall` 均标记冲突，`remember` / `forget` 全父指针解决）；CLI-only `export`（含 `--summary`，默认 `all`、不含 local、短标题 + Markdown bullets、确定性且限字节/行数）、只读 `doctor`、`migrate --from-magpie`（默认全局 topicless、`magpie:<id>` 幂等）和 Magpie-aware `connect`；纯本地、零网络、零 C FFI | [docs/specs/v0.2.md](docs/specs/v0.2.md)；[ADR-0008](docs/adr/0008-cross-machine-repository-scope-identity.md)、[ADR-0009](docs/adr/0009-per-call-mcp-project-resolution.md)、[ADR-0010](docs/adr/0010-physical-isolation-of-local-memories.md)、[ADR-0011](docs/adr/0011-event-logs-replay-and-conflict-preservation.md)、[ADR-0012](docs/adr/0012-memory-metadata-and-local-usage.md)、[ADR-0013](docs/adr/0013-cli-operations-and-magpie-connect.md) |
+| v0.3 跨机器同步与 Magpie 切换 | 专用私有同步仓库；`membox sync` 通过系统 `git` 交换共享事件日志（可选外部 `age`）；后台异步同步；在 M4、M1、`omarchy-dev` 上完成机群灰度与验收；`local/` 永不进入同步；在验证 `export --summary` 质量与体积后，由 MagpieMaster 将 Magpie 共享说明中的记忆摘要切换为 `membox export --summary`，并关闭 Magpie 内置 `memory`（`magpie library instructions memory off` + `magpie library sync`） | 依赖 v0.2 共享事件日志、`replay` 与 `export --summary`；机群切换与 Magpie 配置变更由 MagpieMaster 执行 |
+| v0.4 可选语义检索与维护 | 可选外部 `embedder_cmd` 与 sidecar 向量表（显式启用，FTS5 关键词检索保持默认与回退）；`membox gc`（在同步与 tombstone 语义稳定后单独定义保留与安全回收合同）；继续保持无 C FFI、无内置未审计 TLS/crypto | 具体向量模型来源、`embedder_cmd` 协议与 `gc` 保留策略在 v0.4 立项时另立规格与 ADR |
 
 ---
 
