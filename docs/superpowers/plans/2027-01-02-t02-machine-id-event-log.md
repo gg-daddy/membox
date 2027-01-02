@@ -57,7 +57,7 @@
 
 **Interfaces:**
 - Produces: internal `StoreEventMutation { op, scope, scope_label, memory, topic, note, pinned, recall_count, supersedes, agent }` snapshots returned by the existing transaction planners.
-- Produces: `store_event_stage_tx(mut tx, machine, mutation, at_ms)`, which allocates `last_seq + 1`, reads and replaces the exact `heads:<hex(scope)>:T|N...` set, inserts `event_index` and `pending_event`, and maintains `pending_count` inside the caller's transaction.
+- Produces: `store_event_stage_tx(mut tx, db_path, machine, mutation, at_ms)`, which allocates `last_seq + 1`, reads and replaces the exact `heads:<hex(scope)>:T|N...` set, inserts `event_index` and `pending_event`, and maintains `pending_count` inside the caller's transaction.
 - Produces: compact fixed-order event JSON containing every D7 field in the specified order.
 
 - [ ] **Step 1: Write failing event-schema tests** for initial remember, pin, topical evolution, topic reuse after forget, topicless notes, and forget snapshots; assert all fields, `seq`, `id`, sorted `parents`, monthly filename, and SQL outbox/index state.

@@ -241,7 +241,7 @@ priv fn mcp_handle_recall(raw_args: str, ws: Workspace) -> mcp.Tool.Result needs
     mcp_ok_result(move text, js)
 }
 
-priv fn mcp_handle_forget(raw_args: str, ws: Workspace) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+priv fn mcp_handle_forget(raw_args: str, ws: Workspace) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let cmd = match decode_mcp_forget_cmd(raw_args) {
         .Ok(c) => c,
         .Err(name) => return mcp_invalid_param(name),

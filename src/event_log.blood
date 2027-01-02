@@ -7,6 +7,9 @@ priv enum EventError {
     InvalidMachineId,
     Random(std.os.Errno),
     Io(std.sys.IoError),
+    Sqlite(bsqlite.Error),
+    AppendFailed,
+    Corrupt,
 }
 
 priv fn store_event_read_machine_id(data_dir: str) -> str needs { std.sys.Fs } fails { EventError } {
@@ -114,5 +117,447 @@ priv fn store_event_machine_id(db_path: str) -> str needs { std.sys.Fs, std.sys.
             .Err(ev) => fail ev,
         },
         .Err(_) => store_event_machine_id_locked(db_path)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event payloads, per-group heads, transactional outbox, and JSONL flushing
+// ---------------------------------------------------------------------------
+
+priv struct StoreEventMutation {
+    pub op: str
+    pub scope: str
+    pub scope_label: str
+    pub memory: str
+    pub topic: Option<str>
+    pub note: str
+    pub pinned: bool
+    pub recall_count: i64
+    pub supersedes: Option<str>
+    pub agent: str
+}
+
+priv fn store_event_heads_key(mutation: StoreEventMutation) -> str {
+    let scope_hex = std.enc.hex_str(std.bytes.of_str(mutation.scope).view_of())
+    match mutation.topic {
+        .Some(topic) => {
+            let topic_hex = std.enc.hex_str(std.bytes.of_str(topic).view_of())
+            "heads:${scope_hex}:T${topic_hex}"
+        }
+        .None => {
+            let note_hex = std.enc.hex_str(std.bytes.of_str(mutation.note).view_of())
+            "heads:${scope_hex}:N${note_hex}"
+        }
+    }
+}
+
+priv fn store_event_meta_text(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT value FROM meta WHERE key = ? LIMIT 1", [bsqlite.OwnedVal.text(key)])?
+    if rs.is_empty() {
+        return .None
+    }
+    st_cell_opt_str(rs, 0, 0)
+}
+
+priv fn store_event_meta_i64(mut db: bsqlite.Database, key: str, fallback: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let raw = match store_event_meta_text(mut db, key)? {
+        .Some(v) => v,
+        .None => return fallback,
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(raw)
+    match parsed {
+        .Some(v) => v,
+        .None => fail bsqlite.Error.Corrupt,
+    }
+}
+
+priv fn store_event_heads_read(mut db: bsqlite.Database, key: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let raw = match store_event_meta_text(mut db, key)? {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(raw)
+    let value = match parsed {
+        .Some(v) => v,
+        .None => fail bsqlite.Error.Corrupt,
+    }
+    if !value.is_array() {
+        fail bsqlite.Error.Corrupt
+    }
+    let heads: Vec<str> = []
+    for i in 0..value.len() {
+        match value.at_view(i) {
+            .Some(item) => match item.as_str() {
+                .Some(id) => heads.push(id),
+                .None => fail bsqlite.Error.Corrupt,
+            },
+            .None => fail bsqlite.Error.Corrupt,
+        }
+    }
+    heads
+}
+
+priv fn store_event_string_array(items: [str]) -> str {
+    let w = std.json.Writer.new()
+    w.array { aw =>
+        for i in 0..items.len() {
+            aw.str(items[i])
+        }
+    }
+    w.finish()
+}
+
+priv fn store_event_payload(
+    event_id: str,
+    machine: str,
+    seq: i64,
+    at_ms: i64,
+    mutation: StoreEventMutation,
+    parents: [str],
+) -> str {
+    let w = std.json.Writer.new()
+    w.object { ow =>
+        ow.field_u64("v", 1)
+        ow.field_str("id", event_id)
+        ow.field_str("machine", machine)
+        ow.field_i64("seq", seq)
+        ow.field_i64("at", at_ms)
+        ow.field_str("channel", "shared")
+        ow.field_str("op", mutation.op)
+        ow.field_str("scope", mutation.scope)
+        ow.field_str("scope_label", mutation.scope_label)
+        ow.field_str("memory", mutation.memory)
+        write_opt_str(mut ow, "topic", mutation.topic)
+        ow.field_str("note", mutation.note)
+        ow.field_bool("pinned", mutation.pinned)
+        ow.field_i64("recall_count", mutation.recall_count)
+        ow.field_null("kind")
+        ow.field_null("why")
+        ow.field_array("sources") { _ => () }
+        write_opt_str(mut ow, "supersedes", mutation.supersedes)
+        ow.field_array("parents") { aw =>
+            for i in 0..parents.len() {
+                aw.str(parents[i])
+            }
+        }
+        ow.field_str("agent", mutation.agent)
+    }
+    w.finish()
+}
+
+priv fn store_event_log_max_seq(db_path: str, machine: str) -> i64 needs { std.sys.Fs } fails { EventError } {
+    let data_dir = dirname_resolved(db_path)
+    let log_dir = "${data_dir}/events/${machine}"
+    let exists_res = try std.sys.Fs.exists(log_dir)
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    if !exists {
+        return 0
+    }
+    let list_res = try std.sys.Fs.list(log_dir)
+    let entries = match list_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    let max_seq: i64 = 0
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".jsonl") {
+            continue
+        }
+        let path = std.path.join(log_dir, entry.name)
+        let read_res: Option<str> = try std.sys.Fs.read_text(path)
+        let text = match read_res {
+            .Some(v) => v,
+            .None => fail EventError.Corrupt,
+        }
+        let lines = text.lines()
+        for i in 0..lines.len() {
+            let line = lines.get_cloned(i) ?? ""
+            if line.len() == 0 {
+                continue
+            }
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+            let value = match parsed {
+                .Some(v) => v,
+                .None => continue,
+            }
+            match value.get_view("seq") {
+                .Some(seq_value) => match seq_value.as_i64() {
+                    .Some(seq) => {
+                        if seq < 1 {
+                            fail EventError.Corrupt
+                        }
+                        if seq > max_seq {
+                            max_seq = seq
+                        }
+                    }
+                    .None => fail EventError.Corrupt,
+                },
+                .None => fail EventError.Corrupt,
+            }
+        }
+    }
+    max_seq
+}
+
+/// Stages one real lifecycle mutation and its outbox record in the caller's transaction.
+priv fn store_event_stage_tx(
+    mut tx: bsqlite.Database,
+    db_path: str,
+    machine: str,
+    mutation: Option<StoreEventMutation>,
+    at_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(m) = mutation else { return }
+    let db_seq = store_event_meta_i64(mut tx, "last_seq", 0)?
+    let log_seq_res = try store_event_log_max_seq(db_path, machine)
+    let log_seq = match log_seq_res {
+        .Ok(v) => v,
+        .Err(e) => match e {
+            EventError.Corrupt => fail bsqlite.Error.Corrupt,
+            EventError.Sqlite(se) => fail se,
+            _ => fail bsqlite.Error.Io,
+        },
+    }
+    let last_seq = if db_seq > log_seq { db_seq } else { log_seq }
+    if last_seq < 0 || last_seq == std.i64.MAX {
+        fail bsqlite.Error.IntegerOverflow
+    }
+    let seq = last_seq + 1
+    let event_id = "ev_${machine}-${seq}"
+    let heads_key = store_event_heads_key(m)
+    let parents = store_event_heads_read(mut tx, heads_key)?
+    parents.sort()
+    let payload = store_event_payload(event_id, machine, seq, at_ms, m, parents.view_of())
+
+    // A single-writer event names every current head, so the new event is the sole next head.
+    let next_heads: Vec<str> = [event_id.clone()]
+    next_heads.sort()
+
+    let _ = tx.exec_params(
+        "INSERT INTO event_index(event_id, memory_id, scope, topic) VALUES (?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(event_id),
+            bsqlite.OwnedVal.text(m.memory),
+            bsqlite.OwnedVal.text(m.scope),
+            match m.topic {
+                .Some(topic) => bsqlite.OwnedVal.text(topic),
+                .None => bsqlite.OwnedVal.Null,
+            },
+        ],
+    )?
+    let _ = tx.exec_params(
+        "INSERT INTO pending_event(event_id, seq, payload) VALUES (?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(event_id),
+            bsqlite.OwnedVal.Int(seq),
+            bsqlite.OwnedVal.text(payload),
+        ],
+    )?
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_seq', ?)",
+        [bsqlite.OwnedVal.text("${seq}")],
+    )?
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+        [
+            bsqlite.OwnedVal.text(heads_key),
+            bsqlite.OwnedVal.text(store_event_string_array(next_heads.view_of())),
+        ],
+    )?
+    let pending = store_event_meta_i64(mut tx, "pending_count", 0)? + 1
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('pending_count', ?)",
+        [bsqlite.OwnedVal.text("${pending}")],
+    )?
+}
+
+priv fn store_event_log_path(db_path: str, machine: str, at_ms: i64) -> str needs { std.sys.Fs } {
+    let data_dir = dirname_resolved(db_path)
+    let timestamp = std.time.Timestamp { ns: at_ms * 1_000_000 }
+    let month = std.time.format_civil(std.time.utc(timestamp), "%Y-%m")
+    "${data_dir}/events/${machine}/${month}.jsonl"
+}
+
+priv fn store_event_payload_at(payload: str) -> i64 fails { EventError } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(payload)
+    let value = match parsed {
+        .Some(v) => v,
+        .None => fail EventError.Corrupt,
+    }
+    match value.get_view("at") {
+        .Some(at) => match at.as_i64() {
+            .Some(ms) => ms,
+            .None => fail EventError.Corrupt,
+        },
+        .None => fail EventError.Corrupt,
+    }
+}
+
+priv fn store_event_append_line(log_path: str, event_id: str, payload: str) needs { std.sys.Fs } fails { EventError } {
+    let parent = match try std.path.parent(log_path) {
+        .Ok(p) => p,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    let dir_res = try ensure_private_dir(parent)
+    match dir_res {
+        .Ok(_) => (),
+        .Err(_) => fail EventError.AppendFailed,
+    }
+
+    let exists_res = try std.sys.Fs.exists(log_path)
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    if exists {
+        let existing: Option<str> = try std.sys.Fs.read_text(log_path)
+        let text = match existing {
+            .Some(v) => v,
+            .None => fail EventError.Corrupt,
+        }
+        let lines = text.lines()
+        for i in 0..lines.len() {
+            let line = lines.get_cloned(i) ?? ""
+            if line == payload {
+                return
+            }
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+            match parsed {
+                .Some(value) => match value.get_view("id") {
+                    .Some(id_value) => {
+                        if id_value.as_str() == .Some(event_id.clone()) {
+                            fail EventError.Corrupt
+                        }
+                    }
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+    }
+
+    let open_res = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(log_path),
+        std.sys.OpenHow.Append,
+        0o600,
+    )
+    let fd = match open_res {
+        .Ok(file) => file,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let physical = "${payload}\n"
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(physical))
+    match write_res {
+        .Ok(_) => (),
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    let sync_res = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+    match sync_res {
+        .Ok(_) => (),
+        .Err(_) => fail EventError.AppendFailed,
+    }
+
+    let verify: Option<str> = try std.sys.Fs.read_text(log_path)
+    let verified_text = match verify {
+        .Some(v) => v,
+        .None => fail EventError.AppendFailed,
+    }
+    let verified_lines = verified_text.lines()
+    let found = false
+    for i in 0..verified_lines.len() {
+        if (verified_lines.get_cloned(i) ?? "") == payload {
+            found = true
+        }
+    }
+    if !found {
+        fail EventError.AppendFailed
+    }
+}
+
+/// Flushes committed outbox rows in sequence order under the SQLite writer lock.
+priv fn store_event_flush_pending(
+    mut db: bsqlite.Database,
+    db_path: str,
+    machine: str,
+) needs { std.sys.Fs } fails { EventError } {
+    let count_res = try db.query("SELECT COUNT(*) FROM pending_event")
+    let count_rs = match count_res {
+        .Ok(rs) => rs,
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    if st_cell_i64(count_rs, 0, 0) == 0 {
+        return
+    }
+
+    let begin_res = try db.exec("BEGIN IMMEDIATE")
+    match begin_res {
+        .Ok(_) => (),
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    defer rollback_if_active(mut db)
+
+    let rows_res = try db.query("SELECT event_id, seq, payload FROM pending_event ORDER BY seq ASC")
+    let rows = match rows_res {
+        .Ok(rs) => rs,
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    let applied_res = try store_event_meta_i64(mut db, "applied:${machine}", 0)
+    let applied = match applied_res {
+        .Ok(v) => v,
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    for i in 0..rows.len() {
+        let event_id = st_cell_str(rows, i, 0) ?? ""
+        let seq = st_cell_i64(rows, i, 1)
+        let payload = st_cell_str(rows, i, 2) ?? ""
+        let at_ms = store_event_payload_at(payload)?
+        let log_path = store_event_log_path(db_path, machine, at_ms)
+        store_event_append_line(log_path, event_id, payload)?
+        if seq > applied {
+            applied = seq
+        }
+        let delete_res = try db.exec_params(
+            "DELETE FROM pending_event WHERE event_id = ?",
+            [bsqlite.OwnedVal.text(event_id)],
+        )
+        match delete_res {
+            .Ok(_) => (),
+            .Err(e) => fail EventError.Sqlite(e),
+        }
+    }
+
+    let applied_res = try db.exec_params(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+        [
+            bsqlite.OwnedVal.text("applied:${machine}"),
+            bsqlite.OwnedVal.text("${applied}"),
+        ],
+    )
+    match applied_res {
+        .Ok(_) => (),
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    let pending_res = try db.query("SELECT COUNT(*) FROM pending_event")
+    let pending_rs = match pending_res {
+        .Ok(rs) => rs,
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    let pending = st_cell_i64(pending_rs, 0, 0)
+    let pending_meta_res = try db.exec_params(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('pending_count', ?)",
+        [bsqlite.OwnedVal.text("${pending}")],
+    )
+    match pending_meta_res {
+        .Ok(_) => (),
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    let commit_res = try db.exec("COMMIT")
+    match commit_res {
+        .Ok(_) => (),
+        .Err(e) => fail EventError.Sqlite(e),
     }
 }

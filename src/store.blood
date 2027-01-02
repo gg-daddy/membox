@@ -17,6 +17,7 @@ priv enum StoreError {
     PrepareDb(std.sys.IoError),
     IdGen(str),
     Sqlite(bsqlite.Error),
+    EventLog(str),
 }
 
 priv fn store_error_text(e: StoreError) -> str {
@@ -25,6 +26,17 @@ priv fn store_error_text(e: StoreError) -> str {
         StoreError.IdGen(msg) => msg.clone(),
         StoreError.Sqlite(.Busy) => "database busy, retry",
         StoreError.Sqlite(se) => bsqlite.error_text(se),
+        StoreError.EventLog(msg) => msg.clone(),
+    }
+}
+
+priv fn store_event_map_error(e: EventError) -> StoreError {
+    match e {
+        EventError.InvalidMachineId => StoreError.EventLog("invalid machine-id"),
+        EventError.Random(_) => StoreError.EventLog("cannot generate machine id"),
+        EventError.Io(_) | EventError.AppendFailed => StoreError.EventLog("event log append failed; recoverable on next open"),
+        EventError.Corrupt => StoreError.EventLog("corrupt event log"),
+        EventError.Sqlite(se) => StoreError.Sqlite(se),
     }
 }
 
@@ -1100,7 +1112,7 @@ priv fn store_remember_tx(
     info: ScopeInfo,
     input: RememberInput,
     now_ms: i64,
-) -> RememberResult needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> (RememberResult, Option<StoreEventMutation>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let is_global = input.global || info.scope == "global"
     let target_scope = if is_global { "global" } else { info.scope.clone() }
     let eff_scope_label = if is_global {
@@ -1167,21 +1179,24 @@ priv fn store_remember_tx(
                     ],
                 )?
             }
-            RememberResult {
-                id: existing.id,
-                scope: target_scope,
-                scope_label: eff_label,
-                topic: input.topic.clone(),
-                note: existing.note,
-                pinned,
-                status: active_str,
-                supersedes_id: existing.supersedes_id,
-                superseded_id: .None,
-                unchanged: true,
-                source_agent: existing.source_agent,
-                created_at: existing.created_at,
-                similar_topics: [],
-            }
+            (
+                RememberResult {
+                    id: existing.id,
+                    scope: target_scope,
+                    scope_label: eff_label,
+                    topic: input.topic.clone(),
+                    note: existing.note,
+                    pinned,
+                    status: active_str,
+                    supersedes_id: existing.supersedes_id,
+                    superseded_id: .None,
+                    unchanged: true,
+                    source_agent: existing.source_agent,
+                    created_at: existing.created_at,
+                    similar_topics: [],
+                },
+                .None,
+            )
         }
         .PinUpdate { existing, pinned } => {
             let eff_label = if is_global { existing.scope_label } else { eff_scope_label }
@@ -1193,21 +1208,36 @@ priv fn store_remember_tx(
                     bsqlite.OwnedVal.Int(existing.rowid),
                 ],
             )?
-            RememberResult {
-                id: existing.id,
-                scope: target_scope,
-                scope_label: eff_label,
+            let mutation = StoreEventMutation {
+                op: "pin",
+                scope: target_scope.clone(),
+                scope_label: eff_label.clone(),
+                memory: existing.id.clone(),
                 topic: input.topic.clone(),
-                note: existing.note,
+                note: existing.note.clone(),
                 pinned,
-                status: active_str,
-                supersedes_id: existing.supersedes_id,
-                superseded_id: .None,
-                unchanged: false,
-                source_agent: existing.source_agent,
-                created_at: existing.created_at,
-                similar_topics: [],
+                recall_count: existing.recall_count,
+                supersedes: .None,
+                agent: input.source_agent.clone(),
             }
+            (
+                RememberResult {
+                    id: existing.id,
+                    scope: target_scope,
+                    scope_label: eff_label,
+                    topic: input.topic.clone(),
+                    note: existing.note,
+                    pinned,
+                    status: active_str,
+                    supersedes_id: existing.supersedes_id,
+                    superseded_id: .None,
+                    unchanged: false,
+                    source_agent: existing.source_agent,
+                    created_at: existing.created_at,
+                    similar_topics: [],
+                },
+                .Some(mutation),
+            )
         }
         .Supersede { retired, pinned, recall_count } => {
             let _ = tx.exec_params(
@@ -1232,21 +1262,36 @@ priv fn store_remember_tx(
                 input.source_agent,
                 now_ms,
             )?
-            RememberResult {
-                id: id.clone(),
-                scope: target_scope,
-                scope_label: eff_scope_label,
+            let mutation = StoreEventMutation {
+                op: "remember",
+                scope: target_scope.clone(),
+                scope_label: eff_scope_label.clone(),
+                memory: id.clone(),
                 topic: input.topic.clone(),
                 note: input.note.clone(),
                 pinned,
-                status: active_str,
-                supersedes_id: prev_link,
-                superseded_id: .Some(retired.id),
-                unchanged: false,
-                source_agent: input.source_agent.clone(),
-                created_at: now_ms,
-                similar_topics: [],
+                recall_count,
+                supersedes: prev_link.clone(),
+                agent: input.source_agent.clone(),
             }
+            (
+                RememberResult {
+                    id: id.clone(),
+                    scope: target_scope,
+                    scope_label: eff_scope_label,
+                    topic: input.topic.clone(),
+                    note: input.note.clone(),
+                    pinned,
+                    status: active_str,
+                    supersedes_id: prev_link,
+                    superseded_id: .Some(retired.id),
+                    unchanged: false,
+                    source_agent: input.source_agent.clone(),
+                    created_at: now_ms,
+                    similar_topics: [],
+                },
+                .Some(mutation),
+            )
         }
         .Insert { pinned, recall_count, supersedes_id } => {
             let _ = insert_active_row(
@@ -1263,21 +1308,36 @@ priv fn store_remember_tx(
                 now_ms,
             )?
             let sim = discover_similar_topics(mut tx, target_scope, eff_scope_label, id, input.topic, input.note)
-            RememberResult {
-                id: id.clone(),
-                scope: target_scope,
-                scope_label: eff_scope_label,
+            let mutation = StoreEventMutation {
+                op: "remember",
+                scope: target_scope.clone(),
+                scope_label: eff_scope_label.clone(),
+                memory: id.clone(),
                 topic: input.topic.clone(),
                 note: input.note.clone(),
                 pinned,
-                status: active_str,
-                supersedes_id,
-                superseded_id: .None,
-                unchanged: false,
-                source_agent: input.source_agent.clone(),
-                created_at: now_ms,
-                similar_topics: sim,
+                recall_count,
+                supersedes: supersedes_id.clone(),
+                agent: input.source_agent.clone(),
             }
+            (
+                RememberResult {
+                    id: id.clone(),
+                    scope: target_scope,
+                    scope_label: eff_scope_label,
+                    topic: input.topic.clone(),
+                    note: input.note.clone(),
+                    pinned,
+                    status: active_str,
+                    supersedes_id,
+                    superseded_id: .None,
+                    unchanged: false,
+                    source_agent: input.source_agent.clone(),
+                    created_at: now_ms,
+                    similar_topics: sim,
+                },
+                .Some(mutation),
+            )
         }
     }
 }
@@ -1291,17 +1351,30 @@ priv fn store_remember(
 ) -> RememberResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     let db = open_store_write(db_path)?
     defer bsqlite.Database.close(move db)
-    match try store_event_machine_id(db_path) {
+    let machine = match try store_event_machine_id(db_path) {
+        .Ok(v) => v,
+        .Err(e) => fail store_event_map_error(e),
+    }
+    match try store_event_flush_pending(mut db, db_path, machine) {
         .Ok(_) => (),
-        .Err(_) => fail StoreError.IdGen("cannot initialize machine id"),
+        .Err(e) => fail store_event_map_error(e),
     }
     let id = unique_memory_id(mut db)?
     let now_ms = store_now_ms()
     let res = try with_immediate_tx_retry(mut db) { tx =>
-        try store_remember_tx(mut tx, id, info, input, now_ms)
+        try {
+            let (out, mutation) = store_remember_tx(mut tx, id, info, input, now_ms)?
+            store_event_stage_tx(mut tx, db_path, machine, mutation, now_ms)?
+            out
+        }
     }
     match move res {
-        .Ok(out) => out,
+        .Ok(out) => {
+            match try store_event_flush_pending(mut db, db_path, machine) {
+                .Ok(_) => out,
+                .Err(e) => fail store_event_map_error(e),
+            }
+        }
         .Err(e) => fail StoreError.Sqlite(e),
     }
 }
@@ -1453,15 +1526,32 @@ priv fn store_forget(
     db_path: str,
     info: ScopeInfo,
     target: str,
-) -> Option<ForgetResult> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+) -> Option<ForgetResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     let db = open_store_write(db_path)?
     defer bsqlite.Database.close(move db)
+    let machine = match try store_event_machine_id(db_path) {
+        .Ok(v) => v,
+        .Err(e) => fail store_event_map_error(e),
+    }
+    match try store_event_flush_pending(mut db, db_path, machine) {
+        .Ok(_) => (),
+        .Err(e) => fail store_event_map_error(e),
+    }
     let now_ms = store_now_ms()
     let res = try with_immediate_tx_retry<Option<ForgetResult>>(mut db) { tx =>
-        try store_forget_tx(mut tx, info, target, now_ms)
+        try {
+            let (out, mutation) = store_forget_tx(mut tx, info, target, now_ms)?
+            store_event_stage_tx(mut tx, db_path, machine, mutation, now_ms)?
+            out
+        }
     }
     match move res {
-        .Ok(out) => out,
+        .Ok(out) => {
+            match try store_event_flush_pending(mut db, db_path, machine) {
+                .Ok(_) => out,
+                .Err(e) => fail store_event_map_error(e),
+            }
+        }
         .Err(e) => fail StoreError.Sqlite(e),
     }
 }
@@ -1471,21 +1561,24 @@ priv fn store_forget_tx(
     info: ScopeInfo,
     target: str,
     now_ms: i64,
-) -> Option<ForgetResult> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> (Option<ForgetResult>, Option<StoreEventMutation>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let repo_label = effective_repo_label(mut tx, info)
     let .Some(row) = resolve_target(mut tx, target, info.scope, repo_label, now_ms) else {
-        return .None
+        return (.None, .None)
     }
     let .Some(cur_status) = status_from_str(row.status) else {
-        return .None
+        return (.None, .None)
     }
     match plan_forget(cur_status) {
-        .Rejected => .None,
-        .Unchanged => .Some(ForgetResult {
-            id: row.id,
-            status: status_to_str(Status.Forgotten),
-            unchanged: true,
-        }),
+        .Rejected => (.None, .None),
+        .Unchanged => (
+            .Some(ForgetResult {
+                id: row.id,
+                status: status_to_str(Status.Forgotten),
+                unchanged: true,
+            }),
+            .None,
+        ),
         .Transition => {
             let next_str = status_to_str(Status.Forgotten)
             let _ = tx.exec_params(
@@ -1493,11 +1586,27 @@ priv fn store_forget_tx(
                 [bsqlite.OwnedVal.text(next_str), bsqlite.OwnedVal.Int(row.rowid)],
             )?
             delete_fts(mut tx, row.rowid)?
-            .Some(ForgetResult {
-                id: row.id,
-                status: next_str,
-                unchanged: false,
-            })
+            let event_label = if row.scope == info.scope { repo_label } else { row.scope_label.clone() }
+            let mutation = StoreEventMutation {
+                op: "forget",
+                scope: row.scope.clone(),
+                scope_label: event_label,
+                memory: row.id.clone(),
+                topic: row.topic.clone(),
+                note: row.note.clone(),
+                pinned: row.pinned,
+                recall_count: row.recall_count,
+                supersedes: .None,
+                agent: row.source_agent.clone(),
+            }
+            (
+                .Some(ForgetResult {
+                    id: row.id,
+                    status: next_str,
+                    unchanged: false,
+                }),
+                .Some(mutation),
+            )
         }
     }
 }

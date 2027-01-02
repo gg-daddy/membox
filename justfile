@@ -10,7 +10,7 @@ test-fast *args:
     if [ -n "{{args}}" ]; then
         blood test {{args}}
     else
-        blood test tests/t2_core_tests.blood tests/t3_tests.blood tests/connect_tests.blood tests/mcp_tests.blood tests/acceptance_tests.blood tests/property_tests.blood
+        blood test tests/t2_core_tests.blood tests/t3_tests.blood tests/connect_tests.blood tests/mcp_tests.blood tests/acceptance_tests.blood tests/event_log_tests.blood tests/property_tests.blood
     fi
 
 test:

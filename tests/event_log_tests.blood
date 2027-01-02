@@ -74,3 +74,262 @@ test "store event machine id: relocated database layout uses private files and d
         assert file_mode == 0o600
     }
 }
+
+priv fn event_scope() -> ScopeInfo {
+    ScopeInfo { scope: "repo:a", scope_label: "demo", anchor_dir: "/work/demo" }
+}
+
+priv fn event_req(topic: Option<str>, note: str, pin: Option<bool>) -> RememberInput {
+    RememberInput {
+        topic: topic.clone(),
+        note: note.clone(),
+        global: false,
+        pin,
+        source_agent: "test",
+    }
+}
+
+priv fn event_clock(ms: i64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.millis(ms))
+}
+
+priv fn event_lines(db_path: str, machine: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let data_dir = dirname_resolved(db_path)
+    let text = std.sys.Fs.read_text("${data_dir}/events/${machine}/1970-01.jsonl")?
+    let out: Vec<str> = []
+    let raw = text.lines()
+    for i in 0..raw.len() {
+        let line = raw.get_cloned(i) ?? ""
+        if line.len() > 0 {
+            out.push(line)
+        }
+    }
+    out
+}
+
+priv fn event_meta(db_path: str, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query_params("SELECT value FROM meta WHERE key = ?", [bsqlite.OwnedVal.text(key)])?
+    if rs.is_empty() {
+        return ""
+    }
+    st_cell_str(rs, 0, 0) ?? ""
+}
+
+priv fn event_pending_rows(db_path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query("SELECT COUNT(*) FROM pending_event")?
+    st_cell_i64(rs, 0, 0)
+}
+
+priv fn event_index_memory(db_path: str, event_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query_params("SELECT memory_id FROM event_index WHERE event_id = ?", [bsqlite.OwnedVal.text(event_id)])?
+    if rs.is_empty() {
+        return ""
+    }
+    st_cell_str(rs, 0, 0) ?? ""
+}
+
+test "store event log: initial remember writes complete event schema and SQL markers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/events.db"
+        event_clock(1000)
+        let saved = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Ship v1.", .None))?
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let event_id = "ev_${machine}-1"
+        let path = "/db/events/${machine}/1970-01.jsonl"
+        let raw = std.sys.Fs.read_text(path)?
+        assert raw.ends_with("\n")
+        assert raw.starts_with("{\"v\":1,\"id\":\"${event_id}\",\"machine\":\"${machine}\",\"seq\":1,\"at\":1000,\"channel\":\"shared\",\"op\":\"remember\"")
+
+        let lines = event_lines(db_path, machine)?
+        assert lines.len() == 1
+        let event = std.json.Value.parse(lines[0])?
+        assert event.get("v")?.as_u64() == .Some(1)
+        assert event.get("id")?.as_str() == .Some(event_id.clone())
+        assert event.get("machine")?.as_str() == .Some(machine.clone())
+        assert event.get("seq")?.as_u64() == .Some(1)
+        assert event.get("at")?.as_i64() == .Some(1000)
+        assert event.get("channel")?.as_str() == .Some("shared")
+        assert event.get("op")?.as_str() == .Some("remember")
+        assert event.get("scope")?.as_str() == .Some("repo:a")
+        assert event.get("scope_label")?.as_str() == .Some("demo")
+        assert event.get("memory")?.as_str() == .Some(saved.id.clone())
+        assert event.get("topic")?.as_str() == .Some("deploy")
+        assert event.get("note")?.as_str() == .Some("Ship v1.")
+        assert event.get("pinned")?.as_bool() == .Some(false)
+        assert event.get("recall_count")?.as_i64() == .Some(0)
+        assert event.get("kind")?.is_null() == true
+        assert event.get("why")?.is_null() == true
+        assert event.get("sources")?.len() == 0
+        assert event.get("supersedes")?.is_null() == true
+        assert event.get("parents")?.len() == 0
+        assert event.get("agent")?.as_str() == .Some("test")
+
+        assert event_meta(db_path, "last_seq")? == "1"
+        assert event_meta(db_path, "pending_count")? == "0"
+        assert event_meta(db_path, "applied:${machine}")? == "1"
+        assert event_pending_rows(db_path)? == 0
+        assert event_index_memory(db_path, event_id)? == saved.id
+    }
+}
+
+test "store event log: pin evolution and forget form one causal parent chain" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/chain.db"
+        event_clock(1000)
+        let first = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Ship v1.", .None))?
+        event_clock(2000)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Ship v1.", .Some(true)))?
+        event_clock(3000)
+        let second = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Ship v2.", .None))?
+        event_clock(4000)
+        let forgotten = store_forget(db_path, event_scope(), "deploy")?
+        assert forgotten is .Some(_)
+
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let lines = event_lines(db_path, machine)?
+        assert lines.len() == 4
+        let ids: Vec<str> = []
+        for i in 0..lines.len() {
+            let event = std.json.Value.parse(lines[i])?
+            assert event.get("seq")?.as_u64() == .Some(i + 1)
+            ids.push(event.get("id")?.as_str() ?? "")
+        }
+        let ops: Vec<str> = ["remember", "pin", "remember", "forget"]
+        for i in 0..ops.len() {
+            let event = std.json.Value.parse(lines[i])?
+            assert event.get("op")?.as_str() == .Some(ops[i].clone())
+            if i == 0 {
+                assert event.get("parents")?.len() == 0
+            } else {
+                let parents = event.get("parents")?
+                assert parents.len() == 1
+                assert parents.at(0)?.as_str() == .Some(ids[i - 1].clone())
+            }
+        }
+
+        let pin_event = std.json.Value.parse(lines[1])?
+        assert pin_event.get("memory")?.as_str() == .Some(first.id.clone())
+        assert pin_event.get("supersedes")?.is_null() == true
+        assert pin_event.get("pinned")?.as_bool() == .Some(true)
+        let evolution = std.json.Value.parse(lines[2])?
+        assert evolution.get("memory")?.as_str() == .Some(second.id.clone())
+        assert evolution.get("supersedes")?.as_str() == .Some(first.id.clone())
+        assert evolution.get("pinned")?.as_bool() == .Some(true)
+        let tombstone = std.json.Value.parse(lines[3])?
+        assert tombstone.get("memory")?.as_str() == .Some(second.id.clone())
+        assert tombstone.get("note")?.as_str() == .Some("Ship v2.")
+        assert tombstone.get("supersedes")?.is_null() == true
+        assert event_meta(db_path, "last_seq")? == "4"
+        assert event_pending_rows(db_path)? == 0
+    }
+}
+
+test "store event log: unchanged retries and no-op pin or forget append nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/noop.db"
+        event_clock(1000)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Same note.", .None))?
+        event_clock(2000)
+        let retry = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Same note.", .None))?
+        assert retry.unchanged
+        event_clock(3000)
+        let pin = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Same note.", .Some(true)))?
+        assert !pin.unchanged
+        event_clock(4000)
+        let pin_again = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Same note.", .Some(true)))?
+        assert pin_again.unchanged
+        event_clock(5000)
+        let first_forget = store_forget(db_path, event_scope(), "deploy")?
+        assert first_forget is .Some(_)
+        event_clock(6000)
+        let second_forget = store_forget(db_path, event_scope(), "deploy")?
+        assert second_forget is .Some(f) && f.unchanged
+
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        assert event_lines(db_path, machine)?.len() == 3
+        assert event_meta(db_path, "last_seq")? == "3"
+        assert event_pending_rows(db_path)? == 0
+    }
+}
+
+test "store event log: topicless notes keep independent parent groups" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/topicless.db"
+        event_clock(1000)
+        let a1 = store_remember(db_path, event_scope(), event_req(.None, "Note A", .None))?
+        event_clock(2000)
+        let _ = store_remember(db_path, event_scope(), event_req(.None, "Note B", .None))?
+        event_clock(3000)
+        let _ = store_remember(db_path, event_scope(), event_req(.None, "Note A", .Some(true)))?
+        event_clock(4000)
+        let _ = store_forget(db_path, event_scope(), a1.id)?
+        event_clock(5000)
+        let a2 = store_remember(db_path, event_scope(), event_req(.None, "Note A", .None))?
+
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let lines = event_lines(db_path, machine)?
+        assert lines.len() == 5
+        let ids: Vec<str> = []
+        for i in 0..lines.len() {
+            ids.push(std.json.Value.parse(lines[i])?.get("id")?.as_str() ?? "")
+        }
+        assert std.json.Value.parse(lines[0])?.get("parents")?.len() == 0
+        assert std.json.Value.parse(lines[1])?.get("parents")?.len() == 0
+        assert std.json.Value.parse(lines[2])?.get("parents")?.at(0)?.as_str() == .Some(ids[0].clone())
+        assert std.json.Value.parse(lines[3])?.get("parents")?.at(0)?.as_str() == .Some(ids[2].clone())
+        let resurrect = std.json.Value.parse(lines[4])?
+        assert resurrect.get("parents")?.at(0)?.as_str() == .Some(ids[3].clone())
+        assert resurrect.get("memory")?.as_str() == .Some(a2.id.clone())
+        assert resurrect.get("supersedes")?.is_null() == true
+        assert a2.id != a1.id
+    }
+}
+
+test "store event log: recall and failed mutations append no event" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/rollback.db"
+        event_clock(1000)
+        let saved = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Keep me.", .None))?
+        let _ = store_recall(db_path, event_scope(), "Keep", .All, 8)?
+        let _ = store_history(db_path, event_scope(), saved.id)?
+        let missing = store_forget(db_path, event_scope(), "missing-topic")?
+        assert missing is .None
+
+        let db = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DROP TABLE pending_event")?
+        event_clock(2000)
+        let failed = try store_remember(db_path, event_scope(), event_req(.Some("other"), "Roll me back.", .None))
+        assert failed.is_err()
+
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        assert event_lines(db_path, machine)?.len() == 1
+        let check = bsqlite.Database.open(db_path)?
+        defer bsqlite.Database.close(move check)
+        let rows = check.query("SELECT COUNT(*) FROM memories WHERE topic = 'other'")?
+        assert st_cell_i64(rows, 0, 0) == 0
+    }
+}
+
+test "store event log: JSON escaping preserves one physical line per event" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/escaping.db"
+        let note = "First \"quoted\" line\nSecond line\\with slash"
+        event_clock(1000)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("escape"), note, .None))?
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let raw = std.sys.Fs.read_text("/db/events/${machine}/1970-01.jsonl")?
+        assert raw.ends_with("}\n")
+        assert !raw.ends_with("}\n\n")
+        let lines = event_lines(db_path, machine)?
+        assert lines.len() == 1
+        assert std.json.Value.parse(lines[0])?.get("note")?.as_str() == .Some(note)
+    }
+}

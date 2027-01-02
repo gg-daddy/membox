@@ -319,7 +319,7 @@ priv fn run_forget_cmd(
     db_opt: Option<str>,
     cwd: str,
     cmd: TargetCommand,
-) -> Result<Option<ForgetResult>, CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+) -> Result<Option<ForgetResult>, CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let ws = match resolve_workspace(db_opt, cwd) {
         .Ok(w) => w,
         .Err(e) => return .Err(e),
