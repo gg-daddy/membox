@@ -2,8 +2,7 @@
   "name": "membox",
   "user": "ubuntu",
   "build": {
-    "dockerfile": "Dockerfile",
-    "context": "."
+    "dockerfile": "Dockerfile"
   },
   "install": "blood --version && just --version && python3 --version && git --version && gh --version && rg --version && test -f /home/ubuntu/.cursor/skills/blood/SKILL.md && test -f /home/ubuntu/.config/opencode/skills/blood/SKILL.md && test -f /home/ubuntu/.cursor/skills/tdd/SKILL.md"
 }
