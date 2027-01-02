@@ -505,6 +505,107 @@ def verify_concurrent_writers_stress(bin_path: Path, base_dir: Path) -> dict[str
     }
 
 
+def verify_cross_db_event_sequence(bin_path: Path, base_dir: Path) -> dict[str, Any]:
+    """Two DB files in one data directory must share event IDs and outbox recovery."""
+    root = base_dir / "cross_db_events"
+    repo = root / "repo"
+    home = root / "home"
+    store = root / "store"
+    repo.mkdir(parents=True)
+    home.mkdir(parents=True)
+    seed_fake_git_repo(repo, "cross-db-demo")
+    db_paths = [store / "a.db", store / "b.db"]
+    env = sterile_env(home)
+    writers = 8
+    per_writer = 25
+    barrier = threading.Barrier(writers)
+
+    def worker(w: int) -> tuple[int, bytes]:
+        db_path = db_paths[w // 4]
+        barrier.wait(timeout=15.0)
+        for step in range(per_writer):
+            cp = run_membox(
+                bin_path,
+                [
+                    "remember",
+                    f"cross db note {w}-{step}",
+                    "--agent",
+                    f"cross-agent-{w}",
+                    "--db",
+                    str(db_path),
+                ],
+                cwd=repo,
+                env=env,
+                timeout=60.0,
+            )
+            if cp.returncode != 0:
+                return (cp.returncode, cp.stderr)
+        return (0, b"")
+
+    with ThreadPoolExecutor(max_workers=writers) as pool:
+        results = list(pool.map(worker, range(writers)))
+    failures = [item for item in results if item[0] != 0]
+    check(not failures, f"cross-db writer failures: {failures[:3]}")
+
+    machine_id = (store / "machine-id").read_text(encoding="utf-8")
+    event_dir = store / "events" / machine_id
+    physical_events: list[dict[str, Any]] = []
+    per_file_sequences: list[list[int]] = []
+    for event_file in sorted(event_dir.glob("*.jsonl")):
+        raw = event_file.read_bytes()
+        check(raw.endswith(b"\n"), f"{event_file} missing final newline")
+        file_sequences: list[int] = []
+        for line in raw.splitlines():
+            event = json.loads(line)
+            check(event["machine"] == machine_id, "cross-db event has another machine ID")
+            file_sequences.append(event["seq"])
+            physical_events.append(event)
+        check(
+            file_sequences == sorted(file_sequences),
+            f"physical event order regressed in {event_file}: {file_sequences}",
+        )
+        per_file_sequences.append(file_sequences)
+
+    total = writers * per_writer
+    check(len(physical_events) == total, f"cross-db events {len(physical_events)} != {total}")
+    seqs = [event["seq"] for event in physical_events]
+    check(seqs == sorted(seqs), f"physical JSONL sequence order regressed: {seqs}")
+    check(
+        sorted(seqs) == list(range(1, total + 1)),
+        f"cross-db sequences are not unique contiguous 1..{total}",
+    )
+    check(
+        len({event["id"] for event in physical_events}) == total,
+        "cross-db duplicate event IDs",
+    )
+
+    max_last_seq = 0
+    for db_path in db_paths:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            active = conn.execute(
+                "SELECT count(*) FROM memories WHERE status = 'active';"
+            ).fetchone()[0]
+            pending = conn.execute("SELECT count(*) FROM pending_event;").fetchone()[0]
+            last_seq = int(
+                conn.execute(
+                    "SELECT value FROM meta WHERE key = 'last_seq';"
+                ).fetchone()[0]
+            )
+            pending_count = int(
+                conn.execute(
+                    "SELECT value FROM meta WHERE key = 'pending_count';"
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
+        check(active == 4 * per_writer, f"{db_path} active rows {active}")
+        check(pending == 0 and pending_count == 0, f"{db_path} outbox not drained")
+        max_last_seq = max(max_last_seq, last_seq)
+    check(max_last_seq == total, f"max DB last_seq {max_last_seq} != {total}")
+    return {"db_files": len(db_paths), "events": len(physical_events), "sequences": seqs[:3] + ["...", seqs[-1]]}
+
+
 def verify_wal_busy_contention(bin_path: Path, base_dir: Path) -> dict[str, Any]:
     bdir = base_dir / "busy_contention"
     repo = bdir / "repo"
@@ -1537,28 +1638,35 @@ def main() -> int:
         bin_path = resolve_binary(args.bin_path, repo_root, tmp_root / "build")
 
         print(
-            "[1/4] Concurrent first-run initialization stress (5 rounds x 8 procs)...",
+            "[1/5] Concurrent first-run initialization stress (5 rounds x 8 procs)...",
             flush=True,
         )
         init_stats = verify_concurrent_first_run_init(bin_path, tmp_root)
         print(f"      PASS: {init_stats}", flush=True)
 
         print(
-            "[2/4] 8 writers x 100 remember concurrency stress (PRD 14.2 Case A)...",
+            "[2/5] 8 writers x 100 remember concurrency stress (PRD 14.2 Case A)...",
             flush=True,
         )
         writer_stats = verify_concurrent_writers_stress(bin_path, tmp_root)
         print(f"      PASS: {writer_stats}", flush=True)
 
         print(
-            "[3/4] External WAL write-lock contention & retry/abort (Case B)...",
+            "[3/5] Cross-DB shared event sequence stress...",
+            flush=True,
+        )
+        cross_db_stats = verify_cross_db_event_sequence(bin_path, tmp_root)
+        print(f"      PASS: {cross_db_stats}", flush=True)
+
+        print(
+            "[4/5] External WAL write-lock contention & retry/abort (Case B)...",
             flush=True,
         )
         busy_stats = verify_wal_busy_contention(bin_path, tmp_root)
         print(f"      PASS: {busy_stats}", flush=True)
 
         print(
-            "[4/4] Binary-level E2E user contract flows (10 scenarios)...", flush=True
+            "[5/5] Binary-level E2E user contract flows (10 scenarios)...", flush=True
         )
         e2e_stats = verify_binary_e2e_flows(bin_path, tmp_root)
         print(f"      PASS: {e2e_stats}", flush=True)
@@ -1567,6 +1675,7 @@ def main() -> int:
             "ok": True,
             "init_stress": init_stats,
             "writers_8x100": writer_stats,
+            "cross_db_events": cross_db_stats,
             "wal_busy_contention": busy_stats,
             "e2e_flows": e2e_stats,
         }

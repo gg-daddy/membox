@@ -324,7 +324,11 @@ priv fn run_forget_cmd(
         .Ok(w) => w,
         .Err(e) => return .Err(e),
     }
-    match try store_forget(ws.db_path, ws.info, cmd.target) {
+    let agent = match resolve_source_agent(.None) {
+        .Ok(a) => a,
+        .Err(_) => "unknown",
+    }
+    match try store_forget_with_agent(ws.db_path, ws.info, cmd.target, agent) {
         .Ok(v) => .Ok(v),
         .Err(e) => .Err(.Store(e)),
     }

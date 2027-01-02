@@ -33,6 +33,7 @@ priv fn store_error_text(e: StoreError) -> str {
 priv fn store_event_map_error(e: EventError) -> StoreError {
     match e {
         EventError.InvalidMachineId => StoreError.EventLog("invalid machine-id"),
+        EventError.TempCollision => StoreError.EventLog("cannot initialize machine id"),
         EventError.Random(_) => StoreError.EventLog("cannot generate machine id"),
         EventError.Io(_) => StoreError.EventLog("cannot initialize machine id"),
         EventError.AppendFailed => StoreError.EventLog("event log append failed; recoverable on next open"),
@@ -530,6 +531,16 @@ priv fn open_for_write(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sy
     }
 }
 
+priv fn store_event_recover_all(path: str) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let machine = match try store_event_machine_id_existing(path) {
+            .Ok(v) => v,
+            .Err(e) => fail store_event_map_error(e),
+        }
+        store_event_flush_all_pending(path, machine)?
+    }
+}
+
 priv fn open_store_read(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     store_prepare(path)?
     let db = match try open_for_read(path) {
@@ -547,22 +558,9 @@ priv fn open_store_read(path: str) -> bsqlite.Database needs { std.sys.Fs, std.s
         return db
     }
     bsqlite.Database.close(move db)
-    let machine = match try store_event_machine_id_existing(path) {
-        .Ok(v) => v,
-        .Err(e) => fail store_event_map_error(e),
-    }
-    let writer = match try open_for_write(path) {
-        .Ok(v) => v,
-        .Err(e) => fail StoreError.Sqlite(e),
-    }
-    match try store_event_flush_pending(mut writer, path, machine) {
-        .Ok(_) => (),
-        .Err(e) => {
-            bsqlite.Database.close(move writer)
-            fail store_event_map_error(e)
-        },
-    }
-    bsqlite.Database.close(move writer)
+    let _ = store_event_with_writer_lock(path) {
+        store_event_recover_all(path)
+    }?
     match try open_ro_retry(path, 0) {
         .Ok(v) => {
             v.set_busy_timeout(std.time.millis(5000))
@@ -586,20 +584,15 @@ priv fn open_store_write(path: str) -> bsqlite.Database needs { std.sys.Fs, std.
         },
     }
     if pending > 0 {
-        let machine = match try store_event_machine_id_existing(path) {
+        bsqlite.Database.close(move db)
+        let _ = store_event_with_writer_lock(path) {
+            store_event_recover_all(path)
+        }?
+        let reopened = match try open_for_write(path) {
             .Ok(v) => v,
-            .Err(e) => {
-                bsqlite.Database.close(move db)
-                fail store_event_map_error(e)
-            },
+            .Err(e) => fail StoreError.Sqlite(e),
         }
-        match try store_event_flush_pending(mut db, path, machine) {
-            .Ok(_) => (),
-            .Err(e) => {
-                bsqlite.Database.close(move db)
-                fail store_event_map_error(e)
-            },
-        }
+        return reopened
     }
     db
 }
@@ -1403,35 +1396,53 @@ priv fn store_remember_tx(
 
 /// Remembers or evolves a memory inside a write transaction, allocating a
 /// collision-checked `mb_` ID and retrying Busy up to 5 times.
+priv fn store_remember_attempt(
+    db_path: str,
+    info: ScopeInfo,
+    input: RememberInput,
+    machine: str,
+) -> Result<RememberResult, StoreError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        store_event_flush_all_pending(db_path, machine)?
+        store_prepare(db_path)?
+        let db = match try open_for_write(db_path) {
+            .Ok(v) => v,
+            .Err(e) => fail StoreError.Sqlite(e),
+        }
+        defer bsqlite.Database.close(move db)
+        let id = unique_memory_id(mut db)?
+        let now_ms = store_now_ms()
+        let res = try with_immediate_tx_retry(mut db) { tx =>
+            try {
+                let (out, mutation) = store_remember_tx(mut tx, id, info, input, now_ms)?
+                store_event_stage_tx(mut tx, db_path, machine, mutation, now_ms)?
+                out
+            }
+        }
+        match move res {
+            .Ok(out) => {
+                match try store_event_flush_pending(mut db, db_path, machine, false) {
+                    .Ok(_) => out,
+                    .Err(e) => fail store_event_map_error(e),
+                }
+            }
+            .Err(e) => fail StoreError.Sqlite(e),
+        }
+    }
+}
+
 priv fn store_remember(
     db_path: str,
     info: ScopeInfo,
     input: RememberInput,
 ) -> RememberResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
-    let db = open_store_write(db_path)?
-    defer bsqlite.Database.close(move db)
     let machine = match try store_event_machine_id(db_path) {
         .Ok(v) => v,
         .Err(e) => fail store_event_map_error(e),
     }
-    let id = unique_memory_id(mut db)?
-    let now_ms = store_now_ms()
-    let res = try with_immediate_tx_retry(mut db) { tx =>
-        try {
-            let (out, mutation) = store_remember_tx(mut tx, id, info, input, now_ms)?
-            store_event_stage_tx(mut tx, db_path, machine, mutation, now_ms)?
-            out
-        }
-    }
-    match move res {
-        .Ok(out) => {
-            match try store_event_flush_pending(mut db, db_path, machine) {
-                .Ok(_) => out,
-                .Err(e) => fail store_event_map_error(e),
-            }
-        }
-        .Err(e) => fail StoreError.Sqlite(e),
-    }
+    store_event_with_writer_lock(db_path) {
+        store_remember_attempt(db_path, info, input, machine)
+    }?
 }
 
 // ---------------------------------------------------------------------------
@@ -1577,40 +1588,69 @@ priv fn resolve_target(
 /// Soft-deletes a resolved active memory and removes its FTS row inside one
 /// atomic immediate write transaction; repeat forget on a forgotten memory
 /// returns `unchanged: true`; terminal superseded rows cannot be forgotten.
+priv fn store_forget_attempt(
+    db_path: str,
+    info: ScopeInfo,
+    target: str,
+    caller_agent: str,
+    machine: str,
+) -> Result<Option<ForgetResult>, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        store_event_flush_all_pending(db_path, machine)?
+        store_prepare(db_path)?
+        let db = match try open_for_write(db_path) {
+            .Ok(v) => v,
+            .Err(e) => fail StoreError.Sqlite(e),
+        }
+        defer bsqlite.Database.close(move db)
+        let now_ms = store_now_ms()
+        let res = try with_immediate_tx_retry<Option<ForgetResult>>(mut db) { tx =>
+            try {
+                let (out, mutation) = store_forget_tx(mut tx, info, target, caller_agent, now_ms)?
+                store_event_stage_tx(mut tx, db_path, machine, mutation, now_ms)?
+                out
+            }
+        }
+        match move res {
+            .Ok(out) => {
+                match try store_event_flush_pending(mut db, db_path, machine, false) {
+                    .Ok(_) => out,
+                    .Err(e) => fail store_event_map_error(e),
+                }
+            }
+            .Err(e) => fail StoreError.Sqlite(e),
+        }
+    }
+}
+
+priv fn store_forget_with_agent(
+    db_path: str,
+    info: ScopeInfo,
+    target: str,
+    caller_agent: str,
+) -> Option<ForgetResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let machine = match try store_event_machine_id(db_path) {
+        .Ok(v) => v,
+        .Err(e) => fail store_event_map_error(e),
+    }
+    store_event_with_writer_lock(db_path) {
+        store_forget_attempt(db_path, info, target, caller_agent, machine)
+    }?
+}
+
 priv fn store_forget(
     db_path: str,
     info: ScopeInfo,
     target: str,
 ) -> Option<ForgetResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
-    let db = open_store_write(db_path)?
-    defer bsqlite.Database.close(move db)
-    let machine = match try store_event_machine_id(db_path) {
-        .Ok(v) => v,
-        .Err(e) => fail store_event_map_error(e),
-    }
-    let now_ms = store_now_ms()
-    let res = try with_immediate_tx_retry<Option<ForgetResult>>(mut db) { tx =>
-        try {
-            let (out, mutation) = store_forget_tx(mut tx, info, target, now_ms)?
-            store_event_stage_tx(mut tx, db_path, machine, mutation, now_ms)?
-            out
-        }
-    }
-    match move res {
-        .Ok(out) => {
-            match try store_event_flush_pending(mut db, db_path, machine) {
-                .Ok(_) => out,
-                .Err(e) => fail store_event_map_error(e),
-            }
-        }
-        .Err(e) => fail StoreError.Sqlite(e),
-    }
+    store_forget_with_agent(db_path, info, target, "")?
 }
 
 priv fn store_forget_tx(
     mut tx: bsqlite.Database,
     info: ScopeInfo,
     target: str,
+    caller_agent: str,
     now_ms: i64,
 ) -> (Option<ForgetResult>, Option<StoreEventMutation>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let repo_label = effective_repo_label(mut tx, info)
@@ -1638,6 +1678,7 @@ priv fn store_forget_tx(
             )?
             delete_fts(mut tx, row.rowid)?
             let event_label = if row.scope == info.scope { repo_label } else { row.scope_label.clone() }
+            let event_agent = if caller_agent.len() == 0 { row.source_agent.clone() } else { caller_agent }
             let mutation = StoreEventMutation {
                 op: "forget",
                 scope: row.scope.clone(),
@@ -1648,7 +1689,7 @@ priv fn store_forget_tx(
                 pinned: row.pinned,
                 recall_count: row.recall_count,
                 supersedes: .None,
-                agent: row.source_agent.clone(),
+                agent: event_agent,
             }
             (
                 .Some(ForgetResult {

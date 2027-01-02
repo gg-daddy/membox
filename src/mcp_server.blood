@@ -241,12 +241,16 @@ priv fn mcp_handle_recall(raw_args: str, ws: Workspace) -> mcp.Tool.Result needs
     mcp_ok_result(move text, js)
 }
 
-priv fn mcp_handle_forget(raw_args: str, ws: Workspace) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mcp_handle_forget(raw_args: str, ws: Workspace) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let cmd = match decode_mcp_forget_cmd(raw_args) {
         .Ok(c) => c,
         .Err(name) => return mcp_invalid_param(name),
     }
-    let out = match try store_forget(ws.db_path, ws.info, cmd.target) {
+    let agent = match resolve_source_agent(.None) {
+        .Ok(a) => a,
+        .Err(_) => "unknown",
+    }
+    let out = match try store_forget_with_agent(ws.db_path, ws.info, cmd.target, agent) {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return mcp.Tool.Result.error("not found: ${cmd.target}"),
         .Err(e) => return mcp_store_error(e),

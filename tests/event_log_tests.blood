@@ -464,3 +464,137 @@ test "store event recovery: pending event keeps its original month across recove
         assert jan_event.get("note")?.as_str() == .Some("January event.")
     }
 }
+
+priv fn event_run_cli(args: Vec<str>, cwd: str) -> (u8, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = cli_run_in(args, cwd)
+        (code, std.sys.Stdio.Capture.stdout_text()?)
+    }
+}
+
+priv fn event_run_mcp(args: Vec<str>, cwd: str, stdin_lines: Vec<str>) -> (u8, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let feed = ""
+        for i in 0..stdin_lines.len() {
+            feed.push(stdin_lines[i])
+            feed.push("\n")
+        }
+        std.sys.Stdio.Capture.feed_text(feed)
+        let code = mcp_run_in(args, cwd)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines: Vec<str> = []
+        let raw = out.lines()
+        for i in 0..raw.len() {
+            let line = raw.get_cloned(i) ?? ""
+            if line.len() > 0 {
+                lines.push(line)
+            }
+        }
+        (code, lines)
+    }
+}
+
+test "store event recovery: cross-db pending sequence is recovered before another db allocates" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_a = "/shared/a.db"
+        let db_b = "/shared/b.db"
+        std.sys.Fs.make_dir_all("/shared")?
+        std.sys.Fs.write("/shared/events", std.bytes.of_str("block append for A"))?
+        event_clock(1000)
+        let failed = try store_remember(db_a, event_scope(), event_req(.Some("topic-a"), "From database A.", .None))
+        assert failed.is_err()
+        std.sys.Fs.remove("/shared/events")?
+
+        event_clock(2000)
+        let b = store_remember(db_b, event_scope(), event_req(.Some("topic-b"), "From database B.", .None))?
+        assert !b.unchanged
+        event_clock(3000)
+        let a_retry = store_remember(db_a, event_scope(), event_req(.Some("topic-a"), "From database A.", .None))?
+        assert a_retry.unchanged
+
+        let machine = std.sys.Fs.read_text("/shared/machine-id")?
+        let lines = event_lines(db_a, machine)?
+        assert lines.len() == 2
+        let first = std.json.Value.parse(lines[0])?
+        let second = std.json.Value.parse(lines[1])?
+        assert first.get("seq")?.as_u64() == .Some(1)
+        assert first.get("note")?.as_str() == .Some("From database A.")
+        assert second.get("seq")?.as_u64() == .Some(2)
+        assert second.get("note")?.as_str() == .Some("From database B.")
+        assert event_pending_rows(db_a)? == 0
+        assert event_pending_rows(db_b)? == 0
+    }
+}
+
+test "store event machine id: atomic publisher rejects partial temp and never overwrites winner" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let dir = "/atomic-id"
+        std.sys.Fs.make_dir_all(dir)?
+        let partial = "${dir}/.machine-id.partial.tmp"
+        std.sys.Fs.write(partial, std.bytes.of_str("abcd"))?
+        let bad = try store_event_publish_machine_id(dir, partial)
+        assert bad.is_err()
+        assert !std.sys.Fs.exists("${dir}/machine-id")?
+
+        let first_temp = "${dir}/.machine-id.first.tmp"
+        let second_temp = "${dir}/.machine-id.second.tmp"
+        std.sys.Fs.write(first_temp, std.bytes.of_str("1111111111111111"))?
+        std.sys.Fs.write(second_temp, std.bytes.of_str("2222222222222222"))?
+        let winner = store_event_publish_machine_id(dir, first_temp)?
+        let loser = store_event_publish_machine_id(dir, second_temp)?
+        assert winner == "1111111111111111"
+        assert loser == winner
+        assert std.sys.Fs.read_text("${dir}/machine-id")? == winner
+        assert !std.sys.Fs.exists(first_temp)?
+        assert !std.sys.Fs.exists(second_temp)?
+    }
+}
+
+test "store event log: forget events use the current CLI or MCP caller agent" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db_path = "/db/agent-forget.db"
+        let info = detect_scope_at("/work/demo")?
+        std.sys.Env.Test.set("MEMBOX_AGENT", "creator-a")
+        let _ = store_remember(db_path, info, RememberInput {
+            topic: .Some("first"),
+            note: "First memory.",
+            global: false,
+            pin: .None,
+            source_agent: "creator-a",
+        })?
+        let _ = store_remember(db_path, info, RememberInput {
+            topic: .Some("second"),
+            note: "Second memory.",
+            global: false,
+            pin: .None,
+            source_agent: "creator-b",
+        })?
+
+        std.sys.Env.Test.set("MEMBOX_AGENT", "cli-deleter")
+        let (cli_code, _) = event_run_cli(
+            ["forget", "first", "--db", db_path.clone(), "--json"],
+            "/work/demo",
+        )?
+        assert cli_code == 0
+
+        std.sys.Env.Test.set("MEMBOX_AGENT", "mcp-deleter")
+        let (mcp_code, _) = event_run_mcp(
+            ["--db", db_path.clone()],
+            "/work/demo",
+            [
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"forget\",\"arguments\":{\"target\":\"second\"}}}",
+            ],
+        )?
+        assert mcp_code == 0
+
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let lines = event_lines(db_path, machine)?
+        assert lines.len() == 4
+        assert std.json.Value.parse(lines[2])?.get("op")?.as_str() == .Some("forget")
+        assert std.json.Value.parse(lines[2])?.get("agent")?.as_str() == .Some("cli-deleter")
+        assert std.json.Value.parse(lines[3])?.get("op")?.as_str() == .Some("forget")
+        assert std.json.Value.parse(lines[3])?.get("agent")?.as_str() == .Some("mcp-deleter")
+    }
+}
