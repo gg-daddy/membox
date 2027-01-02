@@ -745,7 +745,7 @@ test "store: repeated cold-start brief and remember initialize schema idempotent
         let reader = bsqlite.Database.open(db_path)?
         defer bsqlite.Database.close(move reader)
         let meta = reader.query("SELECT value FROM meta WHERE key = 'schema_version'")?
-        assert (match meta.cell(0, 0) { .Some(v) => v.as_str() ?? "", .None => "" }) == "1"
+        assert (match meta.cell(0, 0) { .Some(v) => v.as_str() ?? "", .None => "" }) == "2"
 
         let r1 = store_remember(db_path, info, t3_req(1, .Some("boot"), "Initialized cleanly.", false, .None))?
         assert !r1.unchanged

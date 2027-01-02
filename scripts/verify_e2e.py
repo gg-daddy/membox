@@ -160,14 +160,27 @@ def verify_concurrent_first_run_init(bin_path: Path, base_dir: Path) -> dict[str
         barrier = threading.Barrier(procs_per_round)
 
         def launch_one(
-            _idx: int,
+            idx: int,
             b: threading.Barrier = barrier,
             rp: Path = repo,
             dp: Path = db_path,
             ev: dict[str, str] = env,
         ) -> tuple[int, str, str]:
             b.wait(timeout=15.0)
-            cp = run_membox(bin_path, ["--db", str(dp)], cwd=rp, env=ev, timeout=30.0)
+            cp = run_membox(
+                bin_path,
+                [
+                    "remember",
+                    f"concurrent first-run note {idx}",
+                    "--topic",
+                    f"init-{idx}",
+                    "--db",
+                    str(dp),
+                ],
+                cwd=rp,
+                env=ev,
+                timeout=30.0,
+            )
             return (
                 cp.returncode,
                 cp.stdout.decode("utf-8", errors="replace"),
@@ -187,6 +200,17 @@ def verify_concurrent_first_run_init(bin_path: Path, base_dir: Path) -> dict[str
             check(m == 0o700, f"round {r} dir {d} mode {oct(m)} != 0o700")
         db_mode = mode_bits(db_path)
         check(db_mode == 0o600, f"round {r} db mode {oct(db_mode)} != 0o600")
+        machine_path = nested_dir / "machine-id"
+        machine_id = machine_path.read_text(encoding="utf-8")
+        check(
+            re.fullmatch(r"[0-9a-f]{16}", machine_id) is not None,
+            f"round {r} invalid machine-id content {machine_id!r}",
+        )
+        machine_mode = mode_bits(machine_path)
+        check(
+            machine_mode == 0o600,
+            f"round {r} machine-id mode {oct(machine_mode)} != 0o600",
+        )
 
         jmode = str(sqlite_scalar(db_path, "PRAGMA journal_mode;")).lower()
         sver = sqlite_scalar(
@@ -194,7 +218,7 @@ def verify_concurrent_first_run_init(bin_path: Path, base_dir: Path) -> dict[str
         )
         integ = sqlite_scalar(db_path, "PRAGMA integrity_check;")
         check(jmode == "wal", f"round {r} journal_mode={jmode}")
-        check(sver == "1", f"round {r} schema_version={sver}")
+        check(sver == "2", f"round {r} schema_version={sver}")
         check(integ == "ok", f"round {r} integrity_check={integ}")
 
     return {"rounds": rounds, "procs_per_round": procs_per_round, "succeeded": total_ok}
@@ -334,6 +358,106 @@ def verify_concurrent_writers_stress(bin_path: Path, base_dir: Path) -> dict[str
     )
     check(integ == "ok", f"integrity_check={integ}")
 
+    machine_id = (wdir / "store" / "machine-id").read_text(encoding="utf-8")
+    check(
+        re.fullmatch(r"[0-9a-f]{16}", machine_id) is not None,
+        f"invalid stress machine-id {machine_id!r}",
+    )
+    event_dir = wdir / "store" / "events" / machine_id
+    check(mode_bits(event_dir) == 0o700, "event machine directory is not 0700")
+    events: list[dict[str, Any]] = []
+    event_files = sorted(event_dir.glob("*.jsonl"))
+    check(event_files, "no JSONL event files after concurrent writes")
+    required_fields = {
+        "v",
+        "id",
+        "machine",
+        "seq",
+        "at",
+        "channel",
+        "op",
+        "scope",
+        "scope_label",
+        "memory",
+        "topic",
+        "note",
+        "pinned",
+        "recall_count",
+        "kind",
+        "why",
+        "sources",
+        "supersedes",
+        "parents",
+        "agent",
+    }
+    for event_file in event_files:
+        check(mode_bits(event_file) == 0o600, f"{event_file} is not 0600")
+        raw = event_file.read_bytes()
+        check(raw.endswith(b"\n"), f"{event_file} has an unterminated final line")
+        for physical_line in raw.splitlines(keepends=True):
+            check(
+                physical_line.endswith(b"\n"),
+                f"{event_file} contains an unterminated/interleaved line",
+            )
+            event = json.loads(physical_line)
+            check(
+                required_fields.issubset(event.keys()),
+                f"event missing required fields: {sorted(required_fields - event.keys())}",
+            )
+            events.append(event)
+
+    check(len(events) == expected_total, f"event count {len(events)} != {expected_total}")
+    events.sort(key=lambda item: item["seq"])
+    check(
+        [event["seq"] for event in events] == list(range(1, expected_total + 1)),
+        "event sequences are not contiguous 1..800",
+    )
+    event_ids = [event["id"] for event in events]
+    check(len(set(event_ids)) == expected_total, "duplicate event IDs found")
+    for event in events:
+        seq = event["seq"]
+        check(event["id"] == f"ev_{machine_id}-{seq}", f"bad event ID at seq {seq}")
+        check(event["machine"] == machine_id, f"bad machine at seq {seq}")
+        check(event["channel"] == "shared", f"bad channel at seq {seq}")
+        check(event["op"] in {"remember", "pin", "forget"}, f"bad op at seq {seq}")
+        check(event["recall_count"] >= 0, f"negative recall_count at seq {seq}")
+        check(event["parents"] == sorted(event["parents"]), f"unsorted parents at seq {seq}")
+
+    # Every group is causally chained in the same order as serialized SQLite mutations.
+    last_by_group: dict[tuple[str, str], str] = {}
+    for event in events:
+        if event["topic"] is None:
+            group = (event["scope"], f"N:{event['note']}")
+        else:
+            group = (event["scope"], f"T:{event['topic']}")
+        expected_parents = [] if group not in last_by_group else [last_by_group[group]]
+        check(
+            event["parents"] == expected_parents,
+            f"bad parents at seq {event['seq']}: {event['parents']} != {expected_parents}",
+        )
+        last_by_group[group] = event["id"]
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        last_seq = conn.execute(
+            "SELECT value FROM meta WHERE key = 'last_seq';"
+        ).fetchone()[0]
+        pending_rows = conn.execute("SELECT count(*) FROM pending_event;").fetchone()[0]
+        pending_count = conn.execute(
+            "SELECT value FROM meta WHERE key = 'pending_count';"
+        ).fetchone()[0]
+        applied = conn.execute(
+            "SELECT value FROM meta WHERE key = ?;", (f"applied:{machine_id}",)
+        ).fetchone()[0]
+        indexed_events = conn.execute("SELECT count(*) FROM event_index;").fetchone()[0]
+    finally:
+        conn.close()
+    check(last_seq == str(expected_total), f"last_seq={last_seq}")
+    check(pending_rows == 0, f"pending_event rows={pending_rows}")
+    check(pending_count == "0", f"pending_count={pending_count}")
+    check(applied == str(expected_total), f"applied marker={applied}")
+    check(indexed_events == expected_total, f"event_index rows={indexed_events}")
+
     # Verify linear, acyclic, complete history chains via `membox history <topic> --json`.
     for topic, want_len in expected_topics:
         cp = run_membox(
@@ -376,8 +500,110 @@ def verify_concurrent_writers_stress(bin_path: Path, base_dir: Path) -> dict[str
         "succeeded_writes": expected_total,
         "active_rows": active_rows,
         "fts_rows": fts_rows,
+        "events_verified": len(events),
         "elapsed_s": round(elapsed_s, 3),
     }
+
+
+def verify_cross_db_event_sequence(bin_path: Path, base_dir: Path) -> dict[str, Any]:
+    """Two DB files in one data directory must share event IDs and outbox recovery."""
+    root = base_dir / "cross_db_events"
+    repo = root / "repo"
+    home = root / "home"
+    store = root / "store"
+    repo.mkdir(parents=True)
+    home.mkdir(parents=True)
+    seed_fake_git_repo(repo, "cross-db-demo")
+    db_paths = [store / "a.db", store / "b.db"]
+    env = sterile_env(home)
+    writers = 8
+    per_writer = 25
+    barrier = threading.Barrier(writers)
+
+    def worker(w: int) -> tuple[int, bytes]:
+        db_path = db_paths[w // 4]
+        barrier.wait(timeout=15.0)
+        for step in range(per_writer):
+            cp = run_membox(
+                bin_path,
+                [
+                    "remember",
+                    f"cross db note {w}-{step}",
+                    "--agent",
+                    f"cross-agent-{w}",
+                    "--db",
+                    str(db_path),
+                ],
+                cwd=repo,
+                env=env,
+                timeout=60.0,
+            )
+            if cp.returncode != 0:
+                return (cp.returncode, cp.stderr)
+        return (0, b"")
+
+    with ThreadPoolExecutor(max_workers=writers) as pool:
+        results = list(pool.map(worker, range(writers)))
+    failures = [item for item in results if item[0] != 0]
+    check(not failures, f"cross-db writer failures: {failures[:3]}")
+
+    machine_id = (store / "machine-id").read_text(encoding="utf-8")
+    event_dir = store / "events" / machine_id
+    physical_events: list[dict[str, Any]] = []
+    per_file_sequences: list[list[int]] = []
+    for event_file in sorted(event_dir.glob("*.jsonl")):
+        raw = event_file.read_bytes()
+        check(raw.endswith(b"\n"), f"{event_file} missing final newline")
+        file_sequences: list[int] = []
+        for line in raw.splitlines():
+            event = json.loads(line)
+            check(event["machine"] == machine_id, "cross-db event has another machine ID")
+            file_sequences.append(event["seq"])
+            physical_events.append(event)
+        check(
+            file_sequences == sorted(file_sequences),
+            f"physical event order regressed in {event_file}: {file_sequences}",
+        )
+        per_file_sequences.append(file_sequences)
+
+    total = writers * per_writer
+    check(len(physical_events) == total, f"cross-db events {len(physical_events)} != {total}")
+    seqs = [event["seq"] for event in physical_events]
+    check(seqs == sorted(seqs), f"physical JSONL sequence order regressed: {seqs}")
+    check(
+        sorted(seqs) == list(range(1, total + 1)),
+        f"cross-db sequences are not unique contiguous 1..{total}",
+    )
+    check(
+        len({event["id"] for event in physical_events}) == total,
+        "cross-db duplicate event IDs",
+    )
+
+    max_last_seq = 0
+    for db_path in db_paths:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            active = conn.execute(
+                "SELECT count(*) FROM memories WHERE status = 'active';"
+            ).fetchone()[0]
+            pending = conn.execute("SELECT count(*) FROM pending_event;").fetchone()[0]
+            last_seq = int(
+                conn.execute(
+                    "SELECT value FROM meta WHERE key = 'last_seq';"
+                ).fetchone()[0]
+            )
+            pending_count = int(
+                conn.execute(
+                    "SELECT value FROM meta WHERE key = 'pending_count';"
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
+        check(active == 4 * per_writer, f"{db_path} active rows {active}")
+        check(pending == 0 and pending_count == 0, f"{db_path} outbox not drained")
+        max_last_seq = max(max_last_seq, last_seq)
+    check(max_last_seq == total, f"max DB last_seq {max_last_seq} != {total}")
+    return {"db_files": len(db_paths), "events": len(physical_events), "sequences": seqs[:3] + ["...", seqs[-1]]}
 
 
 def verify_wal_busy_contention(bin_path: Path, base_dir: Path) -> dict[str, Any]:
@@ -1412,28 +1638,35 @@ def main() -> int:
         bin_path = resolve_binary(args.bin_path, repo_root, tmp_root / "build")
 
         print(
-            "[1/4] Concurrent first-run initialization stress (5 rounds x 8 procs)...",
+            "[1/5] Concurrent first-run initialization stress (5 rounds x 8 procs)...",
             flush=True,
         )
         init_stats = verify_concurrent_first_run_init(bin_path, tmp_root)
         print(f"      PASS: {init_stats}", flush=True)
 
         print(
-            "[2/4] 8 writers x 100 remember concurrency stress (PRD 14.2 Case A)...",
+            "[2/5] 8 writers x 100 remember concurrency stress (PRD 14.2 Case A)...",
             flush=True,
         )
         writer_stats = verify_concurrent_writers_stress(bin_path, tmp_root)
         print(f"      PASS: {writer_stats}", flush=True)
 
         print(
-            "[3/4] External WAL write-lock contention & retry/abort (Case B)...",
+            "[3/5] Cross-DB shared event sequence stress...",
+            flush=True,
+        )
+        cross_db_stats = verify_cross_db_event_sequence(bin_path, tmp_root)
+        print(f"      PASS: {cross_db_stats}", flush=True)
+
+        print(
+            "[4/5] External WAL write-lock contention & retry/abort (Case B)...",
             flush=True,
         )
         busy_stats = verify_wal_busy_contention(bin_path, tmp_root)
         print(f"      PASS: {busy_stats}", flush=True)
 
         print(
-            "[4/4] Binary-level E2E user contract flows (10 scenarios)...", flush=True
+            "[5/5] Binary-level E2E user contract flows (10 scenarios)...", flush=True
         )
         e2e_stats = verify_binary_e2e_flows(bin_path, tmp_root)
         print(f"      PASS: {e2e_stats}", flush=True)
@@ -1442,6 +1675,7 @@ def main() -> int:
             "ok": True,
             "init_stress": init_stats,
             "writers_8x100": writer_stats,
+            "cross_db_events": cross_db_stats,
             "wal_busy_contention": busy_stats,
             "e2e_flows": e2e_stats,
         }

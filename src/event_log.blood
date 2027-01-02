@@ -1,0 +1,1207 @@
+namespace membox
+
+// Per-machine identity and append-only event storage (v0.2 D1/D7/D9).
+// All filesystem effects use pure std.sys.Fs; no C FFI or host-specific calls.
+
+priv enum EventError {
+    InvalidMachineId,
+    Random(std.os.Errno),
+    Io(std.sys.IoError),
+    Sqlite(bsqlite.Error),
+    AppendFailed,
+    Corrupt,
+    TempCollision,
+}
+
+priv fn store_event_validate_machine_id_text(raw: str) -> str fails { EventError } {
+    let content = if raw.ends_with("\n") {
+        raw[0..raw.len() - 1].clone()
+    } else {
+        raw
+    }
+    if content.len() != 16 {
+        fail EventError.InvalidMachineId
+    }
+    for i in 0..content.len() {
+        let b = content.byte(i)
+        let digit = b >= '0' && b <= '9'
+        let lower_hex = b >= 'a' && b <= 'f'
+        if !digit && !lower_hex {
+            fail EventError.InvalidMachineId
+        }
+    }
+    content
+}
+
+priv fn store_event_read_machine_id(data_dir: str) -> str needs { std.sys.Fs } fails { EventError } {
+    let path = std.path.join(data_dir, "machine-id")
+    let read_res: Option<str> = try std.sys.Fs.read_text(path)
+    let raw = match read_res {
+        .Some(text) => text,
+        .None => fail EventError.InvalidMachineId,
+    }
+    store_event_validate_machine_id_text(raw)?
+}
+
+/// Reads and validates an existing machine ID without creating directories or files.
+priv fn store_event_machine_id_existing(db_path: str) -> str needs { std.sys.Fs } fails { EventError } {
+    store_event_read_machine_id(dirname_resolved(db_path))?
+}
+
+priv fn store_event_remove_temp(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn store_event_write_temp(data_dir: str, content: str) -> str needs { std.sys.Fs, std.sys.Random } fails { EventError } {
+    for _ in 0..64 {
+        let tag_res = try std.sys.Random.bytes(8)
+        let tag = match tag_res {
+            .Ok(bytes) => std.enc.hex_str(bytes.view_of()),
+            .Err(e) => fail EventError.Random(e),
+        }
+        let temp_path = "${data_dir}/.machine-id.${tag}.tmp"
+        let open_res = try std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(temp_path),
+            std.sys.OpenHow.ReadWriteCreateNew,
+            0o600,
+        )
+        let fd = match open_res {
+            .Ok(file) => file,
+            .Err(e) => {
+                if e.kind is .Exists {
+                    continue
+                }
+                fail EventError.Io(e)
+            }
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        errdefer store_event_remove_temp(temp_path)
+        let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(content))
+        match write_res {
+            .Ok(_) => (),
+            .Err(e) => fail EventError.Io(e),
+        }
+        let sync_res = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+        match sync_res {
+            .Ok(_) => (),
+            .Err(e) => fail EventError.Io(e),
+        }
+        return temp_path
+    }
+    fail EventError.TempCollision
+}
+
+/// Publishes a complete temp ID with no-overwrite semantics, or reads the atomic winner.
+priv fn store_event_publish_machine_id(data_dir: str, temp_path: str) -> str needs { std.sys.Fs } fails { EventError } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(temp_path)
+    let raw = match raw_opt {
+        .Some(text) => text,
+        .None => {
+            store_event_remove_temp(temp_path)
+            fail EventError.InvalidMachineId
+        },
+    }
+    let _ = store_event_validate_machine_id_text(raw)?
+    let final_path = std.path.join(data_dir, "machine-id")
+    let copy_res = try std.sys.Fs.copy_file_with(
+        temp_path,
+        final_path,
+        std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve },
+    )
+    match copy_res {
+        .Ok(_) => store_event_remove_temp(temp_path),
+        .Err(e) => {
+            store_event_remove_temp(temp_path)
+            if !(e.kind is .Exists) {
+                fail EventError.Io(e)
+            }
+        },
+    }
+    store_event_read_machine_id(data_dir)?
+}
+
+priv fn store_event_machine_id_locked(db_path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { EventError } {
+    let data_dir = dirname_resolved(db_path)
+    let path = std.path.join(data_dir, "machine-id")
+    let exists_res = try std.sys.Fs.exists(path)
+    match exists_res {
+        .Ok(exists) => {
+            if exists {
+                return store_event_machine_id_existing(db_path)?
+            }
+        }
+        .Err(e) => fail EventError.Io(e),
+    }
+
+    let random_res = try std.sys.Random.bytes(8)
+    let raw = match random_res {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail EventError.Random(e),
+    }
+    let id = std.enc.hex_str(raw.view_of())
+    let temp_path = store_event_write_temp(data_dir, id)?
+    store_event_publish_machine_id(data_dir, temp_path)?
+}
+
+/// Returns the stable machine ID for the database's data directory, creating it once.
+priv fn store_event_machine_id(db_path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { EventError } {
+    let data_dir = dirname_resolved(db_path)
+    let prep_res = try ensure_private_dir(data_dir)
+    match prep_res {
+        .Ok(_) => (),
+        .Err(e) => fail EventError.Io(e),
+    }
+
+    let lock_path = std.path.join(data_dir, "machine-id.lock")
+    let lock_file_res = try ensure_private_file(lock_path)
+    match lock_file_res {
+        .Ok(_) => (),
+        .Err(_) => return store_event_machine_id_locked(db_path)?,
+    }
+    let locked_res = try std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive) {
+        try store_event_machine_id_locked(db_path)
+    }
+    match locked_res {
+        .Ok(inner) => match inner {
+            .Ok(id) => id,
+            .Err(ev) => fail ev,
+        },
+        .Err(_) => store_event_machine_id_locked(db_path)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event payloads, per-group heads, transactional outbox, and JSONL flushing
+// ---------------------------------------------------------------------------
+
+priv struct StoreEventMutation {
+    pub op: str
+    pub scope: str
+    pub scope_label: str
+    pub memory: str
+    pub topic: Option<str>
+    pub note: str
+    pub pinned: bool
+    pub recall_count: i64
+    pub supersedes: Option<str>
+    pub agent: str
+}
+
+priv fn store_event_heads_key(mutation: StoreEventMutation) -> str {
+    let scope_hex = std.enc.hex_str(std.bytes.of_str(mutation.scope).view_of())
+    match mutation.topic {
+        .Some(topic) => {
+            let topic_hex = std.enc.hex_str(std.bytes.of_str(topic).view_of())
+            "heads:${scope_hex}:T${topic_hex}"
+        }
+        .None => {
+            let note_hex = std.enc.hex_str(std.bytes.of_str(mutation.note).view_of())
+            "heads:${scope_hex}:N${note_hex}"
+        }
+    }
+}
+
+priv fn store_event_meta_text(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT value FROM meta WHERE key = ? LIMIT 1", [bsqlite.OwnedVal.text(key)])?
+    if rs.is_empty() {
+        return .None
+    }
+    st_cell_opt_str(rs, 0, 0)
+}
+
+priv fn store_event_meta_i64(mut db: bsqlite.Database, key: str, fallback: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let raw = match store_event_meta_text(mut db, key)? {
+        .Some(v) => v,
+        .None => return fallback,
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(raw)
+    match parsed {
+        .Some(v) => v,
+        .None => fail bsqlite.Error.Corrupt,
+    }
+}
+
+priv fn store_event_heads_read(mut db: bsqlite.Database, key: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let raw = match store_event_meta_text(mut db, key)? {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(raw)
+    let value = match parsed {
+        .Some(v) => v,
+        .None => fail bsqlite.Error.Corrupt,
+    }
+    if !value.is_array() {
+        fail bsqlite.Error.Corrupt
+    }
+    let heads: Vec<str> = []
+    for i in 0..value.len() {
+        match value.at_view(i) {
+            .Some(item) => match item.as_str() {
+                .Some(id) => heads.push(id),
+                .None => fail bsqlite.Error.Corrupt,
+            },
+            .None => fail bsqlite.Error.Corrupt,
+        }
+    }
+    heads
+}
+
+priv fn store_event_string_array(items: [str]) -> str {
+    let w = std.json.Writer.new()
+    w.array { aw =>
+        for i in 0..items.len() {
+            aw.str(items[i])
+        }
+    }
+    w.finish()
+}
+
+priv fn store_event_payload(
+    event_id: str,
+    machine: str,
+    seq: i64,
+    at_ms: i64,
+    mutation: StoreEventMutation,
+    parents: [str],
+) -> str {
+    let w = std.json.Writer.new()
+    w.object { ow =>
+        ow.field_u64("v", 1)
+        ow.field_str("id", event_id)
+        ow.field_str("machine", machine)
+        ow.field_i64("seq", seq)
+        ow.field_i64("at", at_ms)
+        ow.field_str("channel", "shared")
+        ow.field_str("op", mutation.op)
+        ow.field_str("scope", mutation.scope)
+        ow.field_str("scope_label", mutation.scope_label)
+        ow.field_str("memory", mutation.memory)
+        write_opt_str(mut ow, "topic", mutation.topic)
+        ow.field_str("note", mutation.note)
+        ow.field_bool("pinned", mutation.pinned)
+        ow.field_i64("recall_count", mutation.recall_count)
+        ow.field_null("kind")
+        ow.field_null("why")
+        ow.field_array("sources") { _ => () }
+        write_opt_str(mut ow, "supersedes", mutation.supersedes)
+        ow.field_array("parents") { aw =>
+            for i in 0..parents.len() {
+                aw.str(parents[i])
+            }
+        }
+        ow.field_str("agent", mutation.agent)
+    }
+    w.finish()
+}
+
+priv fn store_event_with_writer_lock<T>(
+    db_path: str,
+    body: || -> Result<T, StoreError> from { body },
+) -> T needs { std.sys.Fs } fails { StoreError } {
+    let data_dir = dirname_resolved(db_path)
+    let lock_path = std.path.join(data_dir, "machine-id.lock")
+    let lock_res = try std.sys.Fs.lock_path(lock_path, .Exclusive)
+    let lock = match lock_res {
+        .Ok(value) => value,
+        .Err(_) => fail StoreError.EventLog("cannot lock event writer"),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    body()?
+}
+
+priv fn store_event_skip_sibling_name(name: str) -> bool {
+    if name == "machine-id" {
+        return true
+    }
+    name.ends_with("-wal") ||
+        name.ends_with("-shm") ||
+        name.ends_with("-journal") ||
+        name.ends_with(".lock") ||
+        name.ends_with(".cache") ||
+        name.ends_with(".jsonl")
+}
+
+priv fn store_event_has_sqlite_magic(path: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let stat_res = try std.sys.Fs.stat(path)
+    let st = match stat_res {
+        .Ok(v) => v,
+        .Err(_) => fail StoreError.EventLog("cannot inspect sibling database"),
+    }
+    if st.len < 16 {
+        return false
+    }
+    let open_res = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        std.sys.OpenHow.Read,
+        0o600,
+    )
+    let fd = match open_res {
+        .Ok(file) => file,
+        .Err(_) => fail StoreError.EventLog("cannot inspect sibling database"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes_res = try std.sys.Fs.read_exact_at(fd, 0, 16)
+    let bytes = match bytes_res {
+        .Ok(v) => v,
+        .Err(_) => fail StoreError.EventLog("cannot inspect sibling database"),
+    }
+    if bytes.len() != 16 {
+        fail StoreError.EventLog("cannot inspect sibling database")
+    }
+    let magic = std.bytes.of_str("SQLite format 3")
+    for i in 0..15 {
+        if bytes[i] != magic[i] {
+            return false
+        }
+    }
+    bytes[15] == 0
+}
+
+priv fn store_event_is_membox_db(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !store_event_has_sqlite_magic(path)? {
+        return false
+    }
+    let db_res = try open_ro_retry(path, 0)
+    let db = match db_res {
+        .Ok(v) => v,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
+    db.set_busy_timeout(std.time.millis(5000))
+    let has_outbox = match try store_event_db_has_outbox(mut db) {
+        .Ok(v) => v,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail StoreError.Sqlite(e)
+        },
+    }
+    bsqlite.Database.close(move db)
+    has_outbox
+}
+
+priv fn store_event_db_files(db_path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let data_dir = dirname_resolved(db_path)
+    let files: Vec<str> = []
+    let current_exists = match try std.sys.Fs.exists(db_path) {
+        .Ok(v) => v,
+        .Err(_) => fail StoreError.EventLog("cannot list event data directory"),
+    }
+    if current_exists {
+        files.push(db_path.clone())
+    }
+    let list_res = try std.sys.Fs.list(data_dir)
+    let entries = match list_res {
+        .Ok(v) => v,
+        .Err(_) => fail StoreError.EventLog("cannot list event data directory"),
+    }
+    let current_name = std.path.file_name(db_path) ?? db_path.clone()
+    for entry in entries {
+        if !(entry.kind is .File) || store_event_skip_sibling_name(entry.name) {
+            continue
+        }
+        let path = std.path.join(data_dir, entry.name)
+        if path == db_path || (current_exists && entry.name == current_name) {
+            continue
+        }
+        if store_event_is_membox_db(path)? {
+            files.push(path)
+        }
+    }
+    files
+}
+
+priv fn store_event_db_has_outbox(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('meta', 'pending_event')")?
+    st_cell_i64(rs, 0, 0) == 2
+}
+
+priv fn store_event_db_last_seq(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db_res = try open_ro_retry(path, 0)
+    let db = match db_res {
+        .Ok(v) => v,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
+    db.set_busy_timeout(std.time.millis(5000))
+    defer bsqlite.Database.close(move db)
+    let has_outbox = match try store_event_db_has_outbox(mut db) {
+        .Ok(v) => v,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
+    if !has_outbox {
+        return 0
+    }
+    match try store_event_meta_i64(mut db, "last_seq", 0) {
+        .Ok(v) => v,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
+}
+
+priv fn store_event_max_db_last_seq(db_path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let files = store_event_db_files(db_path)?
+    let max_seq: i64 = 0
+    for path in files {
+        if path != db_path {
+            let seq = store_event_db_last_seq(path)?
+            if seq > max_seq {
+                max_seq = seq
+            }
+        }
+    }
+    max_seq
+}
+
+/// Under the data-directory writer lock, flush every sibling DB's outbox first.
+priv fn store_event_flush_all_pending(db_path: str, machine: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    match try store_event_repair_owned_tails(db_path, machine) {
+        .Ok(_) => (),
+        .Err(e) => fail store_event_map_error(e),
+    }
+    let files = store_event_db_files(db_path)?
+    for path in files {
+        let open_res = try bsqlite.Database.open_rw_trusted(path)
+        let db = match open_res {
+            .Ok(v) => v,
+            .Err(e) => fail StoreError.Sqlite(e),
+        }
+        let has_outbox = match try store_event_db_has_outbox(mut db) {
+            .Ok(v) => v,
+            .Err(e) => {
+                bsqlite.Database.close(move db)
+                fail StoreError.Sqlite(e)
+            },
+        }
+        if !has_outbox {
+            bsqlite.Database.close(move db)
+            continue
+        }
+        let pending = match try store_event_meta_i64(mut db, "pending_count", 0) {
+            .Ok(v) => v,
+            .Err(e) => {
+                bsqlite.Database.close(move db)
+                fail StoreError.Sqlite(e)
+            },
+        }
+        if pending > 0 {
+            match try store_event_flush_pending(mut db, path, machine) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    bsqlite.Database.close(move db)
+                    fail store_event_map_error(e)
+                },
+            }
+        }
+        bsqlite.Database.close(move db)
+    }
+}
+
+// Derived under the data-directory writer lock; JSONL remains authoritative.
+// Any metadata mismatch, read failure, or malformed cache causes a full rebuild.
+priv struct StoreEventLogFile {
+    pub name: str
+    pub len: u64
+    pub modified_ns: i64
+    pub changed_ns: i64
+    pub inode: u64
+    pub inode_hi: u64
+    pub dev: u64
+}
+
+@derive(Copy)
+priv struct StoreEventLogSummary {
+    pub max_seq: i64
+    pub max_id_seq: i64
+}
+
+priv fn store_event_log_cache_path(db_path: str, machine: str) -> str needs { std.sys.Fs } {
+    "${dirname_resolved(db_path)}/.event-log-${machine}.cache"
+}
+
+priv fn store_event_log_fingerprint(log_dir: str) -> Vec<StoreEventLogFile> needs { std.sys.Fs } fails { EventError } {
+    let exists_res = try std.sys.Fs.exists(log_dir)
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    if !exists {
+        return []
+    }
+    let list_res = try std.sys.Fs.list(log_dir)
+    let entries = match list_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    let files: Vec<StoreEventLogFile> = []
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".jsonl") {
+            continue
+        }
+        let stat_res = try std.sys.Fs.stat(std.path.join(log_dir, entry.name))
+        let st = match stat_res {
+            .Ok(v) => v,
+            .Err(_) => fail EventError.AppendFailed,
+        }
+        files.push(StoreEventLogFile {
+            name: entry.name.clone(),
+            len: st.len,
+            modified_ns: st.modified.ns,
+            changed_ns: st.changed.ns,
+            inode: st.inode,
+            inode_hi: st.inode_hi,
+            dev: st.dev,
+        })
+    }
+    files.sort_by { a, b =>
+        if a.name < b.name { return Ordering.Less }
+        if a.name > b.name { return Ordering.Greater }
+        Ordering.Equal
+    }
+    files
+}
+
+priv fn store_event_log_cache_encode(summary: StoreEventLogSummary, files: [StoreEventLogFile]) -> str {
+    let w = std.json.Writer.new()
+    w.object { ow =>
+        ow.field_u64("v", 1)
+        ow.field_i64("max_seq", summary.max_seq)
+        ow.field_i64("max_id_seq", summary.max_id_seq)
+        ow.field_array("files") { aw =>
+            for i in 0..files.len() {
+                let file = files[i]
+                aw.array { fw =>
+                    fw.str(file.name)
+                    fw.u64(file.len)
+                    fw.i64(file.modified_ns)
+                    fw.i64(file.changed_ns)
+                    fw.u64(file.inode)
+                    fw.u64(file.inode_hi)
+                    fw.u64(file.dev)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn store_event_log_cache_decode(raw: str, files: [StoreEventLogFile]) -> Option<StoreEventLogSummary> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(raw)
+    let .Some(value) = parsed else { return .None }
+    let .Some(version) = value.get_view("v") else { return .None }
+    if version.as_u64() != .Some(1) {
+        return .None
+    }
+    let .Some(max_seq_value) = value.get_view("max_seq") else { return .None }
+    let .Some(max_seq) = max_seq_value.as_i64() else { return .None }
+    let .Some(max_id_seq_value) = value.get_view("max_id_seq") else { return .None }
+    let .Some(max_id_seq) = max_id_seq_value.as_i64() else { return .None }
+    if max_seq < 0 || max_id_seq < 0 {
+        return .None
+    }
+    let .Some(cached_files) = value.get_view("files") else { return .None }
+    if !cached_files.is_array() || cached_files.len() != files.len() {
+        return .None
+    }
+    for i in 0..files.len() {
+        let .Some(item) = cached_files.at_view(i) else { return .None }
+        if !item.is_array() || item.len() != 7 {
+            return .None
+        }
+        let .Some(name_value) = item.at_view(0) else { return .None }
+        let .Some(name) = name_value.as_str() else { return .None }
+        let .Some(len_value) = item.at_view(1) else { return .None }
+        let .Some(modified_value) = item.at_view(2) else { return .None }
+        let .Some(changed_value) = item.at_view(3) else { return .None }
+        let .Some(inode_value) = item.at_view(4) else { return .None }
+        let .Some(inode_hi_value) = item.at_view(5) else { return .None }
+        let .Some(dev_value) = item.at_view(6) else { return .None }
+        let file = files[i]
+        if name != file.name ||
+            len_value.as_u64() != .Some(file.len) ||
+            modified_value.as_i64() != .Some(file.modified_ns) ||
+            changed_value.as_i64() != .Some(file.changed_ns) ||
+            inode_value.as_u64() != .Some(file.inode) ||
+            inode_hi_value.as_u64() != .Some(file.inode_hi) ||
+            dev_value.as_u64() != .Some(file.dev)
+        {
+            return .None
+        }
+    }
+    .Some(StoreEventLogSummary { max_seq, max_id_seq })
+}
+
+/// Cache updates are best-effort: a missing or damaged derived cache only forces a rescan.
+priv fn store_event_log_cache_write(cache_path: str, summary: StoreEventLogSummary, files: [StoreEventLogFile]) needs { std.sys.Fs } {
+    let prepared = try ensure_private_file(cache_path)
+    match prepared {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+    let encoded = store_event_log_cache_encode(summary, files)
+    let written = try std.sys.Fs.write(cache_path, std.bytes.of_str(encoded))
+    match written {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn store_event_normal_id_seq(event_id: str, machine: str) -> Option<i64> {
+    let prefix = "ev_${machine}-"
+    if !event_id.starts_with(prefix) || event_id.len() == prefix.len() {
+        return .None
+    }
+    let suffix = event_id[prefix.len()..event_id.len()]
+    for i in 0..suffix.len() {
+        if suffix.byte(i) < '0' || suffix.byte(i) > '9' {
+            return .None
+        }
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(suffix)
+    match parsed {
+        .Some(seq) => if seq > 0 { .Some(seq) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn store_event_log_scan(log_dir: str, machine: str, files: [StoreEventLogFile]) -> StoreEventLogSummary needs { std.sys.Fs } fails { EventError } {
+    let summary = StoreEventLogSummary { max_seq: 0, max_id_seq: 0 }
+    for file in files {
+        let path = std.path.join(log_dir, file.name)
+        let read_res: Option<str> = try std.sys.Fs.read_text(path)
+        let text = match read_res {
+            .Some(v) => v,
+            .None => fail EventError.Corrupt,
+        }
+        let lines = text.lines()
+        for i in 0..lines.len() {
+            let line = lines.get_cloned(i) ?? ""
+            if line.len() == 0 {
+                continue
+            }
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+            let value = match parsed {
+                .Some(v) => v,
+                .None => {
+                    if i + 1 == lines.len() && !text.ends_with("\n") {
+                        continue
+                    }
+                    fail EventError.Corrupt
+                },
+            }
+            let .Some(seq_value) = value.get_view("seq") else { fail EventError.Corrupt }
+            let .Some(seq) = seq_value.as_i64() else { fail EventError.Corrupt }
+            let .Some(id_value) = value.get_view("id") else { fail EventError.Corrupt }
+            let .Some(id) = id_value.as_str() else { fail EventError.Corrupt }
+            if seq < 1 {
+                fail EventError.Corrupt
+            }
+            if seq > summary.max_seq {
+                summary.max_seq = seq
+            }
+            if store_event_normal_id_seq(id, machine) is .Some(id_seq) {
+                if id_seq > summary.max_id_seq {
+                    summary.max_id_seq = id_seq
+                }
+            }
+        }
+    }
+    summary
+}
+
+priv fn store_event_log_summary_for(db_path: str, machine: str, log_dir: str, files: [StoreEventLogFile]) -> StoreEventLogSummary needs { std.sys.Fs } fails { EventError } {
+    let cache_path = store_event_log_cache_path(db_path, machine)
+    let cached: Option<str> = try std.sys.Fs.read_text(cache_path)
+    if cached is .Some(raw) {
+        if store_event_log_cache_decode(raw, files) is .Some(summary) {
+            return summary
+        }
+    }
+    let summary = store_event_log_scan(log_dir, machine, files)?
+    store_event_log_cache_write(cache_path, summary, files)
+    summary
+}
+
+priv fn store_event_log_summary(db_path: str, machine: str) -> StoreEventLogSummary needs { std.sys.Fs } fails { EventError } {
+    let log_dir = "${dirname_resolved(db_path)}/events/${machine}"
+    let files = store_event_log_fingerprint(log_dir)?
+    store_event_log_summary_for(db_path, machine, log_dir, files.view_of())?
+}
+
+/// Stages one real lifecycle mutation and its outbox record in the caller's transaction.
+priv fn store_event_stage_tx(
+    mut tx: bsqlite.Database,
+    db_path: str,
+    machine: str,
+    mutation: Option<StoreEventMutation>,
+    at_ms: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(m) = mutation else { return }
+    let db_seq = store_event_meta_i64(mut tx, "last_seq", 0)?
+    let sibling_res = try store_event_max_db_last_seq(db_path)
+    let sibling_seq = match sibling_res {
+        .Ok(v) => v,
+        .Err(e) => match e {
+            StoreError.Sqlite(se) => fail se,
+            _ => fail bsqlite.Error.Io,
+        },
+    }
+    let last_seq = if db_seq > sibling_seq { db_seq } else { sibling_seq }
+    let repair_res = try store_event_repair_owned_tails(db_path, machine)
+    match repair_res {
+        .Ok(_) => (),
+        .Err(e) => match e {
+            EventError.Corrupt => fail bsqlite.Error.Corrupt,
+            EventError.Sqlite(se) => fail se,
+            _ => fail bsqlite.Error.Io,
+        },
+    }
+    let log_seq_res = try store_event_log_summary(db_path, machine)
+    match log_seq_res {
+        .Ok(summary) => {
+            if summary.max_seq > last_seq {
+                last_seq = summary.max_seq
+            }
+        }
+        .Err(e) => match e {
+            EventError.Corrupt => fail bsqlite.Error.Corrupt,
+            EventError.Sqlite(se) => fail se,
+            _ => fail bsqlite.Error.Io,
+        },
+    }
+    if last_seq < 0 || last_seq == std.i64.MAX {
+        fail bsqlite.Error.IntegerOverflow
+    }
+    let seq = last_seq + 1
+    let event_id = "ev_${machine}-${seq}"
+    let heads_key = store_event_heads_key(m)
+    let parents = store_event_heads_read(mut tx, heads_key)?
+    parents.sort()
+    let payload = store_event_payload(event_id, machine, seq, at_ms, m, parents.view_of())
+
+    // A single-writer event names every current head, so the new event is the sole next head.
+    let next_heads: Vec<str> = [event_id.clone()]
+    next_heads.sort()
+
+    let _ = tx.exec_params(
+        "INSERT INTO event_index(event_id, memory_id, scope, topic) VALUES (?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(event_id),
+            bsqlite.OwnedVal.text(m.memory),
+            bsqlite.OwnedVal.text(m.scope),
+            match m.topic {
+                .Some(topic) => bsqlite.OwnedVal.text(topic),
+                .None => bsqlite.OwnedVal.Null,
+            },
+        ],
+    )?
+    let _ = tx.exec_params(
+        "INSERT INTO pending_event(event_id, seq, payload) VALUES (?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(event_id),
+            bsqlite.OwnedVal.Int(seq),
+            bsqlite.OwnedVal.text(payload),
+        ],
+    )?
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_seq', ?)",
+        [bsqlite.OwnedVal.text("${seq}")],
+    )?
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+        [
+            bsqlite.OwnedVal.text(heads_key),
+            bsqlite.OwnedVal.text(store_event_string_array(next_heads.view_of())),
+        ],
+    )?
+    let pending = store_event_meta_i64(mut tx, "pending_count", 0)? + 1
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('pending_count', ?)",
+        [bsqlite.OwnedVal.text("${pending}")],
+    )?
+}
+
+priv fn store_event_log_path(db_path: str, machine: str, at_ms: i64) -> str needs { std.sys.Fs } {
+    let data_dir = dirname_resolved(db_path)
+    let timestamp = std.time.Timestamp { ns: at_ms * 1_000_000 }
+    let month = std.time.format_civil(std.time.utc(timestamp), "%Y-%m")
+    "${data_dir}/events/${machine}/${month}.jsonl"
+}
+
+priv fn store_event_payload_at(payload: str) -> i64 fails { EventError } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(payload)
+    let value = match parsed {
+        .Some(v) => v,
+        .None => fail EventError.Corrupt,
+    }
+    match value.get_view("at") {
+        .Some(at) => match at.as_i64() {
+            .Some(ms) => ms,
+            .None => fail EventError.Corrupt,
+        },
+        .None => fail EventError.Corrupt,
+    }
+}
+
+priv fn store_event_repair_tail(log_path: str) needs { std.sys.Fs } fails { EventError } {
+    let exists_res = try std.sys.Fs.exists(log_path)
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    if !exists {
+        return
+    }
+    let stat_res = try std.sys.Fs.stat(log_path)
+    let size = match stat_res {
+        .Ok(st) => st.len,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    if size == 0 {
+        return
+    }
+    let window_size: u64 = 65_536
+    let window_start: u64 = if size > window_size { size - window_size } else { 0 }
+    let window_len = size - window_start
+
+    let open_read = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(log_path),
+        std.sys.OpenHow.Read,
+        0o600,
+    )
+    let read_fd = match open_read {
+        .Ok(file) => file,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    let bytes_res = try std.sys.Fs.read_exact_at(read_fd, window_start, window_len)
+    let close_res = try std.sys.Fs.close(move read_fd)
+    let bytes = match bytes_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    match close_res {
+        .Ok(_) => (),
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    if bytes.len() == 0 || bytes[bytes.len() - 1] == '\n' {
+        return
+    }
+
+    let last_newline: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            last_newline = .Some(i)
+        }
+    }
+    let tail_start = match last_newline {
+        .Some(i) => i + 1,
+        .None => 0,
+    }
+    if tail_start == 0 && window_start > 0 {
+        fail EventError.Corrupt
+    }
+    let global_prefix_len = window_start + tail_start
+    let final_res: Option<std.json.Value> = try std.json.Value.parse_bytes(bytes[tail_start..bytes.len()])
+    if final_res.is_some() {
+        // A complete final JSON value only lacks its physical newline.
+        let open_res = try std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(log_path),
+            std.sys.OpenHow.Append,
+            0o600,
+        )
+        let fd = match open_res {
+            .Ok(file) => file,
+            .Err(_) => fail EventError.AppendFailed,
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str("\n"))
+        match write_res {
+            .Ok(_) => (),
+            .Err(_) => fail EventError.AppendFailed,
+        }
+        let sync_res = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+        match sync_res {
+            .Ok(_) => (),
+            .Err(_) => fail EventError.AppendFailed,
+        }
+        return
+    }
+
+    // Only an invalid, unterminated final fragment is torn and may be removed.
+    let open_res = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(log_path),
+        std.sys.OpenHow.ReadWrite,
+        0o600,
+    )
+    let fd = match open_res {
+        .Ok(file) => file,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let truncate_res = try std.sys.Fs.truncate(fd, global_prefix_len)
+    match truncate_res {
+        .Ok(_) => (),
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    let sync_res = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+    match sync_res {
+        .Ok(_) => (),
+        .Err(_) => fail EventError.AppendFailed,
+    }
+}
+
+priv fn store_event_repair_owned_tails(db_path: str, machine: str) needs { std.sys.Fs } fails { EventError } {
+    let log_dir = "${dirname_resolved(db_path)}/events/${machine}"
+    let exists_res = try std.sys.Fs.exists(log_dir)
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    if !exists {
+        return
+    }
+    let list_res = try std.sys.Fs.list(log_dir)
+    let entries = match list_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".jsonl") {
+            continue
+        }
+        store_event_repair_tail(std.path.join(log_dir, entry.name))?
+    }
+}
+
+priv fn store_event_id_already_logged(log_dir: str, files: [StoreEventLogFile], event_id: str, payload: str) -> bool needs { std.sys.Fs } fails { EventError } {
+    let already_logged = false
+    for file in files {
+        let read_res: Option<str> = try std.sys.Fs.read_text(std.path.join(log_dir, file.name))
+        let text = match read_res {
+            .Some(v) => v,
+            .None => fail EventError.Corrupt,
+        }
+        let lines = text.lines()
+        for i in 0..lines.len() {
+            let line = lines.get_cloned(i) ?? ""
+            if line.len() == 0 {
+                continue
+            }
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+            let value = match parsed {
+                .Some(v) => v,
+                .None => fail EventError.Corrupt,
+            }
+            let .Some(id_value) = value.get_view("id") else { fail EventError.Corrupt }
+            if id_value.as_str() != .Some(event_id.clone()) {
+                continue
+            }
+            if line != payload {
+                fail EventError.Corrupt
+            }
+            already_logged = true
+        }
+    }
+    already_logged
+}
+
+priv fn store_event_append_line(
+    db_path: str,
+    machine: str,
+    event_id: str,
+    seq: i64,
+    payload: str,
+) needs { std.sys.Fs } fails { EventError } {
+    let at_ms = store_event_payload_at(payload)?
+    let log_path = store_event_log_path(db_path, machine, at_ms)
+    let parent = match try std.path.parent(log_path) {
+        .Ok(p) => p,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    let dir_res = try ensure_private_dir(parent)
+    match dir_res {
+        .Ok(_) => (),
+        .Err(_) => fail EventError.AppendFailed,
+    }
+
+    store_event_repair_owned_tails(db_path, machine)?
+    store_event_repair_tail(log_path)?
+    let log_dir = "${dirname_resolved(db_path)}/events/${machine}"
+    let files = store_event_log_fingerprint(log_dir)?
+    let summary = store_event_log_summary_for(db_path, machine, log_dir, files.view_of())?
+    let id_seq = store_event_normal_id_seq(event_id, machine)
+    // A normal ID beyond every logged numeric suffix is provably absent.
+    // Recovery and unusually low sequence numbers still get an exact all-files check.
+    let fresh_id = match id_seq {
+        .Some(n) => n > summary.max_id_seq,
+        .None => false,
+    }
+    if !fresh_id && store_event_id_already_logged(log_dir, files.view_of(), event_id, payload)? {
+        return
+    }
+
+    let exists_res = try std.sys.Fs.exists(log_path)
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    let before_len: u64 = 0
+    if exists {
+        let stat_res = try std.sys.Fs.stat(log_path)
+        match stat_res {
+            .Ok(st) => before_len = st.len,
+            .Err(_) => fail EventError.AppendFailed,
+        }
+    }
+
+    let open_res = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(log_path),
+        std.sys.OpenHow.Append,
+        0o600,
+    )
+    let fd = match open_res {
+        .Ok(file) => file,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let physical = "${payload}\n"
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(physical))
+    match write_res {
+        .Ok(_) => (),
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    let sync_res = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+    match sync_res {
+        .Ok(_) => (),
+        .Err(_) => fail EventError.AppendFailed,
+    }
+
+    // Verify only the bytes appended at this offset; the outer writer lock prevents interleaving.
+    let read_res = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(log_path),
+        std.sys.OpenHow.Read,
+        0o600,
+    )
+    let read_fd = match read_res {
+        .Ok(file) => file,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    defer std.sys.Fs.close_quiet(move read_fd)
+    let bytes_res = try std.sys.Fs.read_exact_at(read_fd, before_len, physical.len())
+    let read_back = match bytes_res {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    let text_opt: Option<str> = try std.text.from_utf8(read_back)
+    match text_opt {
+        .Some(text) => {
+            if text != physical {
+                fail EventError.AppendFailed
+            }
+        }
+        .None => fail EventError.AppendFailed,
+    }
+
+    if seq > summary.max_seq {
+        summary.max_seq = seq
+    }
+    if id_seq is .Some(n) && n > summary.max_id_seq {
+        summary.max_id_seq = n
+    }
+    let after_files = store_event_log_fingerprint(log_dir)?
+    store_event_log_cache_write(store_event_log_cache_path(db_path, machine), summary, after_files.view_of())
+}
+
+/// Flushes committed outbox rows in sequence order under the SQLite writer lock.
+priv fn store_event_flush_pending(
+    mut db: bsqlite.Database,
+    db_path: str,
+    machine: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { EventError } {
+    let count_res = try db.query("SELECT COUNT(*) FROM pending_event")
+    let count_rs = match count_res {
+        .Ok(rs) => rs,
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    if st_cell_i64(count_rs, 0, 0) == 0 {
+        return
+    }
+
+    let begun = false
+    let attempt: u64 = 0
+    while !begun && attempt <= 5 {
+        let begin_res = try db.exec("BEGIN IMMEDIATE")
+        match begin_res {
+            .Ok(_) => begun = true,
+            .Err(.Busy) => {
+                attempt += 1
+                if attempt > 5 {
+                    fail EventError.Sqlite(.Busy)
+                }
+                let factor: u64 = 1 << (attempt - 1)
+                std.time.sleep(std.time.millis((50 * factor).to_i64()))
+            }
+            .Err(e) => fail EventError.Sqlite(e),
+        }
+    }
+    if !begun {
+        fail EventError.Sqlite(.Busy)
+    }
+    defer rollback_if_active(mut db)
+
+    let rows_res = try db.query("SELECT event_id, seq, payload FROM pending_event ORDER BY seq ASC")
+    let rows = match rows_res {
+        .Ok(rs) => rs,
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    let applied_res = try store_event_meta_i64(mut db, "applied:${machine}", 0)
+    let applied = match applied_res {
+        .Ok(v) => v,
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    for i in 0..rows.len() {
+        let event_id = st_cell_str(rows, i, 0) ?? ""
+        let seq = st_cell_i64(rows, i, 1)
+        let payload = st_cell_str(rows, i, 2) ?? ""
+        store_event_append_line(db_path, machine, event_id, seq, payload)?
+        if seq > applied {
+            applied = seq
+        }
+        let delete_res = try db.exec_params(
+            "DELETE FROM pending_event WHERE event_id = ?",
+            [bsqlite.OwnedVal.text(event_id)],
+        )
+        match delete_res {
+            .Ok(_) => (),
+            .Err(e) => fail EventError.Sqlite(e),
+        }
+    }
+
+    let applied_res = try db.exec_params(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+        [
+            bsqlite.OwnedVal.text("applied:${machine}"),
+            bsqlite.OwnedVal.text("${applied}"),
+        ],
+    )
+    match applied_res {
+        .Ok(_) => (),
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    let pending_res = try db.query("SELECT COUNT(*) FROM pending_event")
+    let pending_rs = match pending_res {
+        .Ok(rs) => rs,
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    let pending = st_cell_i64(pending_rs, 0, 0)
+    let pending_meta_res = try db.exec_params(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('pending_count', ?)",
+        [bsqlite.OwnedVal.text("${pending}")],
+    )
+    match pending_meta_res {
+        .Ok(_) => (),
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+    let commit_res = try db.exec("COMMIT")
+    match commit_res {
+        .Ok(_) => (),
+        .Err(e) => fail EventError.Sqlite(e),
+    }
+}

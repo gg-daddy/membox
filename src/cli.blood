@@ -50,6 +50,7 @@ priv fn store_error_exit(command: str, json_mode: bool, e: StoreError) -> u8 nee
         StoreError.IdGen(msg) => emit_error(command, json_mode, "io", msg, 1),
         StoreError.Sqlite(.Busy) => emit_error(command, json_mode, "busy", "database busy, retry", 4),
         StoreError.Sqlite(se) => emit_error(command, json_mode, "database", bsqlite.error_text(se), 1),
+        StoreError.EventLog(msg) => emit_error(command, json_mode, "io", msg, 1),
     }
 }
 
@@ -368,7 +369,7 @@ priv fn run_recall(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.S
     }
 }
 
-priv fn run_forget(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+priv fn run_forget(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let cmd_name = "forget"
     let json_mode = has_flag(args.view_of(), "--json")
     let parsed = match try parse_target_args(args) {

@@ -175,7 +175,7 @@ test "acceptance: zero-config cold start auto-creates nested DB directory and ex
         let db = bsqlite.Database.open(default_db)?
         defer bsqlite.Database.close(move db)
         let meta = db.query("SELECT value FROM meta WHERE key = 'schema_version'")?
-        assert (match meta.cell(0, 0) { .Some(v) => v.as_str() ?? "", .None => "" }) == "1"
+        assert (match meta.cell(0, 0) { .Some(v) => v.as_str() ?? "", .None => "" }) == "2"
 
         provide { std.sys.Stdio.Capture, AccRandom(4) } {
             assert cli_run(["--json"]) == 0
