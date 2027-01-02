@@ -322,7 +322,15 @@ priv fn store_event_skip_sibling_name(name: str) -> bool {
         name.ends_with(".jsonl")
 }
 
-priv fn store_event_has_sqlite_magic(path: str) -> bool needs { std.sys.Fs } {
+priv fn store_event_has_sqlite_magic(path: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let stat_res = try std.sys.Fs.stat(path)
+    let st = match stat_res {
+        .Ok(v) => v,
+        .Err(_) => fail StoreError.EventLog("cannot inspect sibling database"),
+    }
+    if st.len < 16 {
+        return false
+    }
     let open_res = try std.sys.Fs.open_mode_os(
         std.path.OsPath.from_str(path),
         std.sys.OpenHow.Read,
@@ -330,16 +338,16 @@ priv fn store_event_has_sqlite_magic(path: str) -> bool needs { std.sys.Fs } {
     )
     let fd = match open_res {
         .Ok(file) => file,
-        .Err(_) => return false,
+        .Err(_) => fail StoreError.EventLog("cannot inspect sibling database"),
     }
     defer std.sys.Fs.close_quiet(move fd)
     let bytes_res = try std.sys.Fs.read_exact_at(fd, 0, 16)
     let bytes = match bytes_res {
         .Ok(v) => v,
-        .Err(_) => return false,
+        .Err(_) => fail StoreError.EventLog("cannot inspect sibling database"),
     }
     if bytes.len() != 16 {
-        return false
+        fail StoreError.EventLog("cannot inspect sibling database")
     }
     let magic = std.bytes.of_str("SQLite format 3")
     for i in 0..15 {
@@ -350,24 +358,28 @@ priv fn store_event_has_sqlite_magic(path: str) -> bool needs { std.sys.Fs } {
     bytes[15] == 0
 }
 
-priv fn store_event_is_membox_db(path: str) -> bool needs { std.sys.Fs } {
-    if !store_event_has_sqlite_magic(path) {
+priv fn store_event_is_membox_db(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !store_event_has_sqlite_magic(path)? {
         return false
     }
-    let db_res = try bsqlite.Database.open(path)
+    let db_res = try open_ro_retry(path, 0)
     let db = match db_res {
         .Ok(v) => v,
-        .Err(_) => return false,
+        .Err(e) => fail StoreError.Sqlite(e),
     }
+    db.set_busy_timeout(std.time.millis(5000))
     let has_outbox = match try store_event_db_has_outbox(mut db) {
         .Ok(v) => v,
-        .Err(_) => false,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail StoreError.Sqlite(e)
+        },
     }
     bsqlite.Database.close(move db)
     has_outbox
 }
 
-priv fn store_event_db_files(db_path: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+priv fn store_event_db_files(db_path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let data_dir = dirname_resolved(db_path)
     let files: Vec<str> = []
     let current_exists = match try std.sys.Fs.exists(db_path) {
@@ -391,7 +403,7 @@ priv fn store_event_db_files(db_path: str) -> Vec<str> needs { std.sys.Fs } fail
         if path == db_path || (current_exists && entry.name == current_name) {
             continue
         }
-        if store_event_is_membox_db(path) {
+        if store_event_is_membox_db(path)? {
             files.push(path)
         }
     }
@@ -403,12 +415,13 @@ priv fn store_event_db_has_outbox(mut db: bsqlite.Database) -> bool needs { std.
     st_cell_i64(rs, 0, 0) == 2
 }
 
-priv fn store_event_db_last_seq(path: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
-    let db_res = try bsqlite.Database.open(path)
+priv fn store_event_db_last_seq(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db_res = try open_ro_retry(path, 0)
     let db = match db_res {
         .Ok(v) => v,
         .Err(e) => fail StoreError.Sqlite(e),
     }
+    db.set_busy_timeout(std.time.millis(5000))
     defer bsqlite.Database.close(move db)
     let has_outbox = match try store_event_db_has_outbox(mut db) {
         .Ok(v) => v,
@@ -423,7 +436,7 @@ priv fn store_event_db_last_seq(path: str) -> i64 needs { std.sys.Fs } fails { S
     }
 }
 
-priv fn store_event_max_db_last_seq(db_path: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+priv fn store_event_max_db_last_seq(db_path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let files = store_event_db_files(db_path)?
     let max_seq: i64 = 0
     for path in files {
@@ -719,7 +732,7 @@ priv fn store_event_stage_tx(
     machine: str,
     mutation: Option<StoreEventMutation>,
     at_ms: i64,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let .Some(m) = mutation else { return }
     let db_seq = store_event_meta_i64(mut tx, "last_seq", 0)?
     let sibling_res = try store_event_max_db_last_seq(db_path)

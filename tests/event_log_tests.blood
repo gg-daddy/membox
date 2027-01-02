@@ -851,6 +851,51 @@ test "store event recovery: custom sqlite path flushes pending events and shares
     }
 }
 
+test "store event recovery: membox.db write flushes a still-pending custom.sqlite event" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let custom = "/shared-pending/custom.sqlite"
+        let membox_db = "/shared-pending/membox.db"
+        std.sys.Fs.make_dir_all("/shared-pending")?
+        std.sys.Fs.write("/shared-pending/events", std.bytes.of_str("block append for pending custom sqlite"))?
+        event_clock(1000)
+        let failed = try store_remember(custom, event_scope(), event_req(.Some("custom"), "Pending custom sqlite.", .None))
+        assert failed.is_err()
+        assert event_pending_rows(custom)? == 1
+        std.sys.Fs.remove("/shared-pending/events")?
+        assert event_pending_rows(custom)? == 1
+
+        event_clock(2000)
+        let sibling = store_remember(membox_db, event_scope(), event_req(.Some("membox"), "From membox db.", .None))?
+        assert !sibling.unchanged
+        assert event_pending_rows(custom)? == 0
+        assert event_meta(custom, "pending_count")? == "0"
+
+        let machine = std.sys.Fs.read_text("/shared-pending/machine-id")?
+        let lines = event_month_lines("/shared-pending/events/${machine}/1970-01.jsonl")?
+        assert lines.len() == 2
+        let first = std.json.Value.parse(lines[0])?
+        let second = std.json.Value.parse(lines[1])?
+        assert first.get("seq")?.as_u64() == .Some(1)
+        assert first.get("id")?.as_str() == .Some("ev_${machine}-1")
+        assert first.get("note")?.as_str() == .Some("Pending custom sqlite.")
+        assert second.get("seq")?.as_u64() == .Some(2)
+        assert second.get("id")?.as_str() == .Some("ev_${machine}-2")
+        assert second.get("note")?.as_str() == .Some("From membox db.")
+        assert event_meta(membox_db, "last_seq")? == "2"
+        assert event_pending_rows(membox_db)? == 0
+    }
+}
+
+priv fn event_dir_listing(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    names
+}
+
 test "store event log: unrelated sibling files stay untouched and do not block remember" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let db_path = "/db/membox.db"
@@ -864,8 +909,20 @@ test "store event log: unrelated sibling files stay untouched and do not block r
         bsqlite.Database.close(move other)
         let _ = created?
         let _ = inserted?
+
+        let wal_other = bsqlite.Database.open_rw("/db/wal-other.db")?
+        let wal_mode = try wal_other.exec("PRAGMA journal_mode=WAL")
+        let wal_created = try wal_other.exec("CREATE TABLE unrelated(x INTEGER)")
+        let wal_inserted = try wal_other.exec("INSERT INTO unrelated(x) VALUES (1)")
+        bsqlite.Database.close(move wal_other)
+        let _ = wal_mode?
+        let _ = wal_created?
+        let _ = wal_inserted?
+
         let notes_before = std.sys.Fs.read("/db/notes.db")?
         let other_before = std.sys.Fs.read("/db/other.db")?
+        let wal_before = std.sys.Fs.read("/db/wal-other.db")?
+        let listing_before = event_dir_listing("/db")?
 
         event_clock(2000)
         let saved = store_remember(db_path, event_scope(), event_req(.Some("after"), "After unrelated siblings.", .None))?
@@ -873,15 +930,63 @@ test "store event log: unrelated sibling files stay untouched and do not block r
 
         assert std.sys.Fs.read("/db/notes.db")? == notes_before
         assert std.sys.Fs.read("/db/other.db")? == other_before
+        assert std.sys.Fs.read("/db/wal-other.db")? == wal_before
+        assert event_dir_listing("/db")? == listing_before
         assert !std.sys.Fs.exists("/db/notes.db-wal")?
         assert !std.sys.Fs.exists("/db/notes.db-shm")?
+        assert !std.sys.Fs.exists("/db/notes.db-journal")?
         assert !std.sys.Fs.exists("/db/other.db-wal")?
         assert !std.sys.Fs.exists("/db/other.db-shm")?
+        assert !std.sys.Fs.exists("/db/other.db-journal")?
+        assert !std.sys.Fs.exists("/db/wal-other.db-wal")?
+        assert !std.sys.Fs.exists("/db/wal-other.db-shm")?
+        assert !std.sys.Fs.exists("/db/wal-other.db-journal")?
 
         let machine = std.sys.Fs.read_text("/db/machine-id")?
         let lines = event_month_lines("/db/events/${machine}/1970-01.jsonl")?
         assert lines.len() == 2
         assert std.json.Value.parse(lines[1])?.get("seq")?.as_u64() == .Some(2)
         assert std.json.Value.parse(lines[1])?.get("note")?.as_str() == .Some("After unrelated siblings.")
+    }
+}
+
+test "store event recovery: busy sibling database is not skipped during sequence allocation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("membox-busy-sibling")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let custom = "${tmp.path()}/data/custom.sqlite"
+        let membox_db = "${tmp.path()}/data/membox.db"
+        std.sys.Fs.make_dir_all("${tmp.path()}/data")?
+        std.sys.Fs.write("${tmp.path()}/data/events", std.bytes.of_str("block append for busy custom sqlite"))?
+        event_clock(1000)
+        let failed = try store_remember(custom, event_scope(), event_req(.Some("custom"), "Busy custom sqlite.", .None))
+        assert failed.is_err()
+        assert event_pending_rows(custom)? == 1
+        std.sys.Fs.remove("${tmp.path()}/data/events")?
+
+        let locker = bsqlite.Database.open_rw(custom)?
+        let locking = try locker.exec("PRAGMA locking_mode=EXCLUSIVE")
+        let locked = try locker.exec("BEGIN EXCLUSIVE")
+        event_clock(2000)
+        let blocked = try store_remember(membox_db, event_scope(), event_req(.Some("membox"), "From membox db.", .None))
+        let rolled = try locker.exec("ROLLBACK")
+        bsqlite.Database.close(move locker)
+        let _ = locking?
+        let _ = locked?
+        let _ = rolled?
+        assert blocked.is_err()
+        assert event_pending_rows(custom)? == 1
+
+        event_clock(3000)
+        let sibling = store_remember(membox_db, event_scope(), event_req(.Some("membox"), "From membox db.", .None))?
+        assert !sibling.unchanged
+        assert event_pending_rows(custom)? == 0
+        let machine = std.sys.Fs.read_text("${tmp.path()}/data/machine-id")?
+        let lines = event_month_lines("${tmp.path()}/data/events/${machine}/1970-01.jsonl")?
+        assert lines.len() == 2
+        assert std.json.Value.parse(lines[0])?.get("seq")?.as_u64() == .Some(1)
+        assert std.json.Value.parse(lines[0])?.get("note")?.as_str() == .Some("Busy custom sqlite.")
+        assert std.json.Value.parse(lines[1])?.get("seq")?.as_u64() == .Some(2)
+        assert std.json.Value.parse(lines[1])?.get("note")?.as_str() == .Some("From membox db.")
     }
 }
