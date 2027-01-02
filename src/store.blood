@@ -34,7 +34,8 @@ priv fn store_event_map_error(e: EventError) -> StoreError {
     match e {
         EventError.InvalidMachineId => StoreError.EventLog("invalid machine-id"),
         EventError.Random(_) => StoreError.EventLog("cannot generate machine id"),
-        EventError.Io(_) | EventError.AppendFailed => StoreError.EventLog("event log append failed; recoverable on next open"),
+        EventError.Io(_) => StoreError.EventLog("cannot initialize machine id"),
+        EventError.AppendFailed => StoreError.EventLog("event log append failed; recoverable on next open"),
         EventError.Corrupt => StoreError.EventLog("corrupt event log"),
         EventError.Sqlite(se) => StoreError.Sqlite(se),
     }
@@ -531,18 +532,76 @@ priv fn open_for_write(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sy
 
 priv fn open_store_read(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     store_prepare(path)?
-    match try open_for_read(path) {
-        .Ok(db) => db,
+    let db = match try open_for_read(path) {
+        .Ok(v) => v,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
+    let pending = match try store_event_meta_i64(mut db, "pending_count", 0) {
+        .Ok(v) => v,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail StoreError.Sqlite(e)
+        },
+    }
+    if pending == 0 {
+        return db
+    }
+    bsqlite.Database.close(move db)
+    let machine = match try store_event_machine_id_existing(path) {
+        .Ok(v) => v,
+        .Err(e) => fail store_event_map_error(e),
+    }
+    let writer = match try open_for_write(path) {
+        .Ok(v) => v,
+        .Err(e) => fail StoreError.Sqlite(e),
+    }
+    match try store_event_flush_pending(mut writer, path, machine) {
+        .Ok(_) => (),
+        .Err(e) => {
+            bsqlite.Database.close(move writer)
+            fail store_event_map_error(e)
+        },
+    }
+    bsqlite.Database.close(move writer)
+    match try open_ro_retry(path, 0) {
+        .Ok(v) => {
+            v.set_busy_timeout(std.time.millis(5000))
+            v
+        }
         .Err(e) => fail StoreError.Sqlite(e),
     }
 }
 
 priv fn open_store_write(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     store_prepare(path)?
-    match try open_for_write(path) {
-        .Ok(db) => db,
+    let db = match try open_for_write(path) {
+        .Ok(v) => v,
         .Err(e) => fail StoreError.Sqlite(e),
     }
+    let pending = match try store_event_meta_i64(mut db, "pending_count", 0) {
+        .Ok(v) => v,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail StoreError.Sqlite(e)
+        },
+    }
+    if pending > 0 {
+        let machine = match try store_event_machine_id_existing(path) {
+            .Ok(v) => v,
+            .Err(e) => {
+                bsqlite.Database.close(move db)
+                fail store_event_map_error(e)
+            },
+        }
+        match try store_event_flush_pending(mut db, path, machine) {
+            .Ok(_) => (),
+            .Err(e) => {
+                bsqlite.Database.close(move db)
+                fail store_event_map_error(e)
+            },
+        }
+    }
+    db
 }
 
 priv fn rollback_if_active(mut db: bsqlite.Database) needs { std.sys.Fs } {
@@ -1355,10 +1414,6 @@ priv fn store_remember(
         .Ok(v) => v,
         .Err(e) => fail store_event_map_error(e),
     }
-    match try store_event_flush_pending(mut db, db_path, machine) {
-        .Ok(_) => (),
-        .Err(e) => fail store_event_map_error(e),
-    }
     let id = unique_memory_id(mut db)?
     let now_ms = store_now_ms()
     let res = try with_immediate_tx_retry(mut db) { tx =>
@@ -1531,10 +1586,6 @@ priv fn store_forget(
     defer bsqlite.Database.close(move db)
     let machine = match try store_event_machine_id(db_path) {
         .Ok(v) => v,
-        .Err(e) => fail store_event_map_error(e),
-    }
-    match try store_event_flush_pending(mut db, db_path, machine) {
-        .Ok(_) => (),
         .Err(e) => fail store_event_map_error(e),
     }
     let now_ms = store_now_ms()

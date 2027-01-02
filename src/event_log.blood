@@ -396,6 +396,94 @@ priv fn store_event_payload_at(payload: str) -> i64 fails { EventError } {
     }
 }
 
+priv fn store_event_repair_tail(log_path: str) needs { std.sys.Fs } fails { EventError } {
+    let read_res = try std.sys.Fs.read(log_path)
+    let bytes = match read_res {
+        .Ok(v) => v,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    if bytes.len() == 0 {
+        return
+    }
+
+    let last_newline: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            last_newline = .Some(i)
+        }
+    }
+    let prefix_len = match last_newline {
+        .Some(i) => i + 1,
+        .None => 0,
+    }
+
+    // Every newline-terminated record must be valid before any repair is allowed.
+    let line_start: u64 = 0
+    for i in 0..prefix_len {
+        if bytes[i] == '\n' {
+            if i == line_start {
+                fail EventError.Corrupt
+            }
+            let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(bytes[line_start..i])
+            if parsed.is_none() {
+                fail EventError.Corrupt
+            }
+            line_start = i + 1
+        }
+    }
+    if prefix_len == bytes.len() {
+        return
+    }
+
+    let final_res: Option<std.json.Value> = try std.json.Value.parse_bytes(bytes[prefix_len..bytes.len()])
+    if final_res.is_some() {
+        // A complete final JSON value only lacks its physical newline.
+        let open_res = try std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(log_path),
+            std.sys.OpenHow.Append,
+            0o600,
+        )
+        let fd = match open_res {
+            .Ok(file) => file,
+            .Err(_) => fail EventError.AppendFailed,
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str("\n"))
+        match write_res {
+            .Ok(_) => (),
+            .Err(_) => fail EventError.AppendFailed,
+        }
+        let sync_res = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+        match sync_res {
+            .Ok(_) => (),
+            .Err(_) => fail EventError.AppendFailed,
+        }
+        return
+    }
+
+    // Only an invalid, unterminated final fragment is torn and may be removed.
+    let open_res = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(log_path),
+        std.sys.OpenHow.ReadWrite,
+        0o600,
+    )
+    let fd = match open_res {
+        .Ok(file) => file,
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let truncate_res = try std.sys.Fs.truncate(fd, prefix_len)
+    match truncate_res {
+        .Ok(_) => (),
+        .Err(_) => fail EventError.AppendFailed,
+    }
+    let sync_res = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+    match sync_res {
+        .Ok(_) => (),
+        .Err(_) => fail EventError.AppendFailed,
+    }
+}
+
 priv fn store_event_append_line(log_path: str, event_id: str, payload: str) needs { std.sys.Fs } fails { EventError } {
     let parent = match try std.path.parent(log_path) {
         .Ok(p) => p,
@@ -413,6 +501,7 @@ priv fn store_event_append_line(log_path: str, event_id: str, payload: str) need
         .Err(_) => fail EventError.AppendFailed,
     }
     if exists {
+        store_event_repair_tail(log_path)?
         let existing: Option<str> = try std.sys.Fs.read_text(log_path)
         let text = match existing {
             .Some(v) => v,
@@ -483,7 +572,7 @@ priv fn store_event_flush_pending(
     mut db: bsqlite.Database,
     db_path: str,
     machine: str,
-) needs { std.sys.Fs } fails { EventError } {
+) needs { std.sys.Fs, std.sys.Clock } fails { EventError } {
     let count_res = try db.query("SELECT COUNT(*) FROM pending_event")
     let count_rs = match count_res {
         .Ok(rs) => rs,
@@ -493,10 +582,25 @@ priv fn store_event_flush_pending(
         return
     }
 
-    let begin_res = try db.exec("BEGIN IMMEDIATE")
-    match begin_res {
-        .Ok(_) => (),
-        .Err(e) => fail EventError.Sqlite(e),
+    let begun = false
+    let attempt: u64 = 0
+    while !begun && attempt <= 5 {
+        let begin_res = try db.exec("BEGIN IMMEDIATE")
+        match begin_res {
+            .Ok(_) => begun = true,
+            .Err(.Busy) => {
+                attempt += 1
+                if attempt > 5 {
+                    fail EventError.Sqlite(.Busy)
+                }
+                let factor: u64 = 1 << (attempt - 1)
+                std.time.sleep(std.time.millis((50 * factor).to_i64()))
+            }
+            .Err(e) => fail EventError.Sqlite(e),
+        }
+    }
+    if !begun {
+        fail EventError.Sqlite(.Busy)
     }
     defer rollback_if_active(mut db)
 

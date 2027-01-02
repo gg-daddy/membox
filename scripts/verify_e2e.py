@@ -358,6 +358,106 @@ def verify_concurrent_writers_stress(bin_path: Path, base_dir: Path) -> dict[str
     )
     check(integ == "ok", f"integrity_check={integ}")
 
+    machine_id = (wdir / "store" / "machine-id").read_text(encoding="utf-8")
+    check(
+        re.fullmatch(r"[0-9a-f]{16}", machine_id) is not None,
+        f"invalid stress machine-id {machine_id!r}",
+    )
+    event_dir = wdir / "store" / "events" / machine_id
+    check(mode_bits(event_dir) == 0o700, "event machine directory is not 0700")
+    events: list[dict[str, Any]] = []
+    event_files = sorted(event_dir.glob("*.jsonl"))
+    check(event_files, "no JSONL event files after concurrent writes")
+    required_fields = {
+        "v",
+        "id",
+        "machine",
+        "seq",
+        "at",
+        "channel",
+        "op",
+        "scope",
+        "scope_label",
+        "memory",
+        "topic",
+        "note",
+        "pinned",
+        "recall_count",
+        "kind",
+        "why",
+        "sources",
+        "supersedes",
+        "parents",
+        "agent",
+    }
+    for event_file in event_files:
+        check(mode_bits(event_file) == 0o600, f"{event_file} is not 0600")
+        raw = event_file.read_bytes()
+        check(raw.endswith(b"\n"), f"{event_file} has an unterminated final line")
+        for physical_line in raw.splitlines(keepends=True):
+            check(
+                physical_line.endswith(b"\n"),
+                f"{event_file} contains an unterminated/interleaved line",
+            )
+            event = json.loads(physical_line)
+            check(
+                required_fields.issubset(event.keys()),
+                f"event missing required fields: {sorted(required_fields - event.keys())}",
+            )
+            events.append(event)
+
+    check(len(events) == expected_total, f"event count {len(events)} != {expected_total}")
+    events.sort(key=lambda item: item["seq"])
+    check(
+        [event["seq"] for event in events] == list(range(1, expected_total + 1)),
+        "event sequences are not contiguous 1..800",
+    )
+    event_ids = [event["id"] for event in events]
+    check(len(set(event_ids)) == expected_total, "duplicate event IDs found")
+    for event in events:
+        seq = event["seq"]
+        check(event["id"] == f"ev_{machine_id}-{seq}", f"bad event ID at seq {seq}")
+        check(event["machine"] == machine_id, f"bad machine at seq {seq}")
+        check(event["channel"] == "shared", f"bad channel at seq {seq}")
+        check(event["op"] in {"remember", "pin", "forget"}, f"bad op at seq {seq}")
+        check(event["recall_count"] >= 0, f"negative recall_count at seq {seq}")
+        check(event["parents"] == sorted(event["parents"]), f"unsorted parents at seq {seq}")
+
+    # Every group is causally chained in the same order as serialized SQLite mutations.
+    last_by_group: dict[tuple[str, str], str] = {}
+    for event in events:
+        if event["topic"] is None:
+            group = (event["scope"], f"N:{event['note']}")
+        else:
+            group = (event["scope"], f"T:{event['topic']}")
+        expected_parents = [] if group not in last_by_group else [last_by_group[group]]
+        check(
+            event["parents"] == expected_parents,
+            f"bad parents at seq {event['seq']}: {event['parents']} != {expected_parents}",
+        )
+        last_by_group[group] = event["id"]
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        last_seq = conn.execute(
+            "SELECT value FROM meta WHERE key = 'last_seq';"
+        ).fetchone()[0]
+        pending_rows = conn.execute("SELECT count(*) FROM pending_event;").fetchone()[0]
+        pending_count = conn.execute(
+            "SELECT value FROM meta WHERE key = 'pending_count';"
+        ).fetchone()[0]
+        applied = conn.execute(
+            "SELECT value FROM meta WHERE key = ?;", (f"applied:{machine_id}",)
+        ).fetchone()[0]
+        indexed_events = conn.execute("SELECT count(*) FROM event_index;").fetchone()[0]
+    finally:
+        conn.close()
+    check(last_seq == str(expected_total), f"last_seq={last_seq}")
+    check(pending_rows == 0, f"pending_event rows={pending_rows}")
+    check(pending_count == "0", f"pending_count={pending_count}")
+    check(applied == str(expected_total), f"applied marker={applied}")
+    check(indexed_events == expected_total, f"event_index rows={indexed_events}")
+
     # Verify linear, acyclic, complete history chains via `membox history <topic> --json`.
     for topic, want_len in expected_topics:
         cp = run_membox(
@@ -400,6 +500,7 @@ def verify_concurrent_writers_stress(bin_path: Path, base_dir: Path) -> dict[str
         "succeeded_writes": expected_total,
         "active_rows": active_rows,
         "fts_rows": fts_rows,
+        "events_verified": len(events),
         "elapsed_s": round(elapsed_s, 3),
     }
 

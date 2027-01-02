@@ -333,3 +333,134 @@ test "store event log: JSON escaping preserves one physical line per event" {
         assert std.json.Value.parse(lines[0])?.get("note")?.as_str() == .Some(note)
     }
 }
+
+priv fn event_inject_pending(db_path: str, event_id: str, seq: i64, payload: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO pending_event(event_id, seq, payload) VALUES (?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(event_id),
+            bsqlite.OwnedVal.Int(seq),
+            bsqlite.OwnedVal.text(payload),
+        ],
+    )?
+    let _ = db.exec("UPDATE meta SET value = '1' WHERE key = 'pending_count'")?
+}
+
+test "store event recovery: append failure retains outbox and read open recovers before unchanged retry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/append-failure.db"
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.write("/db/events", std.bytes.of_str("block event directory"))?
+        event_clock(1000)
+        let failed = try store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Committed first.", .None))
+        match failed {
+            .Err(StoreError.EventLog(msg)) => assert msg == "event log append failed; recoverable on next open",
+            .Ok(_) => assert false,
+            .Err(_) => assert false,
+        }
+        assert event_pending_rows(db_path)? == 1
+        assert event_meta(db_path, "pending_count")? == "1"
+
+        std.sys.Fs.remove("/db/events")?
+        let _ = store_brief(db_path, event_scope(), DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
+        assert event_pending_rows(db_path)? == 0
+        assert event_meta(db_path, "pending_count")? == "0"
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        assert event_lines(db_path, machine)?.len() == 1
+
+        event_clock(2000)
+        let retry = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Committed first.", .None))?
+        assert retry.unchanged
+        assert event_lines(db_path, machine)?.len() == 1
+    }
+}
+
+test "store event recovery: duplicate already-logged pending payload is cleared without a second line" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/duplicate-pending.db"
+        event_clock(1000)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Already logged.", .None))?
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let lines = event_lines(db_path, machine)?
+        let event_id = "ev_${machine}-1"
+        event_inject_pending(db_path, event_id, 1, lines[0])?
+
+        let _ = store_brief(db_path, event_scope(), DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
+        assert event_pending_rows(db_path)? == 0
+        assert event_meta(db_path, "pending_count")? == "0"
+        assert event_lines(db_path, machine)?.len() == 1
+    }
+}
+
+test "store event recovery: torn own tail is truncated while foreign logs stay untouched" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/torn-tail.db"
+        event_clock(1000)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Complete event.", .None))?
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let path = "/db/events/${machine}/1970-01.jsonl"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("{\"v\":1,\"id\":\"torn"))?
+        let foreign = "/db/events/ffffffffffffffff/1970-01.jsonl"
+        std.sys.Fs.make_dir_all("/db/events/ffffffffffffffff")?
+        std.sys.Fs.write(foreign, std.bytes.of_str("{\"foreign\":"))?
+
+        event_clock(2000)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("other"), "Next complete event.", .None))?
+        let lines = event_lines(db_path, machine)?
+        assert lines.len() == 2
+        for i in 0..lines.len() {
+            let _ = std.json.Value.parse(lines[i])?
+        }
+        assert std.sys.Fs.read_text(foreign)? == "{\"foreign\":"
+    }
+}
+
+test "store event recovery: valid unterminated final event gets its missing newline" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/missing-newline.db"
+        event_clock(1000)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("deploy"), "Complete without newline.", .None))?
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let path = "/db/events/${machine}/1970-01.jsonl"
+        let first = event_lines(db_path, machine)?[0].clone()
+        std.sys.Fs.write(path, std.bytes.of_str(first))?
+
+        event_clock(2000)
+        let _ = store_remember(db_path, event_scope(), event_req(.Some("other"), "Second event.", .None))?
+        let raw = std.sys.Fs.read_text(path)?
+        assert raw.starts_with("${first}\n")
+        let lines = event_lines(db_path, machine)?
+        assert lines.len() == 2
+        assert lines[0] == first
+    }
+}
+
+test "store event recovery: pending event keeps its original month across recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let db_path = "/db/month-boundary.db"
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.write("/db/events", std.bytes.of_str("block event directory"))?
+        let jan_ms = std.time.parse_rfc3339("2027-01-31T23:59:59Z")?.ns / 1_000_000
+        let feb_ms = std.time.parse_rfc3339("2027-02-01T00:00:00Z")?.ns / 1_000_000
+        event_clock(jan_ms)
+        let failed = try store_remember(db_path, event_scope(), event_req(.Some("deploy"), "January event.", .None))
+        assert failed.is_err()
+        std.sys.Fs.remove("/db/events")?
+
+        event_clock(feb_ms)
+        let _ = store_brief(db_path, event_scope(), DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS)?
+        assert event_pending_rows(db_path)? == 0
+        let machine = std.sys.Fs.read_text("/db/machine-id")?
+        let jan_path = "/db/events/${machine}/2027-01.jsonl"
+        let feb_path = "/db/events/${machine}/2027-02.jsonl"
+        assert std.sys.Fs.exists(jan_path)?
+        assert !std.sys.Fs.exists(feb_path)?
+        let jan_event = std.json.Value.parse(std.sys.Fs.read_text(jan_path)?.trim())?
+        assert jan_event.get("at")?.as_i64() == .Some(jan_ms)
+        assert jan_event.get("note")?.as_str() == .Some("January event.")
+    }
+}
