@@ -16,6 +16,7 @@ bsqlite v0.0.27 supports FTS5 virtual tables, `unicode61`/`porter`, and `bm25()`
 - If the query contains single-character CJK terms, also run a parameterized `LIKE '%' || ? || '%'` candidate query over `topic`/`note` filtered by status and scope; FTS-only ranking cannot match a middle character inside a two-character bigram token. Do not change `cjk` to unigrams, so overlapping bigrams remain reconstructible as first bigram + suffix after the first character of each following bigram.
 - The `OR`-joined SQL in the PRD remains useful only for external `sqlite3` inspection; membox code must not send `OR`/`NOT`/`NEAR`/column filters to bsqlite.
 - For exact CJK containment queries where intersection is desirable (e.g. all bigrams of one phrase), `AND` of quoted terms is supported and may be used where the contract calls for intersection (similarity discovery is handled in ADR-0003).
+- **Amended (2027-01-02, v0.2):** `memories_fts` still contains only `active` rows. Per [ADR-0011](0011-event-logs-replay-and-conflict-preservation.md) and [v0.2 spec D4](../specs/v0.2.md) (Q15), `recall` additionally runs separate indexed `status = 'conflict'` queries and merges matching `conflict` rows marked (`[conflict]` / `status: "conflict"`) so both concurrent sides are visible. `superseded` and `forgotten` remain excluded from recall, and no `OR` MATCH expression is introduced.
 
 ## Consequences
 
